@@ -32,11 +32,11 @@ pub(crate) fn helper_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-pub async fn transcribe(
+pub(crate) async fn transcribe(
     path: PathBuf,
     helper: PathBuf,
     model: PathBuf,
-) -> Result<Vec<(String, f64, f64)>> {
+) -> Result<super::final_transcription::Transcript> {
     let mut child = Command::new(helper)
         .arg(model)
         .stdin(Stdio::piped())

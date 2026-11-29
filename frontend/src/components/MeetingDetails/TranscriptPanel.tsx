@@ -7,6 +7,7 @@ import { toast } from 'sonner';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
 import { useMemo, useState, useEffect, useRef } from 'react';
+import { SpeakerControls } from './SpeakerControls';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -74,7 +75,7 @@ export function TranscriptPanel({
   // Convert transcripts to segments if pagination is not used but we want virtualization
   const convertedSegments = useMemo(() => {
     if (usePagination && segments) {
-      return segments.map(segment => edits[segment.id] === undefined ? segment : { ...segment, text: edits[segment.id] });
+      return segments.map(segment => edits[segment.id] === undefined || edits[segment.id] === segment.text ? segment : { ...segment, text: edits[segment.id], speakerText: undefined });
     }
     // Convert transcripts to segments for virtualization
     return transcripts.map(t => ({
@@ -82,6 +83,7 @@ export function TranscriptPanel({
       timestamp: t.audio_start_time ?? 0,
       endTime: t.audio_end_time,
       text: edits[t.id] ?? t.text,
+      speakerText: edits[t.id] === undefined || edits[t.id] === t.text ? t.speaker_text : undefined,
       confidence: t.confidence,
     }));
   }, [transcripts, usePagination, segments, edits]);
@@ -98,6 +100,7 @@ export function TranscriptPanel({
           meetingFolderPath={meetingFolderPath}
           onRefetchTranscripts={refetch}
         />
+        {meetingId && <SpeakerControls key={meetingId} meetingId={meetingId} isRecording={isRecording} onLabelsChanged={onRefetchTranscripts} />}
       </div>
 
       {/* Transcript content - use virtualized view for better performance */}

@@ -70,6 +70,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     id,
     timestamp,
     text,
+    speakerText,
     confidence,
     isStreaming,
     showConfidence,
@@ -78,6 +79,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     id: string;
     timestamp: number;
     text: string;
+    speakerText?: TranscriptSegmentData['speakerText'];
     confidence?: number;
     isStreaming: boolean;
     showConfidence: boolean;
@@ -104,6 +106,12 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     {isStreaming ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
                             <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                        </div>
+                    ) : speakerText?.length ? (
+                        <div className="text-base text-gray-800 leading-relaxed">
+                            {speakerText.map((part, index) => (
+                                <p key={index}><span className="mr-2 rounded bg-gray-100 px-1.5 py-0.5 text-xs font-medium text-gray-700">{part.label}</span>{part.text.trim()}</p>
+                            ))}
                         </div>
                     ) : (
                         <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
@@ -299,6 +307,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         id={segment.id}
                                         timestamp={segment.timestamp}
                                         text={getDisplayText(segment)}
+                                        speakerText={segment.speakerText}
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
@@ -356,6 +365,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         id={segment.id}
                                         timestamp={segment.timestamp}
                                         text={getDisplayText(segment)}
+                                        speakerText={segment.speakerText}
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}

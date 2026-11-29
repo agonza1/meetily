@@ -261,7 +261,12 @@ pub async fn start_import<R: Runtime>(
     provider: Option<String>,
 ) -> Result<ImportResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
-    let _guard = ImportGuard::acquire().map_err(|e| anyhow!(e))?;
+    let guard = ImportGuard::acquire().map_err(|e| anyhow!(e))?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        super::diarization::yield_to_transcription();
+        drop(super::common::acquire_engine_lifecycle_lock().await);
+    }
 
     // Reset cancellation flag
     IMPORT_CANCELLED.store(false, Ordering::SeqCst);
@@ -280,11 +285,12 @@ pub async fn start_import<R: Runtime>(
     // Unload the engine after the batch job (success, failure, or cancellation)
     super::common::unload_engine_after_batch(use_parakeet).await;
 
-    // Guard will automatically clear flag on drop
-    // No need for manual: IMPORT_IN_PROGRESS.store(false, Ordering::SeqCst);
+    drop(guard);
 
     match &result {
         Ok(res) => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            super::diarization::after_save(app.clone(), res.meeting_id.clone());
             let _ = app.emit(
                 "import-complete",
                 serde_json::json!({
@@ -705,8 +711,8 @@ async fn create_meeting_with_transcripts(
 
     // Insert meeting
     sqlx::query(
-        "INSERT INTO meetings (id, title, created_at, updated_at, folder_path)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO meetings (id, title, created_at, updated_at, folder_path, speaker_audio_clock)
+         VALUES (?, ?, ?, ?, ?, 'saved')",
     )
     .bind(&meeting_id)
     .bind(title)
@@ -1183,6 +1189,7 @@ mod tests {
                 audio_start_time: Some(0.0),
                 audio_end_time: Some(1.5),
                 duration: Some(1.5),
+                speaker_word_times: None,
             },
             TranscriptSegment {
                 id: "t-2".to_string(),
@@ -1191,6 +1198,7 @@ mod tests {
                 audio_start_time: Some(2.0),
                 audio_end_time: Some(3.5),
                 duration: Some(1.5),
+                speaker_word_times: None,
             },
         ];
 
