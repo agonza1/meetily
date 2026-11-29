@@ -1181,7 +1181,7 @@ async fn stop_recording_for_session<R: Runtime>(
                         .map(|(text, start, end, words)| ((text, start, end), words)).unzip();
                     let mut segments = super::common::create_transcript_segments(&rows);
                     for (segment, words) in segments.iter_mut().zip(times) {
-                        segment.speaker_word_times = Some(words);
+                        segment.speaker_word_times = Some(super::diarization::TextBoundWordTimes::new(&segment.text, words));
                     }
                     match super::common::write_transcripts_json(folder, &segments) {
                         Ok(()) => final_transcript = Some(segments),

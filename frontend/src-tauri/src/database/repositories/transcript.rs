@@ -58,7 +58,10 @@ impl TranscriptsRepository {
             .bind(segment.audio_start_time)
             .bind(segment.audio_end_time)
             .bind(segment.duration)
-            .bind(segment.speaker_word_times.as_ref().and_then(|words| serde_json::to_string(words).ok()))
+            // A text transform before INSERT cannot be caught by the edit trigger.
+            .bind(segment.speaker_word_times.as_ref()
+                .filter(|times| times.for_text(&segment.text).is_some())
+                .and_then(|times| serde_json::to_string(times).ok()))
             .execute(&mut *transaction)
             .await;
 
@@ -200,6 +203,51 @@ mod edit_tests {
             sqlx::query("INSERT INTO transcripts(id,meeting_id,transcript,timestamp,audio_start_time,audio_end_time,duration,speaker) VALUES(?,?,'Monday','01:10',70,75,5,'Maya')").bind(id).bind(id).execute(&pool).await.unwrap();
         }
         pool
+    }
+
+    #[tokio::test]
+    async fn finalized_text_replacement_drops_only_obsolete_word_offsets() {
+        use crate::audio::diarization::{TextBoundWordTimes, WordTime};
+
+        let pool = database().await;
+        let row = |text: &str, start: f64| TranscriptSegment {
+            id: format!("row-{start}"),
+            text: text.into(),
+            timestamp: "01:10".into(),
+            audio_start_time: Some(start),
+            audio_end_time: Some(start + 5.0),
+            duration: Some(5.0),
+            speaker_word_times: Some(TextBoundWordTimes::new(text, vec![
+                WordTime { byte: 0, sample: start as usize * 16000 },
+                WordTime { byte: 4, sample: (start as usize + 2) * 16000 },
+            ])),
+        };
+        let mut changed = row("Acme ships", 70.0);
+        // Mirror a glossary rewrite before INSERT, before the second speaker's word.
+        changed.text = changed.text.replace("Acme", "Acme Corporation");
+        assert!(changed.text.is_char_boundary(4));
+        let neighbor = row("Next item", 75.0);
+        let saved = TranscriptsRepository::save_transcript(&pool, "Meeting", &[changed, neighbor], None)
+            .await.unwrap();
+        let clock: String = sqlx::query_scalar("SELECT speaker_audio_clock FROM meetings WHERE id = ?")
+            .bind(&saved).fetch_one(&pool).await.unwrap();
+        assert_eq!(clock, "saved");
+
+        type Row = (String, String, String, f64, f64, f64, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as("SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker_word_times FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time")
+            .bind(&saved).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((&*rows[0].1, &*rows[0].2, rows[0].3, rows[0].4, rows[0].5), ("Acme Corporation ships", "01:10", 70.0, 75.0, 5.0));
+        assert!(rows[0].6.is_none());
+        assert_eq!((&*rows[1].1, &*rows[1].2, rows[1].3, rows[1].4, rows[1].5), ("Next item", "01:10", 75.0, 80.0, 5.0));
+        let kept: TextBoundWordTimes = serde_json::from_str(rows[1].6.as_deref().unwrap()).unwrap();
+        assert_eq!(kept.for_text("Next item").unwrap()[1], WordTime { byte: 4, sample: 77 * 16000 });
+
+        assert!(TranscriptsRepository::update_text(&pool, &saved, &rows[1].0, "Next item", "Next agenda item").await.unwrap());
+        let edited: Row = sqlx::query_as("SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker_word_times FROM transcripts WHERE id = ?")
+            .bind(&rows[1].0).fetch_one(&pool).await.unwrap();
+        assert_eq!((&*edited.1, &*edited.2, edited.3, edited.4, edited.5), ("Next agenda item", "01:10", 75.0, 80.0, 5.0));
+        assert!(edited.6.is_none());
     }
 
     #[tokio::test]

@@ -320,9 +320,10 @@ pub(crate) async fn decorate(pool: &SqlitePool, id: &str, rows: &mut [MeetingTra
             .bind(id).bind(ids).fetch_all(pool).await?.into_iter().collect()
     } else { BTreeMap::new() };
     for row in rows {
-        let words: Option<Vec<WordTime>> = times.get(&row.id).and_then(|raw| serde_json::from_str(raw).ok());
+        let times: Option<super::TextBoundWordTimes> = times.get(&row.id).and_then(|raw| serde_json::from_str(raw).ok());
+        let words = times.as_ref().and_then(|times| times.for_text(&row.text));
         let bounds = aligned.then(|| row.audio_start_time.zip(row.audio_end_time)).flatten();
-        row.speaker_text = Some(annotate(&timeline, &analysis.names, &row.text, bounds, words.as_deref()));
+        row.speaker_text = Some(annotate(&timeline, &analysis.names, &row.text, bounds, words));
     }
     Ok(())
 }
@@ -356,6 +357,29 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glossary_replacement_before_a_turn_falls_back_without_splitting_text() {
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 0 2 <NA> <NA> A <NA> <NA>\n",
+            "SPEAKER meeting 1 2 3 <NA> <NA> B <NA> <NA>\n",
+        ), "meeting").unwrap();
+        let names = BTreeMap::from([("A".into(), "Alex".into()), ("B".into(), "Bea".into())]);
+        let original = "Acme ships";
+        let timing = crate::audio::diarization::TextBoundWordTimes::new(original, vec![
+            WordTime { byte: 0, sample: 16000 },
+            WordTime { byte: 4, sample: 40000 },
+        ]);
+        let bounds = Some((1.0, 4.0));
+        let original_groups = annotate(&timeline, &names, original, bounds, timing.for_text(original));
+        assert_eq!(original_groups.iter().map(|part| part.label.as_str()).collect::<Vec<_>>(), ["Alex", "Bea"]);
+
+        let corrected = "Acme Corporation ships";
+        let groups = annotate(&timeline, &names, corrected, bounds, timing.for_text(corrected));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "Unknown");
+        assert_eq!(groups[0].text, corrected);
+    }
 
     #[test]
     fn word_groups_leave_overlap_and_keep_the_exact_text() {

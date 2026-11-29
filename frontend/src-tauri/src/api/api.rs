@@ -192,7 +192,7 @@ pub struct TranscriptSegment {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) speaker_word_times: Option<Vec<crate::audio::diarization::WordTime>>,
+    pub(crate) speaker_word_times: Option<crate::audio::diarization::TextBoundWordTimes>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

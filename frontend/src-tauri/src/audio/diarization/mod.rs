@@ -1,10 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct WordTime {
-    pub byte: usize,
-    pub sample: usize,
-}
+mod word_times;
+pub(crate) use word_times::{TextBoundWordTimes, WordTime};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct SpeakerText {
