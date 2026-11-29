@@ -959,26 +959,32 @@ pub async fn api_update_transcript(
     transcript_id: String,
     original_text: String,
     text: String,
+    remember: Option<crate::glossary::Remember>,
 ) -> Result<(), String> {
     if text.trim().is_empty() || text.len() > 256_000 {
         return Err("Enter transcript text, or shorten this passage before saving.".into());
     }
-    match TranscriptsRepository::update_text(
-        state.db_manager.pool(),
+    if let Some(pair) = &remember {
+        pair.validate_edit(&original_text, &text)?;
+    }
+    let save_error = "Could not save this transcript. Try again.";
+    let mut tx = state.db_manager.pool().begin().await.map_err(|_| save_error)?;
+    let changed = TranscriptsRepository::update_text_in_transaction(
+        &mut tx,
         &meeting_id,
         &transcript_id,
         &original_text,
         &text,
     )
-    .await
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(
-            "This transcript changed or is unavailable. Reopen this meeting before editing it."
-                .into(),
-        ),
-        Err(_) => Err("Could not save this transcript. Try again.".into()),
+    .await.map_err(|_| save_error)?;
+    if !changed {
+        return Err("This transcript changed or is unavailable. Reopen this meeting before editing it.".into());
     }
+    if let Some(pair) = &remember {
+        // The passage update acquired SQLite's writer lock before checking rule conflicts.
+        pair.insert(&mut tx).await?;
+    }
+    tx.commit().await.map_err(|_| save_error.into())
 }
 
 #[tauri::command]
@@ -1011,10 +1017,10 @@ pub async fn api_save_transcript<R: Runtime>(
     let pool = state.db_manager.pool();
 
     // Now, call the repository with the correctly typed data.
-    match TranscriptsRepository::save_transcript(
+    match TranscriptsRepository::save_finalized_recording(
         pool,
         &meeting_title,
-        &transcripts_to_save,
+        transcripts_to_save,
         folder_path,
     )
     .await

@@ -7,6 +7,26 @@ use uuid::Uuid;
 pub struct TranscriptsRepository;
 
 impl TranscriptsRepository {
+    pub async fn save_finalized_recording(
+        pool: &SqlitePool,
+        title: &str,
+        mut segments: Vec<TranscriptSegment>,
+        folder: Option<String>,
+    ) -> Result<String, SqlxError> {
+        crate::glossary::apply(pool, &mut segments).await;
+        let meeting_id = Self::save_transcript(pool, title, &segments, folder.clone()).await?;
+        if let Some(folder) = folder {
+            let write = tokio::task::spawn_blocking(move || {
+                crate::audio::common::write_transcripts_json(std::path::Path::new(&folder), &segments)
+            })
+            .await;
+            if !matches!(write, Ok(Ok(()))) {
+                log::warn!("Could not update the recording folder transcript; SQLite save succeeded");
+            }
+        }
+        Ok(meeting_id)
+    }
+
     /// Saves a new meeting and its associated transcript segments.
     /// This function uses a transaction to ensure that either both the meeting
     /// and all its transcripts are saved, or none of them are.
@@ -80,14 +100,13 @@ impl TranscriptsRepository {
     }
 
     /// Change one passage without altering its timing. Compare the original text to avoid lost edits.
-    pub async fn update_text(
-        pool: &SqlitePool,
+    pub async fn update_text_in_transaction(
+        conn: &mut sqlx::SqliteConnection,
         meeting_id: &str,
         transcript_id: &str,
         original: &str,
         text: &str,
     ) -> Result<bool, SqlxError> {
-        let mut tx = pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE transcripts SET transcript = ? WHERE id = ? AND meeting_id = ? AND transcript = ?",
         )
@@ -95,7 +114,7 @@ impl TranscriptsRepository {
         .bind(transcript_id)
         .bind(meeting_id)
         .bind(original)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?
         .rows_affected()
             == 1;
@@ -103,9 +122,21 @@ impl TranscriptsRepository {
             sqlx::query("UPDATE meetings SET updated_at = ? WHERE id = ?")
                 .bind(Utc::now())
                 .bind(meeting_id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
+        Ok(changed)
+    }
+    #[cfg(test)]
+    async fn update_text(
+        pool: &SqlitePool,
+        meeting_id: &str,
+        transcript_id: &str,
+        original: &str,
+        text: &str,
+    ) -> Result<bool, SqlxError> {
+        let mut tx = pool.begin().await?;
+        let changed = Self::update_text_in_transaction(&mut tx, meeting_id, transcript_id, original, text).await?;
         tx.commit().await?;
         Ok(changed)
     }

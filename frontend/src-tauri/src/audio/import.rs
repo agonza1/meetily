@@ -631,13 +631,14 @@ async fn run_import<R: Runtime>(
     emit_progress(&app, "saving", 85, "Creating meeting...");
 
     // Create transcript segments
-    let segments = create_transcript_segments(&all_transcripts);
+    let mut segments = create_transcript_segments(&all_transcripts);
 
     // Save to database
     let app_state = app
         .try_state::<AppState>()
         .ok_or_else(|| anyhow!("App state not available"))?;
 
+    crate::glossary::apply(app_state.db_manager.pool(), &mut segments).await;
     let meeting_id = create_meeting_with_transcripts(
         app_state.db_manager.pool(),
         &title,

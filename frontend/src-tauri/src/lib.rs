@@ -39,6 +39,7 @@ pub(crate) use perf_trace;
 pub mod analytics;
 pub mod api;
 pub mod audio;
+mod glossary;
 mod google_meet;
 mod native_call;
 #[cfg(target_os = "macos")]
@@ -866,6 +867,9 @@ pub fn run() {
             api::api_save_meeting_title,
             api::api_save_transcript,
             api::api_update_transcript,
+            glossary::glossary_list,
+            glossary::glossary_save,
+            glossary::glossary_remove,
             api::open_meeting_folder,
             api::test_backend_connection,
             api::debug_backend_connection,

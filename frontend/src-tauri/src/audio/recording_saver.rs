@@ -390,7 +390,7 @@ impl RecordingSaver {
             return Err("No incremental saver initialized".to_string());
         };
 
-        // Save final transcripts.json with validation
+        // Keep a live recovery snapshot until the save command persists the selected transcript.
         if let Some(folder) = &self.meeting_folder {
             if let Err(e) = self.write_transcripts_json(folder) {
                 error!("Failed to write final transcripts");
