@@ -2,6 +2,7 @@ use crate::api::{TranscriptSearchResult, TranscriptSegment};
 use chrono::Utc;
 use sqlx::{Connection, Error as SqlxError, SqlitePool};
 use log::{error, info};
+use std::{path::Path, sync::Mutex};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
@@ -19,7 +20,62 @@ pub enum FolderTranscriptMode {
     #[default]
     Preserve,
     PatchLive,
-    Replace,
+}
+
+// One native Stop handoff, bounded even if the WebView never receives the event.
+pub(crate) static PENDING_MLX_FINAL: PendingMlxFinal = PendingMlxFinal(Mutex::new(None));
+
+#[derive(Default)]
+pub(crate) struct PendingMlxFinal(Mutex<Option<MlxFinalizedRecording>>);
+
+pub(crate) struct MlxFinalizedRecording {
+    receipt: Uuid,
+    folder: String,
+    segments: Vec<TranscriptSegment>,
+}
+
+impl PendingMlxFinal {
+    pub(crate) fn publish(&self, final_recording: MlxFinalizedRecording) {
+        *self.0.lock().unwrap() = Some(final_recording);
+    }
+
+    pub(crate) fn take(&self, receipt: Uuid, folder: Option<&str>) -> Option<MlxFinalizedRecording> {
+        let mut pending = self.0.lock().unwrap();
+        if pending.as_ref().is_some_and(|recording| {
+            recording.receipt == receipt && Some(recording.folder.as_str()) == folder
+        }) {
+            pending.take()
+        } else {
+            None
+        }
+    }
+}
+
+impl MlxFinalizedRecording {
+    pub(crate) async fn persist(
+        pool: &SqlitePool,
+        folder: &Path,
+        mut segments: Vec<TranscriptSegment>,
+    ) -> anyhow::Result<Option<Self>> {
+        if segments.is_empty() {
+            return Ok(None);
+        }
+        crate::glossary::apply(pool, &mut segments).await;
+        let folder_path = folder.to_owned();
+        let segments = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            crate::audio::common::write_mlx_final_transcripts_json(&folder_path, &segments)?;
+            Ok(segments)
+        }).await??;
+        Ok(Some(Self { receipt: Uuid::new_v4(), folder: folder.to_string_lossy().into_owned(), segments }))
+    }
+
+    pub(crate) fn handoff(&self) -> (Uuid, &[TranscriptSegment]) {
+        (self.receipt, &self.segments)
+    }
+
+    pub(crate) async fn save(self, pool: &SqlitePool, title: &str) -> Result<String, SqlxError> {
+        TranscriptsRepository::save_transcript(pool, title, &self.segments, Some(self.folder)).await
+    }
 }
 
 impl TranscriptsRepository {
@@ -45,9 +101,6 @@ impl TranscriptsRepository {
                                 .ok_or_else(|| anyhow::anyhow!("Corrected live segment has no sequence ID")))
                             .collect::<anyhow::Result<_>>()?;
                         crate::audio::common::update_recording_transcript_text(folder, corrections)
-                    }
-                    FolderTranscriptMode::Replace => {
-                        crate::audio::common::write_transcripts_json(folder, &segments)
                     }
                 }
             })

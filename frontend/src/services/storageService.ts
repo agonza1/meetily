@@ -18,7 +18,7 @@ export interface SaveMeetingResponse {
   meeting_id: string;
 }
 
-type FolderTranscriptMode = 'preserve' | 'patchLive' | 'replace';
+type FolderTranscriptMode = 'preserve' | 'patchLive';
 
 export interface Meeting {
   id: string;
@@ -50,6 +50,15 @@ export class StorageService {
       transcripts,
       folderPath,
       folderTranscriptMode,
+    });
+  }
+
+  async saveMlxFinalMeeting(meetingTitle: string, folderPath: string, mlxFinalReceipt: string): Promise<SaveMeetingResponse> {
+    return invoke<SaveMeetingResponse>('api_save_transcript', {
+      meetingTitle,
+      transcripts: [],
+      folderPath,
+      mlxFinalReceipt,
     });
   }
 
