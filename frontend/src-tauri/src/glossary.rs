@@ -221,7 +221,7 @@ pub async fn apply(pool: &SqlitePool, segments: &mut [TranscriptSegment]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::repositories::transcript::{RecordingSaveSegment, TranscriptsRepository};
+    use crate::database::repositories::transcript::{FolderTranscriptMode, RecordingSaveSegment, TranscriptsRepository};
 
     fn rule(heard_as: &str, corrected: &str, enabled: bool) -> Rule {
         Rule { id: String::new(), heard_as: heard_as.into(), corrected: corrected.into(), enabled, revision: 0 }
@@ -296,6 +296,8 @@ mod tests {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("transcripts.json");
+        std::fs::write(&path, br#"{"segments":[{"id":"seg_7","text":"Live caption"}]}"#).unwrap();
         let make_segments = || vec![RecordingSaveSegment {
             sequence_id: None,
             segment: TranscriptSegment {
@@ -303,15 +305,15 @@ mod tests {
                 timestamp: "2026-11-29T00:00:00Z".into(), audio_start_time: Some(1.25), audio_end_time: Some(4.5), duration: Some(3.25),
             },
         }];
-        let earlier = TranscriptsRepository::save_finalized_recording(&pool, "Earlier", make_segments(), None, false).await.unwrap();
+        let earlier = TranscriptsRepository::save_finalized_recording(&pool, "Earlier", make_segments(), None, FolderTranscriptMode::Replace).await.unwrap();
         write(&pool, "post gres", "Postgres").await.unwrap();
         write(&pool, "postgres", "PostgreSQL").await.unwrap();
         write(&pool, "$5", "$10").await.unwrap();
-        let later = TranscriptsRepository::save_finalized_recording(&pool, "Later", make_segments(), Some(folder.path().to_string_lossy().into()), false).await.unwrap();
+        let later = TranscriptsRepository::save_finalized_recording(&pool, "Later", make_segments(), Some(folder.path().to_string_lossy().into()), FolderTranscriptMode::Replace).await.unwrap();
         let actual: (String, String, f64, f64, f64) = sqlx::query_as("SELECT transcript,timestamp,audio_start_time,audio_end_time,duration FROM transcripts WHERE meeting_id=?").bind(later).fetch_one(&pool).await.unwrap();
         let expected = "Postgres and PostgreSQL; Postgres! $10";
         assert_eq!(actual, (expected.into(), "2026-11-29T00:00:00Z".into(), 1.25, 4.5, 3.25));
-        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.path().join("transcripts.json")).unwrap()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(saved["segments"][0]["text"], expected);
         assert_eq!(saved["segments"][0]["id"], "synthetic-passage");
         let original: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id=?").bind(earlier).fetch_one(&pool).await.unwrap();
@@ -340,11 +342,11 @@ mod tests {
         }])).unwrap();
         let folder_path = || Some(folder.path().to_string_lossy().into_owned());
 
-        TranscriptsRepository::save_finalized_recording(&pool, "No rules", stop_input(), folder_path(), true).await.unwrap();
+        TranscriptsRepository::save_finalized_recording(&pool, "No rules", stop_input(), folder_path(), FolderTranscriptMode::PatchLive).await.unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), snapshot);
 
         write(&pool, "post gres", "Postgres").await.unwrap();
-        let meeting = TranscriptsRepository::save_finalized_recording(&pool, "Corrected", stop_input(), folder_path(), true).await.unwrap();
+        let meeting = TranscriptsRepository::save_finalized_recording(&pool, "Corrected", stop_input(), folder_path(), FolderTranscriptMode::PatchLive).await.unwrap();
         let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id=?").bind(meeting).fetch_one(&pool).await.unwrap();
         assert_eq!(text, "Postgres shipped");
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -352,6 +354,43 @@ mod tests {
         expected["segments"][0]["text"] = text.into();
         expected["last_updated"] = saved["last_updated"].clone();
         assert_eq!(saved, expected);
+    }
+
+    #[tokio::test]
+    async fn recovery_saves_to_sqlite_without_changing_the_native_snapshot() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let folder_path = folder.path().to_string_lossy().into_owned();
+        let path = folder.path().join("transcripts.json");
+        let snapshot = br#"{
+            "version": "1.0", "total_segments": 2,
+            "segments": [
+                {"id":"seg_7","sequence_id":7,"text":"post gres shipped","confidence":0.875,"display_time":"[00:01]"},
+                {"id":"seg_8","sequence_id":8,"text":"Only present in the native snapshot"}
+            ]
+        }"#;
+        std::fs::write(&path, snapshot).unwrap();
+
+        for with_rule in [false, true] {
+            let (mode, expected) = if with_rule {
+                write(&pool, "post gres", "Postgres").await.unwrap();
+                (serde_json::from_str(r#""preserve""#).unwrap(), "Postgres shipped")
+            } else {
+                (FolderTranscriptMode::default(), "post gres shipped")
+            };
+            let recovery_input = serde_json::from_value(serde_json::json!([{
+                "id": "42", "sequence_id": 7, "text": "post gres shipped", "timestamp": "2026-11-29T00:00:00Z",
+            }])).unwrap();
+            let meeting = TranscriptsRepository::save_finalized_recording(
+                &pool, "Recovered", recovery_input, Some(folder_path.clone()), mode,
+            ).await.unwrap();
+            let saved: (String, String) = sqlx::query_as(
+                "SELECT transcript, folder_path FROM transcripts JOIN meetings ON meetings.id = meeting_id WHERE meeting_id = ?",
+            ).bind(meeting).fetch_one(&pool).await.unwrap();
+            assert_eq!(saved, (expected.into(), folder_path.clone()));
+            assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+        }
     }
 
     #[tokio::test]

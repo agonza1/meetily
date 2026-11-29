@@ -261,7 +261,7 @@ export function useRecordingStop(
             savedMeetingName || meetingTitle || 'New Meeting',  // PREFER savedMeetingName (backend source)
             freshTranscripts,
             folderPath,
-            !finalTranscript
+            finalTranscript ? 'replace' : 'patchLive'
           );
 
           const meetingId = responseData.meeting_id;

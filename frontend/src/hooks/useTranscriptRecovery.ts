@@ -175,11 +175,12 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         duration: (t as any).duration,
       }));
 
-      // 6. Save to backend database using existing save utilities
+      // 6. IndexedDB may be incomplete; leave the native folder transcript untouched.
       const saveResponse = await storageService.saveMeeting(
         metadata.title,
         formattedTranscripts,
-        folderPath ?? null
+        folderPath ?? null,
+        'preserve'
       );
 
       const savedMeetingId = saveResponse.meeting_id;

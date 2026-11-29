@@ -13,13 +13,22 @@ pub(crate) struct RecordingSaveSegment {
     pub sequence_id: Option<u64>,
 }
 
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderTranscriptMode {
+    #[default]
+    Preserve,
+    PatchLive,
+    Replace,
+}
+
 impl TranscriptsRepository {
     pub(crate) async fn save_finalized_recording(
         pool: &SqlitePool,
         title: &str,
         input: Vec<RecordingSaveSegment>,
         folder: Option<String>,
-        keep_live_snapshot: bool,
+        folder_mode: FolderTranscriptMode,
     ) -> Result<String, SqlxError> {
         let (mut segments, sequence_ids): (Vec<_>, Vec<_>) = input.into_iter()
             .map(|entry| (entry.segment, entry.sequence_id)).unzip();
@@ -28,14 +37,18 @@ impl TranscriptsRepository {
         if let Some(folder) = folder {
             let write = tokio::task::spawn_blocking(move || {
                 let folder = std::path::Path::new(&folder);
-                if keep_live_snapshot {
-                    let corrections = changed.into_iter()
-                        .map(|i| sequence_ids[i].map(|id| (id, segments[i].text.as_str()))
-                            .ok_or_else(|| anyhow::anyhow!("Corrected live segment has no sequence ID")))
-                        .collect::<anyhow::Result<_>>()?;
-                    crate::audio::common::update_recording_transcript_text(folder, corrections)
-                } else {
-                    crate::audio::common::write_transcripts_json(folder, &segments)
+                match folder_mode {
+                    FolderTranscriptMode::Preserve => Ok(()),
+                    FolderTranscriptMode::PatchLive => {
+                        let corrections = changed.into_iter()
+                            .map(|i| sequence_ids[i].map(|id| (id, segments[i].text.as_str()))
+                                .ok_or_else(|| anyhow::anyhow!("Corrected live segment has no sequence ID")))
+                            .collect::<anyhow::Result<_>>()?;
+                        crate::audio::common::update_recording_transcript_text(folder, corrections)
+                    }
+                    FolderTranscriptMode::Replace => {
+                        crate::audio::common::write_transcripts_json(folder, &segments)
+                    }
                 }
             })
             .await;
