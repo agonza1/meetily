@@ -75,7 +75,7 @@ export function useRecordingStop(
 
   // Promise to track recording-stopped event data (fixes race condition with recording-stop-complete)
   const recordingStoppedDataRef = useRef<Promise<void> | null>(null);
-  const finalTranscriptRef = useRef<Transcript[] | null>(null);
+  const mlxFinalRef = useRef<{ receipt: string; folderPath: string; transcripts: Transcript[] } | null>(null);
 
   // Set up recording-stopped listener for meeting navigation
   useEffect(() => {
@@ -89,11 +89,14 @@ export function useRecordingStop(
           folder_path?: string;
           meeting_name?: string;
           final_transcript?: Transcript[] | null;
+          mlx_final_receipt?: string | null;
         }>('recording-stopped', async (event) => {
           // Create promise that resolves when sessionStorage is set (prevents race condition)
           recordingStoppedDataRef.current = (async () => {
-            const { folder_path, meeting_name, final_transcript } = event.payload;
-            finalTranscriptRef.current = final_transcript?.length ? final_transcript : null;
+            const { folder_path, meeting_name, final_transcript, mlx_final_receipt } = event.payload;
+            mlxFinalRef.current = folder_path && mlx_final_receipt && final_transcript?.length
+              ? { receipt: mlx_final_receipt, folderPath: folder_path, transcripts: final_transcript }
+              : null;
 
             // Store folder_path and meeting_name for later use in handleRecordingStop
             if (folder_path) {
@@ -132,8 +135,9 @@ export function useRecordingStop(
       return;
     }
     stopInProgressRef.current = true;
-    const finalTranscript = finalTranscriptRef.current;
-    finalTranscriptRef.current = null;
+    const mlxFinal = mlxFinalRef.current;
+    mlxFinalRef.current = null;
+    const finalTranscript = mlxFinal?.transcripts;
 
     // Set status to STOPPING immediately
     setStatus(RecordingStatus.STOPPING);
@@ -155,7 +159,7 @@ export function useRecordingStop(
       setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
       console.log('Waiting for transcription to complete...');
 
-      let transcriptionComplete = finalTranscript !== null;
+      let transcriptionComplete = mlxFinal !== null;
       const MAX_WAIT_TIME = 60000; // 60 seconds maximum wait (increased for longer processing)
       const POLL_INTERVAL = 500; // Check every 500ms
       let elapsedTime = 0;
@@ -247,7 +251,7 @@ export function useRecordingStop(
         const freshTranscripts = finalTranscript ?? [...transcriptsRef.current];
 
         // Get folder_path and meeting_name from recording-stopped event
-        const folderPath = sessionStorage.getItem('last_recording_folder_path');
+        const folderPath = mlxFinal?.folderPath ?? sessionStorage.getItem('last_recording_folder_path');
         const savedMeetingName = sessionStorage.getItem('last_recording_meeting_name');
 
         console.log('💾 Saving COMPLETE transcripts to database...', {
@@ -257,12 +261,10 @@ export function useRecordingStop(
         });
 
         try {
-          const responseData = await storageService.saveMeeting(
-            savedMeetingName || meetingTitle || 'New Meeting',  // PREFER savedMeetingName (backend source)
-            freshTranscripts,
-            folderPath,
-            finalTranscript ? 'replace' : 'patchLive'
-          );
+          const title = savedMeetingName || meetingTitle || 'New Meeting';
+          const responseData = mlxFinal
+            ? await storageService.saveMlxFinalMeeting(title, mlxFinal.folderPath, mlxFinal.receipt)
+            : await storageService.saveMeeting(title, freshTranscripts, folderPath, 'patchLive');
 
           const meetingId = responseData.meeting_id;
           if (!meetingId) {

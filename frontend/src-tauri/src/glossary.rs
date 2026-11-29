@@ -221,7 +221,7 @@ pub async fn apply(pool: &SqlitePool, segments: &mut [TranscriptSegment]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::repositories::transcript::{FolderTranscriptMode, RecordingSaveSegment, TranscriptsRepository};
+    use crate::database::repositories::transcript::{FolderTranscriptMode, MlxFinalizedRecording, PendingMlxFinal, TranscriptsRepository};
 
     fn rule(heard_as: &str, corrected: &str, enabled: bool) -> Rule {
         Rule { id: String::new(), heard_as: heard_as.into(), corrected: corrected.into(), enabled, revision: 0 }
@@ -298,19 +298,27 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("transcripts.json");
         std::fs::write(&path, br#"{"segments":[{"id":"seg_7","text":"Live caption"}]}"#).unwrap();
-        let make_segments = || vec![RecordingSaveSegment {
-            sequence_id: None,
-            segment: TranscriptSegment {
-                id: "synthetic-passage".into(), text: "post gres and postgres; POST GRES! $5".into(),
-                timestamp: "2026-11-29T00:00:00Z".into(), audio_start_time: Some(1.25), audio_end_time: Some(4.5), duration: Some(3.25),
-                speaker_word_times: None,
-            },
+        let make_segments = || vec![TranscriptSegment {
+            id: "synthetic-passage".into(), text: "post gres and postgres; POST GRES! $5".into(),
+            timestamp: "2026-11-29T00:00:00Z".into(), audio_start_time: Some(1.25), audio_end_time: Some(4.5), duration: Some(3.25),
+            speaker_word_times: None,
         }];
-        let earlier = TranscriptsRepository::save_finalized_recording(&pool, "Earlier", make_segments(), None, FolderTranscriptMode::Replace).await.unwrap();
+        let earlier = TranscriptsRepository::save_transcript(&pool, "Earlier", &make_segments(), None).await.unwrap();
         write(&pool, "post gres", "Postgres").await.unwrap();
         write(&pool, "postgres", "PostgreSQL").await.unwrap();
         write(&pool, "$5", "$10").await.unwrap();
-        let later = TranscriptsRepository::save_finalized_recording(&pool, "Later", make_segments(), Some(folder.path().to_string_lossy().into()), FolderTranscriptMode::Replace).await.unwrap();
+        let finalized = MlxFinalizedRecording::persist(&pool, folder.path(), make_segments()).await.unwrap().unwrap();
+        let (receipt, payload) = finalized.handoff();
+        assert_eq!(payload[0].text, "Postgres and PostgreSQL; Postgres! $10");
+        let before_sqlite = std::fs::read(&path).unwrap();
+        let pending = PendingMlxFinal::default();
+        pending.publish(finalized);
+        let folder_path = folder.path().to_str();
+        assert!(pending.take(uuid::Uuid::new_v4(), folder_path).is_none());
+        assert!(pending.take(receipt, Some("not-the-recording-folder")).is_none());
+        let later = pending.take(receipt, folder_path).unwrap().save(&pool, "Later").await.unwrap();
+        assert!(pending.take(receipt, folder_path).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before_sqlite);
         let actual: (String, String, f64, f64, f64) = sqlx::query_as("SELECT transcript,timestamp,audio_start_time,audio_end_time,duration FROM transcripts WHERE meeting_id=?").bind(later).fetch_one(&pool).await.unwrap();
         let expected = "Postgres and PostgreSQL; Postgres! $10";
         assert_eq!(actual, (expected.into(), "2026-11-29T00:00:00Z".into(), 1.25, 4.5, 3.25));
@@ -318,7 +326,88 @@ mod tests {
         assert_eq!(saved["segments"][0]["text"], expected);
         assert_eq!(saved["segments"][0]["id"], "synthetic-passage");
         let original: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id=?").bind(earlier).fetch_one(&pool).await.unwrap();
-        assert_eq!(original, make_segments()[0].segment.text);
+        assert_eq!(original, make_segments()[0].text);
+    }
+
+    #[tokio::test]
+    async fn mlx_final_survives_lost_handoff_and_sqlite_failure() {
+        for with_rules in [false, true] {
+            let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+            sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+            if with_rules {
+                write(&pool, "post gres", "Postgres").await.unwrap();
+                write(&pool, "postgres", "PostgreSQL").await.unwrap();
+            }
+            for fail_sqlite in [false, true] {
+                let folder = tempfile::tempdir().unwrap();
+                let path = folder.path().join("transcripts.json");
+                std::fs::write(&path, br#"{"segments":[{"id":"seg_0","sequence_id":0,"text":"live post gres"}]}"#).unwrap();
+                let segments = crate::audio::common::create_transcript_segments(&[("final post gres".into(), 1250., 4500.)]);
+                let id = segments[0].id.clone();
+                let timestamp = segments[0].timestamp.clone();
+                let finalized = MlxFinalizedRecording::persist(&pool, folder.path(), segments).await.unwrap().unwrap();
+                let (receipt, _) = finalized.handoff();
+                let pending = PendingMlxFinal::default();
+                pending.publish(finalized);
+                let folder_path = folder.path().to_str().unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(saved["segments"], serde_json::json!([{
+                    "id": id, "timestamp": timestamp, "sequence_id": 0,
+                    "text": if with_rules { "final Postgres" } else { "final post gres" },
+                    "audio_start_time": 1.25, "audio_end_time": 4.5, "duration": 3.25,
+                }]));
+
+                if fail_sqlite {
+                    sqlx::query("CREATE TRIGGER fail_insert BEFORE INSERT ON meetings BEGIN SELECT RAISE(ABORT, 'injected meeting insert failure'); END")
+                        .execute(&pool).await.unwrap();
+                    let error = pending.take(receipt, Some(folder_path)).unwrap().save(&pool, "Save fails").await.unwrap_err();
+                    assert!(error.to_string().contains("injected meeting insert failure"));
+                    sqlx::query("DROP TRIGGER fail_insert").execute(&pool).await.unwrap();
+                }
+                // In the lost-handoff case SQLite was never called; discard all native memory.
+                drop(pending);
+                let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings WHERE folder_path = ?")
+                    .bind(folder_path).fetch_one(&pool).await.unwrap();
+                assert_eq!(count, 0);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+                for mode in [FolderTranscriptMode::Preserve, FolderTranscriptMode::PatchLive] {
+                    let live = serde_json::from_value(serde_json::json!([{
+                        "id": "0", "sequence_id": 0, "text": "live post gres", "timestamp": timestamp,
+                    }])).unwrap();
+                    let meeting = TranscriptsRepository::save_finalized_recording(
+                        &pool, "Live recovery", live, Some(folder_path.into()), mode,
+                    ).await.unwrap();
+                    let live_text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id = ?")
+                        .bind(meeting).fetch_one(&pool).await.unwrap();
+                    assert_eq!(live_text, if with_rules { "live Postgres" } else { "live post gres" });
+                    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_mlx_result_and_failed_atomic_write_do_not_publish_a_final() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("transcripts.json");
+        let original = br#"{"segments":[{"id":"seg_7","text":"only live"}]}"#;
+        std::fs::write(&path, original).unwrap();
+        assert!(MlxFinalizedRecording::persist(&pool, folder.path(), vec![]).await.unwrap().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        // Force the atomic rename to fail portably, without leaking the temporary file.
+        let blocked = tempfile::tempdir().unwrap();
+        let blocked_path = blocked.path().join("transcripts.json");
+        std::fs::create_dir(&blocked_path).unwrap();
+        std::fs::write(blocked_path.join("live-snapshot"), original).unwrap();
+        let segments = crate::audio::common::create_transcript_segments(&[("final text".into(), 0., 1000.)]);
+        assert!(MlxFinalizedRecording::persist(&pool, blocked.path(), segments).await.is_err());
+        assert_eq!(std::fs::read(blocked_path.join("live-snapshot")).unwrap(), original);
+        assert_eq!(std::fs::read_dir(blocked.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]

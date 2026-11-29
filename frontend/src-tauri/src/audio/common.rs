@@ -73,7 +73,17 @@ pub(crate) fn create_transcript_segments(transcripts: &[(String, f64, f64)]) -> 
 
 /// Write transcripts.json to a meeting folder (atomic write with temp file)
 pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegment]) -> Result<()> {
-    let json = serde_json::json!({
+    write_transcript_snapshot(folder, segments, false)
+}
+
+pub(crate) fn write_mlx_final_transcripts_json(folder: &Path, segments: &[TranscriptSegment]) -> Result<()> {
+    write_transcript_snapshot(folder, segments, true)
+}
+
+const MLX_FINAL_SOURCE: &str = "mlxFinal";
+
+fn write_transcript_snapshot(folder: &Path, segments: &[TranscriptSegment], mlx_final: bool) -> Result<()> {
+    let mut json = serde_json::json!({
         "version": "1.0",
         "last_updated": chrono::Utc::now().to_rfc3339(),
         "total_segments": segments.len(),
@@ -90,7 +100,10 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
         }).collect::<Vec<_>>()
     });
 
-    persist_transcripts_json(folder, &json)?;
+    if mlx_final {
+        json["source"] = MLX_FINAL_SOURCE.into();
+    }
+    persist_transcripts_json(folder, &json, mlx_final)?;
 
     info!(
         "Wrote transcripts.json with {} segments to {}",
@@ -109,6 +122,10 @@ pub(crate) fn update_recording_transcript_text(
         return Ok(());
     }
     let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("transcripts.json"))?)?;
+    // A missing Stop event must not let a later live save patch the authoritative file.
+    if json["source"].as_str() == Some(MLX_FINAL_SOURCE) {
+        return Ok(());
+    }
     let segments = json["segments"].as_array_mut()
         .ok_or_else(|| anyhow::anyhow!("Recording transcript has no segments array"))?;
     let mut changed = false;
@@ -122,15 +139,18 @@ pub(crate) fn update_recording_transcript_text(
     }
     if changed {
         json["last_updated"] = chrono::Utc::now().to_rfc3339().into();
-        persist_transcripts_json(folder, &json)?;
+        persist_transcripts_json(folder, &json, false)?;
     }
     anyhow::ensure!(corrections.is_empty(), "Corrected segment missing from recording folder");
     Ok(())
 }
 
-fn persist_transcripts_json(folder: &Path, json: &serde_json::Value) -> Result<()> {
+fn persist_transcripts_json(folder: &Path, json: &serde_json::Value, sync: bool) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
     temporary.write_all(&serde_json::to_vec_pretty(json)?)?;
+    if sync {
+        temporary.as_file().sync_all()?;
+    }
     temporary.persist(folder.join("transcripts.json"))?;
     Ok(())
 }

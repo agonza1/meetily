@@ -360,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn glossary_rewrite_in_authoritative_save_preserves_neighbor_attribution() {
-        use crate::{audio::diarization::TextBoundWordTimes, database::repositories::transcript::{FolderTranscriptMode, RecordingSaveSegment, TranscriptsRepository}};
+        use crate::{audio::diarization::TextBoundWordTimes, database::repositories::transcript::{MlxFinalizedRecording, PendingMlxFinal, TranscriptsRepository}};
 
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
@@ -376,6 +376,10 @@ mod tests {
         })).unwrap();
         rule.validate_edit("Acme ships", corrected).unwrap();
         rule.insert(&mut tx).await.unwrap();
+        let second_rule: crate::glossary::Remember = serde_json::from_value(serde_json::json!({
+            "heardAs": "Acme Corporation", "corrected": "Should not cascade", "startByte": 0,
+        })).unwrap();
+        second_rule.insert(&mut tx).await.unwrap();
         tx.commit().await.unwrap();
 
         let mut segments = crate::audio::common::create_transcript_segments(&[
@@ -387,11 +391,20 @@ mod tests {
                 WordTime { byte: 0, sample: samples[0] }, WordTime { byte: 4, sample: samples[1] },
             ]));
         }
-        let payload = serde_json::to_value(&segments).unwrap();
-        let input: Vec<RecordingSaveSegment> = serde_json::from_value(payload).unwrap();
-        let id = TranscriptsRepository::save_finalized_recording(
-            &pool, "Fixture", input, Some(folder.path().to_str().unwrap().into()), FolderTranscriptMode::Replace,
-        ).await.unwrap();
+        let sources = serde_json::to_value(&segments).unwrap();
+        let finalized = MlxFinalizedRecording::persist(&pool, folder.path(), segments).await.unwrap().unwrap();
+        let (receipt, handoff) = finalized.handoff();
+        assert_eq!(handoff[0].text, corrected);
+        assert!(handoff[0].speaker_word_times.is_none());
+        assert!(handoff[1].speaker_word_times.is_some());
+        let bytes = std::fs::read(&transcript).unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM meetings").fetch_one(&pool).await.unwrap();
+        assert_eq!(count, 0);
+        let pending = PendingMlxFinal::default();
+        pending.publish(finalized);
+        let id = pending.take(receipt, folder.path().to_str()).unwrap().save(&pool, "Fixture").await.unwrap();
+        assert!(pending.take(receipt, folder.path().to_str()).is_none());
+        assert_eq!(std::fs::read(transcript).unwrap(), bytes);
         let clock: String = sqlx::query_scalar("SELECT speaker_audio_clock FROM meetings WHERE id = ?")
             .bind(&id).fetch_one(&pool).await.unwrap();
         assert_eq!(clock, "saved");
@@ -403,18 +416,20 @@ mod tests {
         assert!(corrected.is_char_boundary(4) && stored[0].6.is_none());
         assert_eq!(stored[1].1, "Next item");
         assert!(stored[1].6.is_some());
-        let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(transcript).unwrap()).unwrap();
+        let exported: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         for (i, row) in stored.iter().enumerate() {
-            let source = &segments[i];
+            let source = &sources[i];
             let output = &exported["segments"][i];
-            assert_eq!(output["id"], source.id);
+            assert_eq!(output["id"], source["id"]);
             assert_eq!(output["text"], row.1);
             assert_eq!(output["timestamp"], row.2);
-            assert_eq!(row.2, source.timestamp);
+            assert_eq!(output["timestamp"], source["timestamp"]);
             assert_eq!(output["audio_start_time"], row.3);
             assert_eq!(output["audio_end_time"], row.4);
             assert_eq!(output["duration"], row.5);
-            assert_eq!((Some(row.3), Some(row.4), Some(row.5)), (source.audio_start_time, source.audio_end_time, source.duration));
+            for key in ["audio_start_time", "audio_end_time", "duration"] {
+                assert_eq!(output[key], source[key]);
+            }
         }
 
         let timeline = Timeline::from_rttm(concat!(

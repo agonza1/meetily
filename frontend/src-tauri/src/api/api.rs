@@ -10,7 +10,7 @@ use crate::{
         models::MeetingModel,
         repositories::{
             meeting::MeetingsRepository, setting::SettingsRepository,
-            transcript::{FolderTranscriptMode, RecordingSaveSegment, TranscriptsRepository},
+            transcript::{FolderTranscriptMode, RecordingSaveSegment, TranscriptsRepository, PENDING_MLX_FINAL},
         },
     },
     state::AppState,
@@ -1007,6 +1007,7 @@ pub async fn api_save_transcript<R: Runtime>(
     folder_path: Option<String>,
     auth_token: Option<String>,
     folder_transcript_mode: Option<FolderTranscriptMode>,
+    mlx_final_receipt: Option<uuid::Uuid>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Transcript save requested; transcript_count={}, folder_configured={}, auth_present={}",
@@ -1015,33 +1016,32 @@ pub async fn api_save_transcript<R: Runtime>(
         auth_token.is_some()
     );
 
-    let transcripts_to_save: Vec<RecordingSaveSegment> = transcripts
-        .into_iter()
-        .map(serde_json::from_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            log_error!("Failed to parse transcript segments: {}", e);
-            format!("Invalid transcript data format: {}. Please check the data structure.", e)
-        })?;
-
-
     let pool = state.db_manager.pool();
-
-    // Now, call the repository with the correctly typed data.
     let folder_mode = folder_transcript_mode.unwrap_or_default();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let analyze_after_stop = folder_path.is_some() && !matches!(folder_mode, FolderTranscriptMode::Preserve);
+    let analyze_after_stop = folder_path.is_some()
+        && (mlx_final_receipt.is_some() || matches!(folder_mode, FolderTranscriptMode::PatchLive));
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let _ = app;
-    match TranscriptsRepository::save_finalized_recording(
-        pool,
-        &meeting_title,
-        transcripts_to_save,
-        folder_path,
-        folder_mode,
-    )
-    .await
-    {
+    let saved = if let Some(receipt) = mlx_final_receipt {
+        // A caller-provided flag or transcript payload cannot bypass glossary processing.
+        let finalized = PENDING_MLX_FINAL.take(receipt, folder_path.as_deref())
+            .ok_or("The finalized transcript handoff is no longer available.")?;
+        finalized.save(pool, &meeting_title).await
+    } else {
+        let transcripts_to_save: Vec<RecordingSaveSegment> = transcripts
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                log_error!("Failed to parse transcript segments: {}", e);
+                format!("Invalid transcript data format: {}. Please check the data structure.", e)
+            })?;
+        TranscriptsRepository::save_finalized_recording(
+            pool, &meeting_title, transcripts_to_save, folder_path, folder_mode,
+        ).await
+    };
+    match saved {
         Ok(meeting_id) => {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if analyze_after_stop { crate::audio::diarization::after_save(app, meeting_id.clone()); }

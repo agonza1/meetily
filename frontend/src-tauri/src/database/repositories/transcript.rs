@@ -2,6 +2,7 @@ use crate::api::{TranscriptSearchResult, TranscriptSegment};
 use chrono::Utc;
 use sqlx::{Connection, Error as SqlxError, SqlitePool};
 use log::{error, info};
+use std::{path::Path, sync::Mutex};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
@@ -19,7 +20,64 @@ pub enum FolderTranscriptMode {
     #[default]
     Preserve,
     PatchLive,
-    Replace,
+}
+
+// One native Stop handoff, bounded even if the WebView never receives the event.
+pub(crate) static PENDING_MLX_FINAL: PendingMlxFinal = PendingMlxFinal(Mutex::new(None));
+
+#[derive(Default)]
+pub(crate) struct PendingMlxFinal(Mutex<Option<MlxFinalizedRecording>>);
+
+pub(crate) struct MlxFinalizedRecording {
+    receipt: Uuid,
+    folder: String,
+    segments: Vec<TranscriptSegment>,
+}
+
+impl PendingMlxFinal {
+    pub(crate) fn publish(&self, final_recording: MlxFinalizedRecording) {
+        *self.0.lock().unwrap() = Some(final_recording);
+    }
+
+    pub(crate) fn take(&self, receipt: Uuid, folder: Option<&str>) -> Option<MlxFinalizedRecording> {
+        let mut pending = self.0.lock().unwrap();
+        if pending.as_ref().is_some_and(|recording| {
+            recording.receipt == receipt && Some(recording.folder.as_str()) == folder
+        }) {
+            pending.take()
+        } else {
+            None
+        }
+    }
+}
+
+impl MlxFinalizedRecording {
+    pub(crate) async fn persist(
+        pool: &SqlitePool,
+        folder: &Path,
+        mut segments: Vec<TranscriptSegment>,
+    ) -> anyhow::Result<Option<Self>> {
+        if segments.is_empty() {
+            return Ok(None);
+        }
+        for index in crate::glossary::apply(pool, &mut segments).await {
+            segments[index].speaker_word_times = None;
+        }
+        let folder_path = folder.to_owned();
+        let segments = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            crate::audio::common::write_mlx_final_transcripts_json(&folder_path, &segments)?;
+            Ok(segments)
+        }).await??;
+        Ok(Some(Self { receipt: Uuid::new_v4(), folder: folder.to_string_lossy().into_owned(), segments }))
+    }
+
+    pub(crate) fn handoff(&self) -> (Uuid, &[TranscriptSegment]) {
+        (self.receipt, &self.segments)
+    }
+
+    pub(crate) async fn save(self, pool: &SqlitePool, title: &str) -> Result<String, SqlxError> {
+        TranscriptsRepository::save_with_clock(pool, title, &self.segments, Some(self.folder), Some("saved")).await
+    }
 }
 
 impl TranscriptsRepository {
@@ -46,9 +104,6 @@ impl TranscriptsRepository {
                             .collect::<anyhow::Result<_>>()?;
                         crate::audio::common::update_recording_transcript_text(folder, corrections)
                     }
-                    FolderTranscriptMode::Replace => {
-                        crate::audio::common::write_transcripts_json(folder, &segments)
-                    }
                 }
             })
             .await;
@@ -68,6 +123,16 @@ impl TranscriptsRepository {
         transcripts: &[TranscriptSegment],
         folder_path: Option<String>,
     ) -> Result<String, SqlxError> {
+        Self::save_with_clock(pool, meeting_title, transcripts, folder_path, None).await
+    }
+
+    async fn save_with_clock(
+        pool: &SqlitePool,
+        meeting_title: &str,
+        transcripts: &[TranscriptSegment],
+        folder_path: Option<String>,
+        audio_clock: Option<&str>,
+    ) -> Result<String, SqlxError> {
         let meeting_id = format!("meeting-{}", Uuid::new_v4());
 
         let mut conn = pool.acquire().await?;
@@ -84,7 +149,7 @@ impl TranscriptsRepository {
         .bind(now)
         .bind(now)
         .bind(&folder_path)
-        .bind(transcripts.iter().any(|row| row.speaker_word_times.is_some()).then_some("saved"))
+        .bind(audio_clock)
         .execute(&mut *transaction)
         .await;
 
@@ -111,7 +176,7 @@ impl TranscriptsRepository {
             .bind(segment.audio_end_time)
             .bind(segment.duration)
             // A text transform before INSERT cannot be caught by the edit trigger.
-            .bind(segment.speaker_word_times.as_ref()
+            .bind(audio_clock.and(segment.speaker_word_times.as_ref())
                 .filter(|times| times.for_text(&segment.text).is_some())
                 .and_then(|times| serde_json::to_string(times).ok()))
             .execute(&mut *transaction)
@@ -290,7 +355,7 @@ mod edit_tests {
         changed.text = changed.text.replace("Acme", "Acme Corporation");
         assert!(changed.text.is_char_boundary(4));
         let neighbor = row("Next item", 75.0);
-        let saved = TranscriptsRepository::save_transcript(&pool, "Meeting", &[changed, neighbor], None)
+        let saved = TranscriptsRepository::save_with_clock(&pool, "Meeting", &[changed, neighbor], None, Some("saved"))
             .await.unwrap();
         let clock: String = sqlx::query_scalar("SELECT speaker_audio_clock FROM meetings WHERE id = ?")
             .bind(&saved).fetch_one(&pool).await.unwrap();

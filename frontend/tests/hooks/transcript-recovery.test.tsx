@@ -3,6 +3,22 @@ import * as tauri from '@tauri-apps/api/core';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { useTranscriptRecovery } from '../../src/hooks/useTranscriptRecovery';
 import { indexedDBService } from '../../src/services/indexedDBService';
+import { storageService } from '../../src/services/storageService';
+
+test('MLX save sends a native receipt instead of resubmitting transcript text', async () => {
+  const invoke = spyOn(tauri, 'invoke').mockImplementation(async <T,>(): Promise<T> => (
+    { meeting_id: 'final-meeting' } as T
+  ));
+  try {
+    const result = await storageService.saveMlxFinalMeeting('Final', '/synthetic/final', 'native-receipt');
+    expect(result).toEqual({ meeting_id: 'final-meeting' });
+    expect(invoke).toHaveBeenCalledWith('api_save_transcript', {
+      meetingTitle: 'Final', folderPath: '/synthetic/final', transcripts: [], mlxFinalReceipt: 'native-receipt',
+    });
+  } finally {
+    invoke.mockRestore();
+  }
+});
 
 test('recovery retains the recording folder link but does not replace its native transcript', async () => {
   const meetingId = 'interrupted-meeting';
