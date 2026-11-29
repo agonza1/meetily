@@ -262,11 +262,33 @@ fn normalize_audio_samples(mut samples: Vec<f32>) -> Vec<f32> {
 }
 
 /// Check if a file extension requires ffmpeg pre-conversion
-fn needs_ffmpeg_conversion(path: &Path) -> bool {
+pub(super) fn needs_ffmpeg_conversion(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|ext| FFMPEG_ONLY_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+// Both batch ASR and diarization must leave audio selection to FFmpeg for these formats.
+pub(super) const FFMPEG_BATCH_SELECTION: &str = "-vn";
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn has_single_native_audio_track(path: &Path) -> bool {
+    probe_audio(path).is_ok_and(|format| {
+        format.tracks().iter().filter(|t| t.codec_params.codec != CODEC_TYPE_NULL).count() == 1
+    })
+}
+
+fn probe_audio(path: &Path) -> Result<Box<dyn symphonia::core::formats::FormatReader>> {
+    let file = std::fs::File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    Ok(symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())?
+        .format)
 }
 
 /// Convert an audio file to WAV using ffmpeg for formats Symphonia can't decode.
@@ -323,7 +345,7 @@ fn convert_to_wav_with_ffmpeg(
     command
         .args([
             "-i", input_str,
-            "-vn",                  // Strip video tracks
+            FFMPEG_BATCH_SELECTION,
             "-acodec", "pcm_s16le", // Output PCM WAV (Symphonia handles natively)
             "-y",                   // Overwrite without prompt
             output_str,
@@ -420,29 +442,8 @@ pub fn decode_audio_file_with_progress(
             (None, Cow::Borrowed(path))
         };
 
-    // Open the file (use decode_path which may be the temp WAV)
-    let file = std::fs::File::open(decode_path.as_ref())
-        .map_err(|e| anyhow!("Failed to open audio file '{}': {}", decode_path.display(), e))?;
-
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-    // Set up format hint based on file extension
-    let mut hint = Hint::new();
-    if let Some(ext) = decode_path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-
-    // Probe the file format
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|e| anyhow!("Failed to probe audio format: {}", e))?;
-
-    let mut format = probed.format;
+    let mut format = probe_audio(&decode_path)
+        .map_err(|e| anyhow!("Failed to open or probe audio file '{}': {}", decode_path.display(), e))?;
 
     // Find the first audio track
     let track = format

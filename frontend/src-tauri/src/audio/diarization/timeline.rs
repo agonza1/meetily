@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 const MAX_TURNS: usize = 200_000;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Attribution<'a> {
     Speaker(&'a str),
     Overlap,

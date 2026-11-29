@@ -10,6 +10,7 @@ import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
 import { Pencil } from "lucide-react";
+import { SpeakerPassages } from "./MeetingDetails/SpeakerPassages";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
@@ -108,11 +109,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
                             <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
                         </div>
                     ) : speakerText?.length ? (
-                        <div className="text-base text-gray-800 leading-relaxed">
-                            {speakerText.map((part, index) => (
-                                <p key={index}><span className="mr-2 rounded bg-gray-100 px-1.5 py-0.5 text-xs font-medium text-gray-700">{part.label}</span>{part.text.trim()}</p>
-                            ))}
-                        </div>
+                        <SpeakerPassages groups={speakerText} />
                     ) : (
                         <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
                     )}

@@ -7,7 +7,14 @@ pub(crate) use word_times::{TextBoundWordTimes, WordTime};
 pub(crate) struct SpeakerText {
     pub label: String,
     pub text: String,
+    pub kind: SpeakerKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
 }
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SpeakerKind { Speaker, Overlap, Unknown }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod assets;

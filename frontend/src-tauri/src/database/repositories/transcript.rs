@@ -76,7 +76,7 @@ impl MlxFinalizedRecording {
     }
 
     pub(crate) async fn save(self, pool: &SqlitePool, title: &str) -> Result<String, SqlxError> {
-        TranscriptsRepository::save_with_clock(pool, title, &self.segments, Some(self.folder), Some("saved")).await
+        TranscriptsRepository::save_with_clock(pool, title, &self.segments, Some(self.folder), Some("mlx")).await
     }
 }
 

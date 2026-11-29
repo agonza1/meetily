@@ -19,7 +19,9 @@ type SpeakerState = {
   installed: boolean;
   automatic: boolean;
   aligned: boolean;
+  alignment_notice?: string;
   speakers: Record<string, string>;
+  display_names?: Record<string, string>;
   turns: { speaker: string; start: number; end: number }[];
   job?: Progress;
 };
@@ -140,7 +142,7 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged }: {
       {(status || (busy && !ownJob)) && <p role="status" className="mt-1 text-xs">{status || 'A different meeting is being analyzed.'}</p>}
       {error && <p role="alert" className="mt-1 text-xs text-red-700">{error}</p>}
       {names.length > 0 && <div className="mt-2 flex max-h-24 flex-wrap gap-1.5 overflow-auto">
-        {names.map(([id, name]) => <button key={id} className={button} title={`Rename ${name}`} onClick={() => setRename({ id, name })}>{name}</button>)}
+        {names.map(([id, name]) => <button key={id} className={button} title={`Rename ${state.display_names?.[id] ?? name}`} onClick={() => setRename({ id, name })}>{state.display_names?.[id] ?? name}</button>)}
       </div>}
       {rename && <form className="mt-2 flex flex-wrap items-center gap-2" onSubmit={event => {
         event.preventDefault();
@@ -155,12 +157,12 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged }: {
         <button className={button} disabled={saving || !rename.name.trim()}>Save name</button>
         <button type="button" className={button} onClick={() => setRename(undefined)}>Cancel rename</button>
       </form>}
-      {names.length > 0 && !state.aligned && <p className="mt-2 text-xs text-gray-600">This transcript does not have a verified saved-audio clock. Labels are available in the audio timeline, not assigned to text. Retranscribe from saved audio to align the text.</p>}
+      {state.alignment_notice && <p className="mt-2 text-xs text-gray-600">{state.alignment_notice}</p>}
       {state.turns.length > 0 && <div className="mt-2 text-xs">
         <button type="button" className="underline" aria-expanded={showTurns} onClick={() => setShowTurns(!showTurns)}>{showTurns ? 'Hide audio timeline' : 'Show audio timeline'}</button>
         {showTurns && <div className="mt-1 max-h-28 overflow-auto">
           <p>Intersecting times indicate overlapping speech.</p>
-          <ol>{state.turns.slice(0, turnLimit).map((turn, i) => <li key={i}>{clock(turn.start)}–{clock(turn.end)}: {state.speakers[turn.speaker]}</li>)}</ol>
+          <ol>{state.turns.slice(0, turnLimit).map((turn, i) => <li key={i}>{clock(turn.start)}–{clock(turn.end)}: {state.display_names?.[turn.speaker] ?? state.speakers[turn.speaker]}</li>)}</ol>
           {turnLimit < state.turns.length && <button type="button" className="underline" onClick={() => setTurnLimit(turnLimit + 30)}>Show more turns</button>}
         </div>}
       </div>}

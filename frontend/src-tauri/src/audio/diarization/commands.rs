@@ -1,4 +1,4 @@
-use super::{assets, timeline::{Attribution, Timeline}, worker, SpeakerText, Turn, WordTime};
+use super::{assets, timeline::{Attribution, Timeline}, worker, SpeakerKind, SpeakerText, Turn, WordTime};
 use crate::{api::api::MeetingTranscript, state::AppState};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,51 @@ struct Analysis {
     turns: Vec<Turn>,
     names: BTreeMap<String, String>,
     next_id: u32,
+    #[serde(default)]
+    stream: Option<SpeechStream>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum SpeechStream { First, BatchAuto, NativeSingle, Unverified }
+
+fn batch_clock(clock: Option<&str>) -> bool {
+    matches!(clock, Some("batch" | "saved"))
+}
+
+async fn stream_for(audio: &Path, clock: Option<&str>, legacy_batch: bool, cancel: &CancellationToken) -> SpeechStream {
+    use super::super::decoder::{has_single_native_audio_track, needs_ffmpeg_conversion};
+    if clock == Some("mlx") || !(batch_clock(clock) || legacy_batch) {
+        SpeechStream::First
+    } else if needs_ffmpeg_conversion(audio) {
+        SpeechStream::BatchAuto
+    } else if {
+        let path = audio.to_owned();
+        tokio::task::spawn_blocking(move || has_single_native_audio_track(&path)).await.unwrap_or(false)
+    } && ffmpeg_has_one_audio_stream(audio, cancel).await {
+        SpeechStream::NativeSingle
+    } else {
+        SpeechStream::Unverified
+    }
+}
+
+async fn ffmpeg_has_one_audio_stream(audio: &Path, cancel: &CancellationToken) -> bool {
+    let Some(ffmpeg) = super::super::ffmpeg::find_local_ffmpeg_path() else { return false; };
+    let mut command = tokio::process::Command::new(ffmpeg);
+    // Stream-copy headers only. Neither decode the meeting nor depend on a separate ffprobe binary.
+    command.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i"]).arg(audio)
+        .args(["-map", "0:a", "-c", "copy", "-t", "0", "-f", "framecrc", "pipe:1"]);
+    worker::capture(command, cancel, Duration::from_secs(5), |_| {}).await.is_ok_and(|output| {
+        output.split(|byte| *byte == b'\n').filter(|line| line.starts_with(b"#media_type ")).count() == 1
+            && output.split(|byte| *byte == b'\n').any(|line| line == b"#media_type 0: audio")
+    })
+}
+
+fn aligned(analysis: &Analysis, clock: Option<&str>, legacy_batch: bool) -> bool {
+    match analysis.stream {
+        Some(SpeechStream::First) => clock == Some("mlx"),
+        Some(SpeechStream::BatchAuto | SpeechStream::NativeSingle) => clock != Some("mlx") && (batch_clock(clock) || legacy_batch),
+        _ => false,
+    }
 }
 
 #[derive(Serialize)]
@@ -67,7 +112,9 @@ pub(crate) struct SpeakerState {
     installed: bool,
     automatic: bool,
     aligned: bool,
+    alignment_notice: Option<&'static str>,
     speakers: BTreeMap<String, String>,
+    display_names: BTreeMap<String, String>,
     turns: Vec<Turn>,
     job: Option<Progress>,
 }
@@ -87,8 +134,7 @@ fn pack_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf> {
     Ok(app.path().app_local_data_dir()?.join("speaker-models").join(assets::PACK))
 }
 
-fn trusted_clock(folder: Option<&str>, clock: Option<&str>) -> bool {
-    if clock == Some("saved") { return true; }
+fn legacy_batch(folder: Option<&str>) -> bool {
     // Legacy import and retranscription rows use the decoded file clock. Live
     // VAD timestamps can drift against concatenated AAC checkpoints.
     folder.and_then(|path| std::fs::File::open(Path::new(path).join("metadata.json")).ok())
@@ -111,15 +157,27 @@ pub(crate) async fn speaker_state<R: Runtime>(app: AppHandle<R>, state: State<'_
     let (folder, clock, json) = meeting(pool, &meeting_id).await.map_err(public_error)?;
     let audio = audio_path(folder.as_deref()).and_then(|path| identify_file(&path)).ok();
     let analysis = read_analysis(json.as_deref()).filter(|a| Some(&a.audio) == audio.as_ref());
+    let legacy = clock.is_none() && legacy_batch(folder.as_deref());
+    let aligned = analysis.as_ref().is_some_and(|a| aligned(a, clock.as_deref(), legacy));
+    let alignment_notice = analysis.as_ref().filter(|_| !aligned).map(|a| {
+        if a.stream.is_none() || (batch_clock(clock.as_deref()) && a.stream == Some(SpeechStream::First)) {
+            "Analyze again to verify which audio track matches this transcript."
+        } else if a.stream == Some(SpeechStream::Unverified) {
+            "The transcript's audio track could not be verified. The timeline shows the first audio track only. To label the text, import a single-track copy of the intended audio."
+        } else {
+            "This transcript does not have a verified saved-audio clock. Labels are available in the audio timeline only. Retranscribe from saved audio to align the text."
+        }
+    });
     let (speakers, turns) = analysis.map_or_else(Default::default, |a| {
         let ids: BTreeSet<_> = a.turns.iter().map(|turn| turn.speaker.as_str()).collect();
         let names = a.names.into_iter().filter(|(id, _)| ids.contains(id.as_str())).collect();
         (names, a.turns)
     });
+    let display_names = display_names(&speakers);
     Ok(SpeakerState {
         available: audio.is_some(), installed: pack_path(&app).is_ok_and(|p| assets::looks_installed(&p)),
-        automatic: automatic(pool).await.map_err(public_error)?, aligned: trusted_clock(folder.as_deref(), clock.as_deref()),
-        speakers, turns, job: ACTIVE.lock().unwrap().as_ref().map(|j| j.progress.clone())
+        automatic: automatic(pool).await.map_err(public_error)?, aligned, alignment_notice,
+        speakers, display_names, turns, job: ACTIVE.lock().unwrap().as_ref().map(|j| j.progress.clone())
             .or_else(|| LAST.lock().unwrap().as_ref().filter(|job| job.meeting_id == meeting_id).cloned()),
     })
 }
@@ -201,16 +259,18 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     ensure!(!recording_or_stopping() && !is_import_in_progress() && !is_retranscription_in_progress(), "Wait for recording or transcription to finish, then retry speaker analysis.");
     let state = app.state::<AppState>();
     let pool = state.db_manager.pool();
-    let (folder, _, _) = meeting(pool, id).await?;
+    let (folder, clock, _) = meeting(pool, id).await?;
     let audio = audio_path(folder.as_deref())?;
+    let legacy = clock.is_none() && legacy_batch(folder.as_deref());
     let identity = identify_file(&audio).map_err(|_| anyhow!(NO_AUDIO))?;
+    let stream = stream_for(&audio, clock.as_deref(), legacy, cancel).await;
     let pack = pack_path(app)?;
     assets::prepare(&pack, allow_download, cancel, |done, total| publish(app, id, "downloading", done, Some(total), None)).await
         .map_err(|e| { log::warn!("Local speaker pack setup failed: {e}"); anyhow!("Could not verify or download the local speaker pack. Check your connection and retry.") })?;
 
     let scratch = tempfile::tempdir_in(pack.parent().context("Speaker cache unavailable")?)?;
     let pcm = scratch.path().join("audio.wav");
-    let duration = decode(&audio, &pcm, cancel, |elapsed| publish(app, id, "decoding", elapsed.as_secs(), None, None)).await?;
+    let duration = decode(&audio, &pcm, stream, cancel, |elapsed| publish(app, id, "decoding", elapsed.as_secs(), None, None)).await?;
     let timeline = worker::analyze(&pack.join("speakrs"), &pack, &pcm, duration, cancel, |elapsed| {
         publish(app, id, "analyzing", elapsed.as_secs(), None, None);
     }).await.map_err(worker_error)?;
@@ -220,10 +280,11 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     // Obtain the write lock before reading names. A rename that completed while
     // inference was running must be included in the result, not overwritten.
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let (current_folder, prev): (Option<String>, Option<String>) = sqlx::query_as("SELECT m.folder_path, a.analysis FROM meetings m LEFT JOIN meeting_speaker_analysis a ON a.meeting_id = m.id WHERE m.id = ?")
+    let (current_folder, current_clock, prev): (Option<String>, Option<String>, Option<String>) = sqlx::query_as("SELECT m.folder_path, m.speaker_audio_clock, a.analysis FROM meetings m LEFT JOIN meeting_speaker_analysis a ON a.meeting_id = m.id WHERE m.id = ?")
         .bind(id).fetch_one(&mut *tx).await?;
-    ensure!(current_folder == folder && audio_path(current_folder.as_deref()).and_then(|p| identify_file(&p)).ok().as_ref() == Some(&identity), "Saved audio changed. Reopen the meeting and retry.");
-    let analysis = stabilize(identity, timeline.turns(), read_analysis(prev.as_deref()));
+    ensure!(current_folder == folder && current_clock == clock && audio_path(current_folder.as_deref()).and_then(|p| identify_file(&p)).ok().as_ref() == Some(&identity), "Saved audio changed. Reopen the meeting and retry.");
+    let mut analysis = stabilize(identity, timeline.turns(), read_analysis(prev.as_deref()));
+    analysis.stream = Some(stream);
     sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES (?, ?) ON CONFLICT(meeting_id) DO UPDATE SET analysis = excluded.analysis")
         .bind(id).bind(serde_json::to_string(&analysis)?).execute(&mut *tx).await?;
     ensure!(!cancel.is_cancelled(), "Speaker analysis cancelled");
@@ -231,11 +292,16 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     Ok(())
 }
 
-async fn decode(audio: &Path, wav: &Path, cancel: &CancellationToken, progress: impl FnMut(Duration)) -> Result<f64> {
+async fn decode(audio: &Path, wav: &Path, stream: SpeechStream, cancel: &CancellationToken, progress: impl FnMut(Duration)) -> Result<f64> {
     let ffmpeg = super::super::ffmpeg::find_local_ffmpeg_path().context("Local audio decoder unavailable")?;
     let mut command = tokio::process::Command::new(ffmpeg);
-    command.args(["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i"]).arg(audio)
-        .args(["-map", "0:a:0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_f32le", "-t", "7201", "-f", "wav"]).arg(wav);
+    command.args(["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-i"]).arg(audio);
+    if stream == SpeechStream::BatchAuto {
+        command.arg(super::super::decoder::FFMPEG_BATCH_SELECTION);
+    } else {
+        command.args(["-map", "0:a:0"]);
+    }
+    command.args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_f32le", "-t", "7201", "-f", "wav"]).arg(wav);
     worker::capture(command, cancel, Duration::from_secs(120), progress).await.map_err(worker_error)?;
     let bytes = tokio::fs::metadata(wav).await?.len();
     ensure!(bytes <= MAX_SECONDS * PCM_BYTES_PER_SECOND + 256, "Speaker analysis supports recordings up to two hours.");
@@ -285,7 +351,7 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
         });
         turns.push(Turn { speaker: id.clone(), ..t.clone() });
     }
-    Analysis { version: assets::PACK.into(), audio, turns, names, next_id }
+    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, stream: None }
 }
 
 #[tauri::command]
@@ -312,51 +378,95 @@ pub(crate) async fn decorate(pool: &SqlitePool, id: &str, rows: &mut [MeetingTra
     let (folder, clock, json) = meeting(pool, id).await?;
     let Some(analysis) = read_analysis(json.as_deref()) else { return Ok(()); };
     if audio_path(folder.as_deref()).and_then(|p| identify_file(&p)).ok().as_ref() != Some(&analysis.audio) { return Ok(()); }
-    let aligned = trusted_clock(folder.as_deref(), clock.as_deref());
+    let aligned = aligned(&analysis, clock.as_deref(), clock.is_none() && legacy_batch(folder.as_deref()));
     let timeline = Timeline::from_turns(analysis.turns);
     let times: BTreeMap<String, String> = if aligned {
         let ids = serde_json::to_string(&rows.iter().map(|row| &row.id).collect::<Vec<_>>())?;
         sqlx::query_as("SELECT id, speaker_word_times FROM transcripts WHERE meeting_id = ? AND speaker_word_times IS NOT NULL AND id IN (SELECT value FROM json_each(?))")
             .bind(id).bind(ids).fetch_all(pool).await?.into_iter().collect()
     } else { BTreeMap::new() };
+    let names = display_names(&analysis.names);
     for row in rows {
         let times: Option<super::TextBoundWordTimes> = times.get(&row.id).and_then(|raw| serde_json::from_str(raw).ok());
         let words = times.as_ref().and_then(|times| times.for_text(&row.text));
         let bounds = aligned.then(|| row.audio_start_time.zip(row.audio_end_time)).flatten();
-        row.speaker_text = Some(annotate(&timeline, &analysis.names, &row.text, bounds, words));
+        row.speaker_text = Some(annotate(&timeline, &names, &row.text, bounds, words));
     }
     Ok(())
 }
 
+fn display_names(names: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut counts = BTreeMap::new();
+    for name in names.values() { *counts.entry(name.trim().to_lowercase()).or_insert(0) += 1; }
+    names.iter().map(|(id, name)| {
+        let key = name.trim().to_lowercase();
+        // Reserve the disambiguation prefix too, so a custom name cannot impersonate it.
+        let label = if matches!(key.as_str(), "overlap" | "unknown") || key.starts_with('[') || counts[&key] > 1 {
+            format!("[{id}] {name}")
+        } else { name.clone() };
+        (id.clone(), label)
+    }).collect()
+}
+
 fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, bounds: Option<(f64, f64)>, words: Option<&[WordTime]>) -> Vec<SpeakerText> {
-    let label = |attr: Attribution<'_>| match attr {
-        Attribution::Speaker(id) => names.get(id).cloned().unwrap_or_else(|| "Unknown".into()),
-        Attribution::Overlap => "Overlap".into(),
-        Attribution::Unknown => "Unknown".into(),
+    let group = |attr: Attribution<'_>, text: &str| {
+        let (kind, speaker_id, label) = match attr {
+            Attribution::Speaker(id) => (SpeakerKind::Speaker, Some(id.to_owned()), names.get(id).cloned().unwrap_or_else(|| format!("[{id}]"))),
+            Attribution::Overlap => (SpeakerKind::Overlap, None, "Overlap".into()),
+            Attribution::Unknown => (SpeakerKind::Unknown, None, "Unknown".into()),
+        };
+        SpeakerText { kind, speaker_id, label, text: text.into() }
     };
     if let (Some((start, end)), Some(words)) = (bounds, words) {
         if words.first().is_some_and(|word| word.byte == 0)
             && words.iter().all(|w| w.byte < text.len() && text.is_char_boundary(w.byte) && (start..end).contains(&(w.sample as f64 / 16000.0)))
             && words.windows(2).all(|w| w[0].byte < w[1].byte && w[0].sample <= w[1].sample) {
             let mut groups: Vec<SpeakerText> = Vec::new();
+            let mut previous = None;
             for (i, word) in words.iter().enumerate() {
                 let at = word.sample as f64 / 16000.0;
                 let word_end = words.get(i + 1).map_or(text.len(), |w| w.byte);
                 // Start-only clocks are uncertain around a turn; this is a probe, not a word end.
-                let name = label(timeline.attribute((at - 0.04).max(0.0), (at + 0.08).min(end)));
+                let attr = timeline.attribute((at - 0.04).max(0.0), (at + 0.08).min(end));
                 let part = &text[word.byte..word_end];
-                if let Some(last) = groups.last_mut().filter(|last| last.label == name) { last.text.push_str(part); }
-                else { groups.push(SpeakerText { label: name, text: part.into() }); }
+                if let Some(last) = groups.last_mut().filter(|_| previous == Some(attr)) { last.text.push_str(part); }
+                else { groups.push(group(attr, part)); }
+                previous = Some(attr);
             }
             return groups;
         }
     }
-    vec![SpeakerText { label: label(bounds.map_or(Attribution::Unknown, |(start, end)| timeline.attribute(start, end))), text: text.into() }]
+    vec![group(bounds.map_or(Attribution::Unknown, |(start, end)| timeline.attribute(start, end)), text)]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_reserved_and_duplicate_names_keep_distinct_identity_groups() {
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 0 3 <NA> <NA> speaker-1 <NA> <NA>\n",
+            "SPEAKER meeting 1 2 3 <NA> <NA> speaker-2 <NA> <NA>\n",
+        ), "meeting").unwrap();
+        let words = [WordTime { byte: 0, sample: 16000 }, WordTime { byte: 3, sample: 40000 },
+            WordTime { byte: 8, sample: 56000 }, WordTime { byte: 12, sample: 88000 }];
+        let text = "One both two gap";
+        for (a, b) in [("Overlap", "Unknown"), ("Alex", "alex")] {
+            let names = display_names(&BTreeMap::from([("speaker-1".into(), a.into()), ("speaker-2".into(), b.into())]));
+            let groups = annotate(&timeline, &names, text, Some((1.0, 6.0)), Some(&words));
+            assert_eq!(groups.iter().map(|p| (&p.kind, p.speaker_id.as_deref(), p.label.as_str())).collect::<Vec<_>>(), [
+                (&SpeakerKind::Speaker, Some("speaker-1"), format!("[speaker-1] {a}").as_str()),
+                (&SpeakerKind::Overlap, None, "Overlap"),
+                (&SpeakerKind::Speaker, Some("speaker-2"), format!("[speaker-2] {b}").as_str()),
+                (&SpeakerKind::Unknown, None, "Unknown"),
+            ]);
+            assert_eq!(groups.iter().map(|p| p.text.as_str()).collect::<String>(), text);
+            let identical = BTreeMap::from([("speaker-1".into(), "Alex".into()), ("speaker-2".into(), "Alex".into())]);
+            let adjacent = [WordTime { byte: 0, sample: 16000 }, WordTime { byte: 3, sample: 56000 }];
+            assert_eq!(annotate(&timeline, &identical, "One two", Some((1.0, 4.0)), Some(&adjacent)).len(), 2);
+        }
+    }
 
     #[tokio::test]
     async fn glossary_rewrite_in_authoritative_save_preserves_neighbor_attribution() {
@@ -407,7 +517,7 @@ mod tests {
         assert_eq!(std::fs::read(transcript).unwrap(), bytes);
         let clock: String = sqlx::query_scalar("SELECT speaker_audio_clock FROM meetings WHERE id = ?")
             .bind(&id).fetch_one(&pool).await.unwrap();
-        assert_eq!(clock, "saved");
+        assert_eq!(clock, "mlx");
         type Row = (String, String, String, f64, f64, f64, Option<String>);
         let stored: Vec<Row> = sqlx::query_as("SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker_word_times FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time")
             .bind(&id).fetch_all(&pool).await.unwrap();
@@ -437,7 +547,8 @@ mod tests {
             "SPEAKER meeting 1 2 4 <NA> <NA> B <NA> <NA>\n",
             "SPEAKER meeting 1 6 3 <NA> <NA> A <NA> <NA>\n",
         ), "meeting").unwrap();
-        let analysis = stabilize(identify_file(&audio).unwrap(), timeline.turns(), None);
+        let mut analysis = stabilize(identify_file(&audio).unwrap(), timeline.turns(), None);
+        analysis.stream = Some(SpeechStream::First);
         sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES (?, ?)")
             .bind(&id).bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
         let mut rows: Vec<_> = stored.iter().map(|r| MeetingTranscript {
@@ -550,12 +661,47 @@ mod tests {
                 aac
             } else { fixtures.join(format!("{name}.wav")) };
             let wav = sandbox.path().join(format!("{name}.wav"));
-            let duration = decode(&source, &wav, &cancel, |_| {}).await.unwrap();
+            let clock = if name == "two" { "mlx" } else { "batch" };
+            let stream = stream_for(&source, Some(clock), false, &cancel).await;
+            assert_eq!(stream, if name == "two" { SpeechStream::First } else { SpeechStream::NativeSingle });
+            let duration = decode(&source, &wav, stream, &cancel, |_| {}).await.unwrap();
             let timeline = worker::analyze(&pack.join("speakrs"), &pack, &wav, duration, &cancel, |_| {}).await.unwrap();
             assert_eq!(timeline.turns().iter().map(|t| &t.speaker).collect::<BTreeSet<_>>().len(), count);
             assert!(timeline.turns().windows(2).all(|w| w[0].start <= w[1].start));
             if name == "overlap" { assert_eq!(timeline.attribute(10.0, 10.2), Attribution::Overlap); }
         }
+        let mux = |path: &Path| {
+            std::process::Command::new(super::super::super::ffmpeg::find_local_ffmpeg_path().unwrap())
+                .args(["-nostdin", "-v", "error", "-i"]).arg(fixtures.join("two.wav"))
+                .arg("-i").arg(fixtures.join("three.wav"))
+                .args(["-map", "0:a:0", "-map", "1:a:0", "-disposition:a:0", "0", "-disposition:a:1", "default", "-ac:a:1", "2", "-c:a", "pcm_s16le"])
+                .arg(path).status().unwrap().success()
+        };
+        let multitrack = sandbox.path().join("multitrack.mkv");
+        assert!(mux(&multitrack));
+        let asr = crate::audio::decoder::decode_audio_file(&multitrack).unwrap();
+        let reference = crate::audio::decoder::decode_audio_file(&fixtures.join("three.wav")).unwrap();
+        assert_eq!(asr.channels, 2);
+        assert_eq!(asr.samples.len() / 2, reference.samples.len());
+        let batch = stream_for(&multitrack, Some("batch"), false, &cancel).await;
+        assert_eq!(batch, SpeechStream::BatchAuto);
+        assert_eq!(stream_for(&multitrack, Some("saved"), false, &cancel).await, batch);
+        assert_eq!(stream_for(&multitrack, None, true, &cancel).await, batch);
+        for (mode, count) in [(SpeechStream::First, 2), (batch, 3)] {
+            let wav = sandbox.path().join(format!("multitrack-{count}.wav"));
+            let duration = decode(&multitrack, &wav, mode, &cancel, |_| {}).await.unwrap();
+            let timeline = worker::analyze(&pack.join("speakrs"), &pack, &wav, duration, &cancel, |_| {}).await.unwrap();
+            assert_eq!(timeline.turns().iter().map(|turn| &turn.speaker).collect::<BTreeSet<_>>().len(), count);
+            println!("Multitrack MKV {mode:?}: {count} speakers (ASR selects the stereo default track)");
+        }
+        let multitrack_native = sandbox.path().join("multitrack.mov");
+        assert!(mux(&multitrack_native));
+        assert!(!ffmpeg_has_one_audio_stream(&multitrack_native, &cancel).await);
+        assert_eq!(stream_for(&multitrack_native, Some("batch"), false, &cancel).await, SpeechStream::Unverified);
+        let mut result = stabilize(identify_file(&multitrack_native).unwrap(), &[], None);
+        assert!(!aligned(&result, Some("saved"), false)); // No stream evidence in legacy analysis.
+        result.stream = Some(SpeechStream::Unverified);
+        assert!(!aligned(&result, Some("batch"), false));
         let long = fixtures.join("long.wav");
         let result = worker::analyze(&pack.join("speakrs"), &pack, &long, 569.0, &cancel, |elapsed| {
             if elapsed.as_secs() >= 2 { cancel.cancel(); }

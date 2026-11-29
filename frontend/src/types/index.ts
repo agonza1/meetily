@@ -7,6 +7,8 @@ export interface Message {
 export interface SpeakerText {
   label: string;
   text: string;
+  kind?: 'speaker' | 'overlap' | 'unknown';
+  speaker_id?: string;
 }
 
 export interface Transcript {

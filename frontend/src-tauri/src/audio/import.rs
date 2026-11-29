@@ -713,7 +713,7 @@ async fn create_meeting_with_transcripts(
     // Insert meeting
     sqlx::query(
         "INSERT INTO meetings (id, title, created_at, updated_at, folder_path, speaker_audio_clock)
-         VALUES (?, ?, ?, ?, ?, 'saved')",
+         VALUES (?, ?, ?, ?, ?, 'batch')",
     )
     .bind(&meeting_id)
     .bind(title)

@@ -446,7 +446,7 @@ async fn run_retranscription<R: Runtime>(
         .await
         .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
 
-    sqlx::query("UPDATE meetings SET speaker_audio_clock = 'saved' WHERE id = ?")
+    sqlx::query("UPDATE meetings SET speaker_audio_clock = 'batch' WHERE id = ?")
         .bind(&meeting_id).execute(&mut *tx).await?;
 
     for segment in &segments {
