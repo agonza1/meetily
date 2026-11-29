@@ -272,13 +272,6 @@ pub(super) fn needs_ffmpeg_conversion(path: &Path) -> bool {
 // Both batch ASR and diarization must leave audio selection to FFmpeg for these formats.
 pub(super) const FFMPEG_BATCH_SELECTION: &str = "-vn";
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(super) fn has_single_native_audio_track(path: &Path) -> bool {
-    probe_audio(path).is_ok_and(|format| {
-        format.tracks().iter().filter(|t| t.codec_params.codec != CODEC_TYPE_NULL).count() == 1
-    })
-}
-
 fn probe_audio(path: &Path) -> Result<Box<dyn symphonia::core::formats::FormatReader>> {
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());

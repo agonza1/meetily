@@ -64,44 +64,33 @@ struct Analysis {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-enum SpeechStream { First, BatchAuto, NativeSingle, Unverified }
+enum SpeechStream { First, BatchAuto, PcmWave, NativeSingle, Unverified }
 
 fn batch_clock(clock: Option<&str>) -> bool {
     matches!(clock, Some("batch" | "saved"))
 }
 
-async fn stream_for(audio: &Path, clock: Option<&str>, legacy_batch: bool, cancel: &CancellationToken) -> SpeechStream {
-    use super::super::decoder::{has_single_native_audio_track, needs_ffmpeg_conversion};
+async fn stream_for(audio: &Path, clock: Option<&str>, legacy_batch: bool) -> SpeechStream {
+    use super::super::decoder::needs_ffmpeg_conversion;
     if clock == Some("mlx") || !(batch_clock(clock) || legacy_batch) {
         SpeechStream::First
     } else if needs_ffmpeg_conversion(audio) {
         SpeechStream::BatchAuto
     } else if {
         let path = audio.to_owned();
-        tokio::task::spawn_blocking(move || has_single_native_audio_track(&path)).await.unwrap_or(false)
-    } && ffmpeg_has_one_audio_stream(audio, cancel).await {
-        SpeechStream::NativeSingle
+        tokio::task::spawn_blocking(move || super::pcm_clock::verified_pcm_wave(&path)).await.unwrap_or(false)
+    } {
+        SpeechStream::PcmWave
     } else {
         SpeechStream::Unverified
     }
 }
 
-async fn ffmpeg_has_one_audio_stream(audio: &Path, cancel: &CancellationToken) -> bool {
-    let Some(ffmpeg) = super::super::ffmpeg::find_local_ffmpeg_path() else { return false; };
-    let mut command = tokio::process::Command::new(ffmpeg);
-    // Stream-copy headers only. Neither decode the meeting nor depend on a separate ffprobe binary.
-    command.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i"]).arg(audio)
-        .args(["-map", "0:a", "-c", "copy", "-t", "0", "-f", "framecrc", "pipe:1"]);
-    worker::capture(command, cancel, Duration::from_secs(5), |_| {}).await.is_ok_and(|output| {
-        output.split(|byte| *byte == b'\n').filter(|line| line.starts_with(b"#media_type ")).count() == 1
-            && output.split(|byte| *byte == b'\n').any(|line| line == b"#media_type 0: audio")
-    })
-}
-
 fn aligned(analysis: &Analysis, clock: Option<&str>, legacy_batch: bool) -> bool {
     match analysis.stream {
         Some(SpeechStream::First) => clock == Some("mlx"),
-        Some(SpeechStream::BatchAuto | SpeechStream::NativeSingle) => clock != Some("mlx") && (batch_clock(clock) || legacy_batch),
+        Some(SpeechStream::BatchAuto | SpeechStream::PcmWave) => clock != Some("mlx") && (batch_clock(clock) || legacy_batch),
+        // NativeSingle is retained for deserialization and timeline/name access only.
         _ => false,
     }
 }
@@ -162,8 +151,8 @@ pub(crate) async fn speaker_state<R: Runtime>(app: AppHandle<R>, state: State<'_
     let alignment_notice = analysis.as_ref().filter(|_| !aligned).map(|a| {
         if a.stream.is_none() || (batch_clock(clock.as_deref()) && a.stream == Some(SpeechStream::First)) {
             "Analyze again to verify which audio track matches this transcript."
-        } else if a.stream == Some(SpeechStream::Unverified) {
-            "The transcript's audio track could not be verified. The timeline shows the first audio track only. To label the text, import a single-track copy of the intended audio."
+        } else if matches!(a.stream, Some(SpeechStream::NativeSingle | SpeechStream::Unverified)) {
+            "The audio clock could not be verified. Speaker names remain in the audio timeline only. To label the text, export the intended track as a single-track 16-bit PCM WAV and import that WAV. If the file is already PCM WAV, try Analyze again."
         } else {
             "This transcript does not have a verified saved-audio clock. Labels are available in the audio timeline only. Retranscribe from saved audio to align the text."
         }
@@ -263,7 +252,7 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     let audio = audio_path(folder.as_deref())?;
     let legacy = clock.is_none() && legacy_batch(folder.as_deref());
     let identity = identify_file(&audio).map_err(|_| anyhow!(NO_AUDIO))?;
-    let stream = stream_for(&audio, clock.as_deref(), legacy, cancel).await;
+    let stream = stream_for(&audio, clock.as_deref(), legacy).await;
     let pack = pack_path(app)?;
     assets::prepare(&pack, allow_download, cancel, |done, total| publish(app, id, "downloading", done, Some(total), None)).await
         .map_err(|e| { log::warn!("Local speaker pack setup failed: {e}"); anyhow!("Could not verify or download the local speaker pack. Check your connection and retry.") })?;
@@ -442,6 +431,68 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn single_track_aac_edit_list_does_not_label_unaligned_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let audio = folder.path().join("audio.m4a");
+        let ffmpeg = super::super::super::ffmpeg::find_local_ffmpeg_path().unwrap();
+        assert!(std::process::Command::new(ffmpeg)
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                "aevalsrc=if(lt(t\\,3)\\,0\\,0.25*sin(2*PI*440*t)):s=48000:d=8",
+                "-c:a", "aac", "-use_editlist", "1"])
+            .arg(&audio).status().unwrap().success());
+        let mut bytes = std::fs::read(&audio).unwrap();
+        let entries: Vec<_> = bytes.windows(8).enumerate()
+            .filter_map(|(i, entry)| (entry == b"\0\0\0\x1celst").then_some(i + 8)).collect();
+        assert_eq!(entries.len(), 1);
+        let start = entries[0];
+        assert_eq!(&bytes[start..start + 8], &[0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(&bytes[start + 8..start + 20], &[0, 0, 31, 64, 0, 0, 4, 0, 0, 1, 0, 0]);
+        bytes[start + 8..start + 12].copy_from_slice(&5000u32.to_be_bytes());
+        bytes[start + 12..start + 16].copy_from_slice(&145024u32.to_be_bytes());
+        std::fs::write(&audio, bytes).unwrap();
+
+        use crate::audio::decoder::decode_audio_file;
+        let asr = decode_audio_file(&audio).unwrap();
+        assert_eq!((asr.channels, asr.sample_rate, asr.samples.len()), (1, 48000, 385024));
+        let peak = |samples: &[f32]| samples.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert_eq!(peak(&asr.samples[..24000]), 0.0);
+        let stream = stream_for(&audio, Some("batch"), false).await;
+        assert_eq!(stream, SpeechStream::Unverified);
+        let wav = folder.path().join("comparison.wav");
+        decode(&audio, &wav, stream, &CancellationToken::new(), |_| {}).await.unwrap();
+        let diarization = decode_audio_file(&wav).unwrap();
+        assert_eq!((diarization.channels, diarization.sample_rate, diarization.samples.len()), (1, 16000, 80000));
+        let first_peak = peak(&diarization.samples[..8000]);
+        assert!(first_peak > 0.2);
+        println!("Edited M4A: batch ASR {:.6} s, opening peak 0; speaker PCM {:.6} s, opening peak {first_peak:.6}",
+            asr.samples.len() as f64 / 48000.0, diarization.samples.len() as f64 / 16000.0);
+        std::fs::remove_file(wav).unwrap();
+
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at, folder_path, speaker_audio_clock) VALUES ('m', 'Test', 'now', 'now', ?, 'batch')")
+            .bind(folder.path().to_str().unwrap()).execute(&pool).await.unwrap();
+        let turn = Turn { start: 0, end: 80000, speaker: "helper-0".into() };
+        let mut analysis = stabilize(identify_file(&audio).unwrap(), &[turn], None);
+        analysis.names.insert("speaker-1".into(), "Keep my name".into());
+        for provenance in [SpeechStream::NativeSingle, stream] {
+            analysis.stream = Some(provenance);
+            let saved = serde_json::to_string(&analysis).unwrap();
+            sqlx::query("INSERT OR REPLACE INTO meeting_speaker_analysis (meeting_id, analysis) VALUES ('m', ?)")
+                .bind(&saved).execute(&pool).await.unwrap();
+            let mut row = [MeetingTranscript { id: "t".into(), text: "Keep this transcript".into(), timestamp: "now".into(),
+                audio_start_time: Some(3.0), audio_end_time: Some(4.0), duration: Some(1.0), speaker_text: None }];
+            decorate(&pool, "m", &mut row).await.unwrap();
+            let group = &row[0].speaker_text.as_ref().unwrap()[0];
+            assert_eq!(group.kind, SpeakerKind::Unknown);
+            assert_eq!(group.text, "Keep this transcript");
+            let retained: String = sqlx::query_scalar("SELECT analysis FROM meeting_speaker_analysis WHERE meeting_id = 'm'")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(retained, saved);
+        }
+    }
 
     #[test]
     fn legacy_reserved_and_duplicate_names_keep_distinct_identity_groups() {
@@ -662,9 +713,15 @@ mod tests {
             } else { fixtures.join(format!("{name}.wav")) };
             let wav = sandbox.path().join(format!("{name}.wav"));
             let clock = if name == "two" { "mlx" } else { "batch" };
-            let stream = stream_for(&source, Some(clock), false, &cancel).await;
-            assert_eq!(stream, if name == "two" { SpeechStream::First } else { SpeechStream::NativeSingle });
+            let stream = stream_for(&source, Some(clock), false).await;
+            assert_eq!(stream, if name == "two" { SpeechStream::First } else { SpeechStream::PcmWave });
             let duration = decode(&source, &wav, stream, &cancel, |_| {}).await.unwrap();
+            if stream == SpeechStream::PcmWave {
+                let asr = crate::audio::decoder::decode_audio_file(&source).unwrap();
+                let speaker_pcm = crate::audio::decoder::decode_audio_file(&wav).unwrap();
+                assert_eq!((asr.sample_rate, asr.channels), (16000, 1));
+                assert_eq!(asr.samples, speaker_pcm.samples, "PCM clocks differ for {name}");
+            }
             let timeline = worker::analyze(&pack.join("speakrs"), &pack, &wav, duration, &cancel, |_| {}).await.unwrap();
             assert_eq!(timeline.turns().iter().map(|t| &t.speaker).collect::<BTreeSet<_>>().len(), count);
             assert!(timeline.turns().windows(2).all(|w| w[0].start <= w[1].start));
@@ -683,10 +740,10 @@ mod tests {
         let reference = crate::audio::decoder::decode_audio_file(&fixtures.join("three.wav")).unwrap();
         assert_eq!(asr.channels, 2);
         assert_eq!(asr.samples.len() / 2, reference.samples.len());
-        let batch = stream_for(&multitrack, Some("batch"), false, &cancel).await;
+        let batch = stream_for(&multitrack, Some("batch"), false).await;
         assert_eq!(batch, SpeechStream::BatchAuto);
-        assert_eq!(stream_for(&multitrack, Some("saved"), false, &cancel).await, batch);
-        assert_eq!(stream_for(&multitrack, None, true, &cancel).await, batch);
+        assert_eq!(stream_for(&multitrack, Some("saved"), false).await, batch);
+        assert_eq!(stream_for(&multitrack, None, true).await, batch);
         for (mode, count) in [(SpeechStream::First, 2), (batch, 3)] {
             let wav = sandbox.path().join(format!("multitrack-{count}.wav"));
             let duration = decode(&multitrack, &wav, mode, &cancel, |_| {}).await.unwrap();
@@ -696,8 +753,7 @@ mod tests {
         }
         let multitrack_native = sandbox.path().join("multitrack.mov");
         assert!(mux(&multitrack_native));
-        assert!(!ffmpeg_has_one_audio_stream(&multitrack_native, &cancel).await);
-        assert_eq!(stream_for(&multitrack_native, Some("batch"), false, &cancel).await, SpeechStream::Unverified);
+        assert_eq!(stream_for(&multitrack_native, Some("batch"), false).await, SpeechStream::Unverified);
         let mut result = stabilize(identify_file(&multitrack_native).unwrap(), &[], None);
         assert!(!aligned(&result, Some("saved"), false)); // No stream evidence in legacy analysis.
         result.stream = Some(SpeechStream::Unverified);
