@@ -1,7 +1,7 @@
 "use client";
 
 import { Transcript, TranscriptSegmentData } from '@/types';
-import { TranscriptEditor } from './TranscriptEditor';
+import { TranscriptEditor, type RememberedCorrection } from './TranscriptEditor';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptView';
@@ -63,12 +63,12 @@ export function TranscriptPanel({
     onTranscriptChange?.();
     await onRefetchTranscripts?.();
   }
-  async function save(text: string) {
+  async function save(text: string, remember?: RememberedCorrection) {
     if (!editing || !meetingId) return;
-    await invoke('api_update_transcript', { meetingId, transcriptId: editing.id, originalText: editing.text, text });
+    await invoke('api_update_transcript', { meetingId, transcriptId: editing.id, originalText: editing.text, text, remember });
     if (!mounted.current) return;
     setEdits(current => ({ ...current, [editing.id]: text }));
-    toast.success('Transcript saved. Regenerate the summary to include corrections.');
+    toast.success(remember ? 'Transcript saved and correction remembered.' : 'Transcript saved. Regenerate the summary to include corrections.');
     try { await refetch(); }
     catch { toast.warning('Transcript saved. Reopen this meeting to refresh the transcript.'); }
   }

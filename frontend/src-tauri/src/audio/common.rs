@@ -2,6 +2,8 @@ use crate::api::TranscriptSegment;
 use anyhow::Result;
 use log::{debug, info};
 use once_cell::sync::Lazy;
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
@@ -71,9 +73,6 @@ pub(crate) fn create_transcript_segments(transcripts: &[(String, f64, f64)]) -> 
 
 /// Write transcripts.json to a meeting folder (atomic write with temp file)
 pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegment]) -> Result<()> {
-    let transcript_path = folder.join("transcripts.json");
-    let temp_path = folder.join(".transcripts.json.tmp");
-
     let json = serde_json::json!({
         "version": "1.0",
         "last_updated": chrono::Utc::now().to_rfc3339(),
@@ -91,15 +90,48 @@ pub(crate) fn write_transcripts_json(folder: &Path, segments: &[TranscriptSegmen
         }).collect::<Vec<_>>()
     });
 
-    let json_string = serde_json::to_string_pretty(&json)?;
-    std::fs::write(&temp_path, &json_string)?;
-    std::fs::rename(&temp_path, &transcript_path)?;
+    persist_transcripts_json(folder, &json)?;
 
     info!(
         "Wrote transcripts.json with {} segments to {}",
         segments.len(),
-        transcript_path.display()
+        folder.join("transcripts.json").display()
     );
+    Ok(())
+}
+
+/// Update only text in the live recording saver's snapshot, keyed by the shared sequence ID.
+pub(crate) fn update_recording_transcript_text(
+    folder: &Path,
+    mut corrections: HashMap<u64, &str>,
+) -> Result<()> {
+    if corrections.is_empty() {
+        return Ok(());
+    }
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(folder.join("transcripts.json"))?)?;
+    let segments = json["segments"].as_array_mut()
+        .ok_or_else(|| anyhow::anyhow!("Recording transcript has no segments array"))?;
+    let mut changed = false;
+    for segment in segments {
+        if let Some(text) = segment["sequence_id"].as_u64().and_then(|id| corrections.remove(&id)) {
+            if segment["text"].as_str() != Some(text) {
+                segment["text"] = text.into();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        json["last_updated"] = chrono::Utc::now().to_rfc3339().into();
+        persist_transcripts_json(folder, &json)?;
+    }
+    anyhow::ensure!(corrections.is_empty(), "Corrected segment missing from recording folder");
+    Ok(())
+}
+
+fn persist_transcripts_json(folder: &Path, json: &serde_json::Value) -> Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
+    temporary.write_all(&serde_json::to_vec_pretty(json)?)?;
+    temporary.persist(folder.join("transcripts.json"))?;
     Ok(())
 }
 

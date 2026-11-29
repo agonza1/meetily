@@ -358,6 +358,94 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn glossary_rewrite_in_authoritative_save_preserves_neighbor_attribution() {
+        use crate::{audio::diarization::TextBoundWordTimes, database::repositories::transcript::{FolderTranscriptMode, RecordingSaveSegment, TranscriptsRepository}};
+
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let audio = folder.path().join("audio.wav");
+        std::fs::write(&audio, b"file identity fixture, never decoded").unwrap();
+        let transcript = folder.path().join("transcripts.json");
+        std::fs::write(&transcript, br#"{"segments":[{"text":"Live caption"}]}"#).unwrap();
+        let corrected = "Acme Corporation ships";
+        let mut tx = pool.begin().await.unwrap();
+        let rule: crate::glossary::Remember = serde_json::from_value(serde_json::json!({
+            "heardAs": "Acme", "corrected": "Acme Corporation", "startByte": 0,
+        })).unwrap();
+        rule.validate_edit("Acme ships", corrected).unwrap();
+        rule.insert(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut segments = crate::audio::common::create_transcript_segments(&[
+            ("Acme ships".into(), 1000.0, 4000.0),
+            ("Next item".into(), 4000.0, 8000.0),
+        ]);
+        for (segment, samples) in segments.iter_mut().zip([[16000, 40000], [64000, 104000]]) {
+            segment.speaker_word_times = Some(TextBoundWordTimes::new(&segment.text, vec![
+                WordTime { byte: 0, sample: samples[0] }, WordTime { byte: 4, sample: samples[1] },
+            ]));
+        }
+        let payload = serde_json::to_value(&segments).unwrap();
+        let input: Vec<RecordingSaveSegment> = serde_json::from_value(payload).unwrap();
+        let id = TranscriptsRepository::save_finalized_recording(
+            &pool, "Fixture", input, Some(folder.path().to_str().unwrap().into()), FolderTranscriptMode::Replace,
+        ).await.unwrap();
+        let clock: String = sqlx::query_scalar("SELECT speaker_audio_clock FROM meetings WHERE id = ?")
+            .bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(clock, "saved");
+        type Row = (String, String, String, f64, f64, f64, Option<String>);
+        let stored: Vec<Row> = sqlx::query_as("SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker_word_times FROM transcripts WHERE meeting_id = ? ORDER BY audio_start_time")
+            .bind(&id).fetch_all(&pool).await.unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].1, corrected);
+        assert!(corrected.is_char_boundary(4) && stored[0].6.is_none());
+        assert_eq!(stored[1].1, "Next item");
+        assert!(stored[1].6.is_some());
+        let exported: serde_json::Value = serde_json::from_slice(&std::fs::read(transcript).unwrap()).unwrap();
+        for (i, row) in stored.iter().enumerate() {
+            let source = &segments[i];
+            let output = &exported["segments"][i];
+            assert_eq!(output["id"], source.id);
+            assert_eq!(output["text"], row.1);
+            assert_eq!(output["timestamp"], row.2);
+            assert_eq!(row.2, source.timestamp);
+            assert_eq!(output["audio_start_time"], row.3);
+            assert_eq!(output["audio_end_time"], row.4);
+            assert_eq!(output["duration"], row.5);
+            assert_eq!((Some(row.3), Some(row.4), Some(row.5)), (source.audio_start_time, source.audio_end_time, source.duration));
+        }
+
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 0 2 <NA> <NA> A <NA> <NA>\n",
+            "SPEAKER meeting 1 2 4 <NA> <NA> B <NA> <NA>\n",
+            "SPEAKER meeting 1 6 3 <NA> <NA> A <NA> <NA>\n",
+        ), "meeting").unwrap();
+        let analysis = stabilize(identify_file(&audio).unwrap(), timeline.turns(), None);
+        sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES (?, ?)")
+            .bind(&id).bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
+        let mut rows: Vec<_> = stored.iter().map(|r| MeetingTranscript {
+            id: r.0.clone(), text: r.1.clone(), timestamp: r.2.clone(),
+            audio_start_time: Some(r.3), audio_end_time: Some(r.4), duration: Some(r.5), speaker_text: None,
+        }).collect();
+        decorate(&pool, &id, &mut rows).await.unwrap();
+        let parts = |row: &MeetingTranscript| row.speaker_text.as_ref().unwrap().iter()
+            .map(|part| (part.label.clone(), part.text.clone())).collect::<Vec<_>>();
+        assert_eq!(parts(&rows[0]), [("Unknown".into(), corrected.into())]);
+        assert_eq!(parts(&rows[1]), [("Speaker 2".into(), "Next".into()), ("Speaker 1".into(), " item".into())]);
+
+        let mut tx = pool.begin().await.unwrap();
+        assert!(TranscriptsRepository::update_text_in_transaction(&mut tx, &id, &rows[1].id, "Next item", "Next agenda item").await.unwrap());
+        tx.commit().await.unwrap();
+        let edited: Row = sqlx::query_as("SELECT id, transcript, timestamp, audio_start_time, audio_end_time, duration, speaker_word_times FROM transcripts WHERE id = ?")
+            .bind(&rows[1].id).fetch_one(&pool).await.unwrap();
+        assert_eq!(edited, (stored[1].0.clone(), "Next agenda item".into(), stored[1].2.clone(), 4.0, 8.0, 4.0, None));
+        rows[1].text = edited.1;
+        decorate(&pool, &id, &mut rows).await.unwrap();
+        assert_eq!(parts(&rows[1]), [("Unknown".into(), "Next agenda item".into())]);
+    }
+
     #[test]
     fn glossary_replacement_before_a_turn_falls_back_without_splitting_text() {
         let timeline = Timeline::from_rttm(concat!(

@@ -1166,7 +1166,7 @@ async fn stop_recording_for_session<R: Runtime>(
     #[allow(unused_mut)]
     let mut final_transcript: Option<Vec<crate::api::TranscriptSegment>> = None;
     #[cfg(target_os = "macos")]
-    if let Some((Some(folder), _, Some(audio))) = &saved_for_final_pass {
+    if let Some((_, _, Some(audio))) = &saved_for_final_pass {
         let engine = crate::parakeet_engine::commands::PARAKEET_ENGINE.lock().unwrap().clone();
         if let Some(engine) = engine {
             let _ = app.emit("recording-shutdown-progress", serde_json::json!({
@@ -1183,10 +1183,8 @@ async fn stop_recording_for_session<R: Runtime>(
                     for (segment, words) in segments.iter_mut().zip(times) {
                         segment.speaker_word_times = Some(super::diarization::TextBoundWordTimes::new(&segment.text, words));
                     }
-                    match super::common::write_transcripts_json(folder, &segments) {
-                        Ok(()) => final_transcript = Some(segments),
-                        Err(_) => warn!("Could not save the final transcript; keeping the live transcript"),
-                    }
+                    // The save command finalizes both SQLite and the folder copy from this source.
+                    final_transcript = Some(segments);
                 }
                 Ok(_) => info!("Final transcription was empty; keeping the live transcript"),
                 Err(_) => warn!("Could not prepare the final transcript; keeping the live transcript"),
