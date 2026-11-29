@@ -10,7 +10,7 @@ use crate::{
         models::MeetingModel,
         repositories::{
             meeting::MeetingsRepository, setting::SettingsRepository,
-            transcript::TranscriptsRepository,
+            transcript::{RecordingSaveSegment, TranscriptsRepository},
         },
     },
     state::AppState,
@@ -995,6 +995,7 @@ pub async fn api_save_transcript<R: Runtime>(
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
     auth_token: Option<String>,
+    keep_live_snapshot: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Transcript save requested; transcript_count={}, folder_configured={}, auth_present={}",
@@ -1003,8 +1004,7 @@ pub async fn api_save_transcript<R: Runtime>(
         auth_token.is_some()
     );
 
-    // Convert serde_json::Value to TranscriptSegment
-    let transcripts_to_save: Vec<TranscriptSegment> = transcripts
+    let transcripts_to_save: Vec<RecordingSaveSegment> = transcripts
         .into_iter()
         .map(serde_json::from_value)
         .collect::<Result<Vec<_>, _>>()
@@ -1022,6 +1022,7 @@ pub async fn api_save_transcript<R: Runtime>(
         &meeting_title,
         transcripts_to_save,
         folder_path,
+        keep_live_snapshot.unwrap_or(false),
     )
     .await
     {

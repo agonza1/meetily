@@ -38,7 +38,14 @@ impl Remember {
                 .and_then(|tail| tail.strip_prefix(&self.heard_as)),
         ) {
             if edited == format!("{prefix}{}{suffix}", self.corrected) {
-                return Ok(());
+                let end = self.start_byte + self.heard_as.len();
+                if term_pattern(&self.heard_as).is_ok_and(|pattern| {
+                    pattern.find_at(original, self.start_byte)
+                        .is_some_and(|m| m.start() == self.start_byte && m.end() == end)
+                }) {
+                    return Ok(());
+                }
+                return Err("Select a whole term to remember it, or save it as an ordinary edit.".into());
             }
         }
         Err("Select and replace exactly one term to remember it.".into())
@@ -126,14 +133,18 @@ pub async fn glossary_remove(state: tauri::State<'_, AppState>, id: String, revi
 
 struct Matcher(Vec<(Regex, String)>);
 
+fn term_pattern(heard_as: &str) -> Result<Regex, regex::Error> {
+    let word = |ch: char| WORD.is_match(ch.encode_utf8(&mut [0; 4]));
+    let start = if heard_as.starts_with(word) { r"\b" } else { "" };
+    let end = if heard_as.ends_with(word) { r"\b" } else { "" };
+    Regex::new(&format!("(?i){start}{}{end}", regex::escape(heard_as)))
+}
+
 impl Matcher {
     fn new(mut rules: Vec<Rule>) -> Self {
         rules.retain(|rule| rule.enabled && validate(&rule.heard_as, &rule.corrected).is_ok());
         Self(rules.into_iter().filter_map(|rule| {
-            let word = |ch: char| WORD.is_match(ch.encode_utf8(&mut [0; 4]));
-            let start = if rule.heard_as.starts_with(word) { r"\b" } else { "" };
-            let end = if rule.heard_as.ends_with(word) { r"\b" } else { "" };
-            let regex = Regex::new(&format!("(?i){start}{}{end}", regex::escape(&rule.heard_as))).ok()?;
+            let regex = term_pattern(&rule.heard_as).ok()?;
             Some((regex, rule.corrected))
         }).collect())
     }
@@ -176,18 +187,18 @@ impl Matcher {
 }
 
 /// Take one profile snapshot per final transcript. Never run against live captions or saved edits.
-pub async fn apply(pool: &SqlitePool, segments: &mut [TranscriptSegment]) {
+pub async fn apply(pool: &SqlitePool, segments: &mut [TranscriptSegment]) -> Vec<usize> {
     if segments.is_empty() {
-        return;
+        return Vec::new();
     }
     let rules = match sqlx::query_as(SELECT).fetch_all(pool).await {
         Ok(rules) => rules,
         Err(_) => {
             log::warn!("Transcript glossary unavailable; saving original transcript");
-            return;
+            return Vec::new();
         }
     };
-    if rules.is_empty() { return; }
+    if rules.is_empty() { return Vec::new(); }
     let texts: Vec<_> = segments.iter().map(|segment| segment.text.clone()).collect();
     let updated = tokio::task::spawn_blocking(move || {
         let matcher = Matcher::new(rules);
@@ -195,19 +206,22 @@ pub async fn apply(pool: &SqlitePool, segments: &mut [TranscriptSegment]) {
     }).await;
     let Ok(updated) = updated else {
         log::warn!("Transcript glossary processing failed; saving original transcript");
-        return;
+        return Vec::new();
     };
-    for (segment, text) in segments.iter_mut().zip(updated) {
-        if let Some(text) = text {
+    let mut changed = Vec::new();
+    for (index, (segment, text)) in segments.iter_mut().zip(updated).enumerate() {
+        if let Some(text) = text.filter(|text| *text != segment.text) {
             segment.text = text;
+            changed.push(index);
         }
     }
+    changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::repositories::transcript::TranscriptsRepository;
+    use crate::database::repositories::transcript::{RecordingSaveSegment, TranscriptsRepository};
 
     fn rule(heard_as: &str, corrected: &str, enabled: bool) -> Rule {
         Rule { id: String::new(), heard_as: heard_as.into(), corrected: corrected.into(), enabled, revision: 0 }
@@ -244,6 +258,16 @@ mod tests {
         assert!(Remember { start_byte: 1, ..pair }.validate_edit("🎤 maya", "🎤 Maya").is_err());
     }
 
+    #[test]
+    fn remembered_selection_must_match_at_its_original_span() {
+        let partial = Remember { heard_as: "s".into(), corrected: "q".into(), start_byte: 8 };
+        assert!(partial.validate_edit("postgress shipped; s", "postgresq shipped; s").is_err());
+        let partial = Remember { heard_as: "e".into(), corrected: "E".into(), start_byte: 0 };
+        assert!(partial.validate_edit("e\u{301}lan", "E\u{301}lan").is_err());
+        let punctuated = Remember { heard_as: "c++".into(), corrected: "C++".into(), start_byte: 0 };
+        assert!(punctuated.validate_edit("c++17", "C++17").is_ok());
+    }
+
     async fn write(pool: &SqlitePool, heard_as: &str, corrected: &str) -> Result<(), String> {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         save(&mut tx, None, heard_as, corrected, true).await?;
@@ -272,15 +296,18 @@ mod tests {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let folder = tempfile::tempdir().unwrap();
-        let make_segments = || vec![TranscriptSegment {
-            id: "synthetic-passage".into(), text: "post gres and postgres; POST GRES! $5".into(),
-            timestamp: "2026-11-29T00:00:00Z".into(), audio_start_time: Some(1.25), audio_end_time: Some(4.5), duration: Some(3.25),
+        let make_segments = || vec![RecordingSaveSegment {
+            sequence_id: None,
+            segment: TranscriptSegment {
+                id: "synthetic-passage".into(), text: "post gres and postgres; POST GRES! $5".into(),
+                timestamp: "2026-11-29T00:00:00Z".into(), audio_start_time: Some(1.25), audio_end_time: Some(4.5), duration: Some(3.25),
+            },
         }];
-        let earlier = TranscriptsRepository::save_finalized_recording(&pool, "Earlier", make_segments(), None).await.unwrap();
+        let earlier = TranscriptsRepository::save_finalized_recording(&pool, "Earlier", make_segments(), None, false).await.unwrap();
         write(&pool, "post gres", "Postgres").await.unwrap();
         write(&pool, "postgres", "PostgreSQL").await.unwrap();
         write(&pool, "$5", "$10").await.unwrap();
-        let later = TranscriptsRepository::save_finalized_recording(&pool, "Later", make_segments(), Some(folder.path().to_string_lossy().into())).await.unwrap();
+        let later = TranscriptsRepository::save_finalized_recording(&pool, "Later", make_segments(), Some(folder.path().to_string_lossy().into()), false).await.unwrap();
         let actual: (String, String, f64, f64, f64) = sqlx::query_as("SELECT transcript,timestamp,audio_start_time,audio_end_time,duration FROM transcripts WHERE meeting_id=?").bind(later).fetch_one(&pool).await.unwrap();
         let expected = "Postgres and PostgreSQL; Postgres! $10";
         assert_eq!(actual, (expected.into(), "2026-11-29T00:00:00Z".into(), 1.25, 4.5, 3.25));
@@ -288,7 +315,43 @@ mod tests {
         assert_eq!(saved["segments"][0]["text"], expected);
         assert_eq!(saved["segments"][0]["id"], "synthetic-passage");
         let original: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id=?").bind(earlier).fetch_one(&pool).await.unwrap();
-        assert_eq!(original, make_segments()[0].text);
+        assert_eq!(original, make_segments()[0].segment.text);
+    }
+
+    #[tokio::test]
+    async fn ordinary_stop_preserves_native_folder_metadata_and_corrects_only_text() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("transcripts.json");
+        let native = serde_json::json!({
+            "version": "1.0", "last_updated": "2026-11-29T00:00:00Z", "total_segments": 1,
+            "segments": [{
+                "id": "seg_7", "sequence_id": 7, "text": "post gres shipped", "display_time": "[00:01]",
+                "confidence": 0.875, "audio_start_time": 1.25, "audio_end_time": 4.5, "duration": 3.25,
+            }],
+        });
+        let snapshot = serde_json::to_vec_pretty(&native).unwrap();
+        std::fs::write(&path, &snapshot).unwrap();
+        // The ordinary Stop IPC payload carries a frontend ID, not the native folder ID.
+        let stop_input = || serde_json::from_value(serde_json::json!([{
+            "id": "7", "sequence_id": 7, "text": "post gres shipped", "timestamp": "2026-11-29T00:00:00Z",
+            "confidence": 0.875, "audio_start_time": 1.25, "audio_end_time": 4.5, "duration": 3.25,
+        }])).unwrap();
+        let folder_path = || Some(folder.path().to_string_lossy().into_owned());
+
+        TranscriptsRepository::save_finalized_recording(&pool, "No rules", stop_input(), folder_path(), true).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+
+        write(&pool, "post gres", "Postgres").await.unwrap();
+        let meeting = TranscriptsRepository::save_finalized_recording(&pool, "Corrected", stop_input(), folder_path(), true).await.unwrap();
+        let text: String = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id=?").bind(meeting).fetch_one(&pool).await.unwrap();
+        assert_eq!(text, "Postgres shipped");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut expected = native;
+        expected["segments"][0]["text"] = text.into();
+        expected["last_updated"] = saved["last_updated"].clone();
+        assert_eq!(saved, expected);
     }
 
     #[tokio::test]

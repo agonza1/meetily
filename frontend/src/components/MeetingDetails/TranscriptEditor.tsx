@@ -8,6 +8,12 @@ export interface RememberedCorrection {
   startByte: number;
 }
 
+// Rust regex's Unicode \w includes marks, connector punctuation and join controls.
+const word = '[\\p{Alphabetic}\\p{Mark}\\p{Decimal_Number}\\p{Connector_Punctuation}\\p{Join_Control}]';
+const startsWithWord = new RegExp(`^${word}`, 'u');
+const endsWithWord = new RegExp(`${word}(?![\\s\\S])`, 'u');
+const invalidTermCharacter = new RegExp('[\\p{Control}\\p{Surrogate}]', 'u');
+
 export function TranscriptEditor({ segment, onSave, onCancel }: {
   segment: TranscriptSegmentData;
   onSave: (text: string, remember?: RememberedCorrection) => Promise<void>;
@@ -21,7 +27,12 @@ export function TranscriptEditor({ segment, onSave, onCancel }: {
   const [replacement, setReplacement] = useState('');
   const [start, end] = selection;
   const heardAs = segment.text.slice(start, end);
-  const canRemember = draft === segment.text && heardAs.length > 0 && heardAs.trim() === heardAs && !/[\r\n\t]/.test(heardAs);
+  const prefix = segment.text.slice(0, start);
+  const suffix = segment.text.slice(end);
+  const canRemember = draft === segment.text && heardAs.length > 0 && heardAs.trim() === heardAs
+    && !invalidTermCharacter.test(heardAs)
+    && !(startsWithWord.test(heardAs) && endsWithWord.test(prefix))
+    && !(endsWithWord.test(heardAs) && startsWithWord.test(suffix));
   const corrected = replacement.trim();
 
   async function save(text: string, pair?: RememberedCorrection) {
@@ -37,8 +48,7 @@ export function TranscriptEditor({ segment, onSave, onCancel }: {
     event.preventDefault();
     if (!remember) { await save(draft); return; }
     if (!canRemember || !corrected || corrected === heardAs) return;
-    const prefix = segment.text.slice(0, start);
-    await save(prefix + corrected + segment.text.slice(end), {
+    await save(prefix + corrected + suffix, {
       heardAs, corrected, startByte: new TextEncoder().encode(prefix).length,
     });
   }}>
@@ -53,7 +63,7 @@ export function TranscriptEditor({ segment, onSave, onCancel }: {
       <label className="block">Heard as<input className="mt-1 block w-full rounded border bg-white p-2" value={heardAs} readOnly /></label>
       <label className="block">Corrected term<input autoFocus className="mt-1 block w-full rounded border p-2" maxLength={512} value={replacement} onChange={event => setReplacement(event.target.value)} /></label>
       <p className="text-xs text-gray-600">Replace this selection here and store the pair in Settings &gt; Glossary.</p>
-    </fieldset> : <p className="text-xs text-gray-500">Ordinary edits only affect this meeting. To remember a correction, select one term before editing.</p>}
+    </fieldset> : <p className="text-xs text-gray-500">Ordinary edits only affect this meeting. To remember a correction, select a whole term before editing.</p>}
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     <div className="flex justify-end gap-2">
       <button type="button" disabled={saving} onClick={onCancel} className="rounded-lg border px-3 py-1.5 text-sm">Cancel</button>

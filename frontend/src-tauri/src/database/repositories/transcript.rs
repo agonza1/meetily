@@ -6,18 +6,37 @@ use uuid::Uuid;
 
 pub struct TranscriptsRepository;
 
+#[derive(serde::Deserialize)]
+pub(crate) struct RecordingSaveSegment {
+    #[serde(flatten)]
+    pub segment: TranscriptSegment,
+    pub sequence_id: Option<u64>,
+}
+
 impl TranscriptsRepository {
-    pub async fn save_finalized_recording(
+    pub(crate) async fn save_finalized_recording(
         pool: &SqlitePool,
         title: &str,
-        mut segments: Vec<TranscriptSegment>,
+        input: Vec<RecordingSaveSegment>,
         folder: Option<String>,
+        keep_live_snapshot: bool,
     ) -> Result<String, SqlxError> {
-        crate::glossary::apply(pool, &mut segments).await;
+        let (mut segments, sequence_ids): (Vec<_>, Vec<_>) = input.into_iter()
+            .map(|entry| (entry.segment, entry.sequence_id)).unzip();
+        let changed = crate::glossary::apply(pool, &mut segments).await;
         let meeting_id = Self::save_transcript(pool, title, &segments, folder.clone()).await?;
         if let Some(folder) = folder {
             let write = tokio::task::spawn_blocking(move || {
-                crate::audio::common::write_transcripts_json(std::path::Path::new(&folder), &segments)
+                let folder = std::path::Path::new(&folder);
+                if keep_live_snapshot {
+                    let corrections = changed.into_iter()
+                        .map(|i| sequence_ids[i].map(|id| (id, segments[i].text.as_str()))
+                            .ok_or_else(|| anyhow::anyhow!("Corrected live segment has no sequence ID")))
+                        .collect::<anyhow::Result<_>>()?;
+                    crate::audio::common::update_recording_transcript_text(folder, corrections)
+                } else {
+                    crate::audio::common::write_transcripts_json(folder, &segments)
+                }
             })
             .await;
             if !matches!(write, Ok(Ok(()))) {
