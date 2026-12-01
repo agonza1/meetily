@@ -1,6 +1,6 @@
 use std::{fs::File, io::{self, Read, Seek, SeekFrom}, path::Path};
 
-pub(super) fn verified_pcm_wave(path: &Path) -> bool {
+pub(super) fn verified_batch_pcm_wave(path: &Path) -> bool {
     matches!(File::open(path).and_then(|mut file| {
         let len = file.metadata()?.len();
         verify(&mut file, len)
@@ -37,7 +37,7 @@ fn verify(file: &mut (impl Read + Seek), len: u64) -> io::Result<bool> {
                 let channels = u16_at(&fmt, 2);
                 let rate = u32_at(&fmt, 4);
                 if u16_at(&fmt, 0) != 1 || u16_at(&fmt, 14) != 16
-                    || !(1..=2).contains(&channels) || !(8000..=192000).contains(&rate) {
+                    || !(1..=2).contains(&channels) || rate != super::super::decoder::BATCH_SAMPLE_RATE {
                     return Ok(false);
                 }
                 frame_bytes = u32::from(channels) * 2;
