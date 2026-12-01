@@ -4,9 +4,10 @@ import { useEffect, useState, useRef } from "react"
 import { Switch } from "./ui/switch"
 import { FolderOpen } from "lucide-react"
 import { invoke } from "@tauri-apps/api/core"
+import { toast } from "sonner"
 import Analytics from "@/lib/analytics"
 import AnalyticsConsentSwitch from "./AnalyticsConsentSwitch"
-import { useConfig, NotificationSettings } from "@/contexts/ConfigContext"
+import { useConfig } from "@/contexts/ConfigContext"
 
 export function PreferenceSettings() {
   const {
@@ -17,9 +18,11 @@ export function PreferenceSettings() {
     updateNotificationSettings
   } = useConfig();
 
-  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean | null>(null);
-  const [isInitialLoad, setIsInitialLoad] = useState(true);
-  const [previousNotificationsEnabled, setPreviousNotificationsEnabled] = useState<boolean | null>(null);
+  const [savingNotifications, setSavingNotifications] = useState(false);
+  const notificationsEnabled = Boolean(
+    notificationSettings?.notification_preferences.show_recording_started &&
+    notificationSettings.notification_preferences.show_recording_stopped
+  );
   const hasTrackedViewRef = useRef(false);
 
   // Lazy load preferences on mount (only loads if not already cached)
@@ -52,63 +55,29 @@ export function PreferenceSettings() {
     trackPreferencesViewed();
   }, [notificationSettings, isLoadingPreferences]);
 
-  // Update notificationsEnabled when notificationSettings are loaded from global state
-  useEffect(() => {
-    if (notificationSettings) {
-      // Notification enabled means both started and stopped notifications are enabled
-      const enabled =
-        notificationSettings.notification_preferences.show_recording_started &&
-        notificationSettings.notification_preferences.show_recording_stopped;
-      setNotificationsEnabled(enabled);
-      if (isInitialLoad) {
-        setPreviousNotificationsEnabled(enabled);
-        setIsInitialLoad(false);
-      }
-    } else if (!isLoadingPreferences) {
-      // If not loading and no settings, use default
-      setNotificationsEnabled(true);
-      if (isInitialLoad) {
-        setPreviousNotificationsEnabled(true);
-        setIsInitialLoad(false);
-      }
+  const handleNotificationToggle = async (enabled: boolean) => {
+    if (!notificationSettings || savingNotifications) return;
+    setSavingNotifications(true);
+    try {
+      await updateNotificationSettings({
+        ...notificationSettings,
+        notification_preferences: {
+          ...notificationSettings.notification_preferences,
+          show_recording_started: enabled,
+          show_recording_stopped: enabled,
+        },
+      });
+      toast.success('Preference saved');
+      void Analytics.track('notification_settings_changed', {
+        notifications_enabled: enabled.toString(),
+      });
+    } catch (error) {
+      console.error('Failed to update notification settings:', error);
+      toast.error('Could not save notification preference');
+    } finally {
+      setSavingNotifications(false);
     }
-  }, [notificationSettings, isLoadingPreferences, isInitialLoad])
-
-  useEffect(() => {
-    // Skip update on initial load or if value hasn't actually changed
-    if (isInitialLoad || notificationsEnabled === null || notificationsEnabled === previousNotificationsEnabled) return;
-    if (!notificationSettings) return;
-
-    const handleUpdateNotificationSettings = async () => {
-      console.log("Updating notification settings to:", notificationsEnabled);
-
-      try {
-        // Update the notification preferences
-        const updatedSettings: NotificationSettings = {
-          ...notificationSettings,
-          notification_preferences: {
-            ...notificationSettings.notification_preferences,
-            show_recording_started: notificationsEnabled,
-            show_recording_stopped: notificationsEnabled,
-          }
-        };
-
-        console.log("Calling updateNotificationSettings with:", updatedSettings);
-        await updateNotificationSettings(updatedSettings);
-        setPreviousNotificationsEnabled(notificationsEnabled);
-        console.log("Successfully updated notification settings to:", notificationsEnabled);
-
-        // Track notification preference change - only fires when user manually toggles
-        await Analytics.track('notification_settings_changed', {
-          notifications_enabled: notificationsEnabled.toString()
-        });
-      } catch (error) {
-        console.error('Failed to update notification settings:', error);
-      }
-    };
-
-    handleUpdateNotificationSettings();
-  }, [notificationsEnabled, notificationSettings, isInitialLoad, previousNotificationsEnabled, updateNotificationSettings])
+  };
 
   const handleOpenFolder = async (folderType: 'database' | 'models' | 'recordings') => {
     try {
@@ -138,14 +107,6 @@ export function PreferenceSettings() {
     return <div className="max-w-2xl mx-auto p-6">Loading Preferences...</div>
   }
 
-  // Show loading if notificationsEnabled hasn't been determined yet
-  if (notificationsEnabled === null && !isLoadingPreferences) {
-    return <div className="max-w-2xl mx-auto p-6">Loading Preferences...</div>
-  }
-
-  // Ensure we have a boolean value for the Switch component
-  const notificationsEnabledValue = notificationsEnabled ?? false;
-
   return (
     <div className="space-y-6">
       {/* Notifications Section */}
@@ -155,8 +116,19 @@ export function PreferenceSettings() {
             <h3 className="text-lg font-semibold text-gray-900 mb-2">Notifications</h3>
             <p className="text-sm text-gray-600">Enable or disable notifications of start and end of meeting</p>
           </div>
-          <Switch checked={notificationsEnabledValue} onCheckedChange={setNotificationsEnabled} />
+          <Switch
+            aria-label="Meeting notifications"
+            checked={notificationsEnabled}
+            disabled={!notificationSettings || savingNotifications}
+            onCheckedChange={handleNotificationToggle}
+          />
         </div>
+        {!notificationSettings && !isLoadingPreferences && (
+          <p role="status" className="mt-2 text-sm text-gray-600">
+            Could not load notification preferences.{' '}
+            <button type="button" className="underline" onClick={() => void loadPreferences()}>Retry</button>
+          </p>
+        )}
       </div>
 
       {/* Data Storage Locations Section */}

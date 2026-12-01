@@ -344,7 +344,7 @@ pub async fn load_recording_preferences<R: Runtime>(
 pub async fn save_recording_preferences<R: Runtime>(
     app: &AppHandle<R>,
     preferences: &RecordingPreferences,
-) -> Result<()> {
+) -> Result<RecordingPreferences> {
     info!("Saving recording preferences: save_folder={:?}, auto_save={}, format={}, mic={:?}, system={:?}",
           preferences.save_folder, preferences.auto_save, preferences.file_format,
           preferences.preferred_mic_device, preferences.preferred_system_device);
@@ -372,6 +372,7 @@ pub async fn save_recording_preferences<R: Runtime>(
     }
     normalize_legacy_preferences(&mut normalized).await;
     let preferences = &normalized;
+    ensure_recordings_directory(&preferences.save_folder)?;
 
     // Serialize preferences to JSON value
     let prefs_value = serde_json::to_value(preferences)
@@ -402,10 +403,7 @@ pub async fn save_recording_preferences<R: Runtime>(
         }
     }
 
-    // Ensure the directory exists
-    ensure_recordings_directory(&preferences.save_folder)?;
-
-    Ok(())
+    Ok(normalized)
 }
 
 /// Tauri commands for recording preferences
@@ -422,7 +420,7 @@ pub async fn get_recording_preferences<R: Runtime>(
 pub async fn set_recording_preferences<R: Runtime>(
     app: AppHandle<R>,
     preferences: RecordingPreferences,
-) -> Result<(), String> {
+) -> Result<RecordingPreferences, String> {
     save_recording_preferences(&app, &preferences)
         .await
         .map_err(|e| format!("Failed to save recording preferences: {}", e))
