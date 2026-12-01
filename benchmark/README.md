@@ -25,13 +25,13 @@ python3 benchmark/compare_transcripts.py /private/input/meetily.json /private/in
   --audio-check /private/input/audio-check.json
 ```
 
-The audio checker decodes consecutive five-minute chunks of the saved recording on-device. The comparison uses common phrase boundaries across all three transcripts. Long gaps include the number of Krisp words recovered in exact phrase matches by the independent pass. The audio-check timestamps are the starts of the matching segments.
+The audio checker decodes consecutive five-minute chunks of the saved recording on-device. The comparison uses common phrase boundaries across all three transcripts. Long gaps include an exact audio match count when both bounding phrases can be aligned. A null count means at least one boundary could not be aligned. The audio-check timestamps are the starts of the matching segments.
 
 ## Results from one parallel call
 
 The Meetily capture was 66:41 and used standard Parakeet TDT 0.6B v3 INT8. Krisp reported 69:55. The shared span had 8,849 Krisp words and 6,309 Meetily words. The comparison measured 42.69% disagreement, with 2,766 deletions, 786 substitutions, and 226 insertions relative to Krisp.
 
-The independent pass recovered all 38 words of one Krisp passage around 27:00 in Meetily’s saved audio. It also matched 50 of 68 words in another passage around 14:20. Meetily had no words between the shared boundaries in either passage. The saved Meetily transcript had no speaker labels. Krisp reported seven.
+The independent pass recovered all 38 words of one Krisp passage around 27:00 in Meetily’s saved audio. Meetily had no words between the same bounding phrases. A second 68-word gap remains unconfirmed because the independent pass could not align both boundaries. The saved Meetily transcript had no speaker labels. Krisp reported seven.
 
 On the same 8,344-word span of the independent pass, Krisp differed by 17.31% and Meetily by 43.78%. The independent pass used Meetily’s own saved audio.
 

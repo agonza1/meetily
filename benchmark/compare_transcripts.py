@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass, field
 from difflib import Match, SequenceMatcher
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -31,7 +32,13 @@ def read_meetily(path: Path) -> Transcript:
     transcript = Transcript()
     segments = json.loads(path.read_text(encoding="utf-8"))["segments"]
     for segment in segments:
-        transcript.add_turn(segment["text"], float(segment["audio_start_time"]))
+        text = segment["text"]
+        seconds = segment["audio_start_time"]
+        if not isinstance(text, str):
+            raise ValueError("segment text must be a string")
+        if (type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0):
+            raise ValueError("segment timestamps must be finite nonnegative seconds")
+        transcript.add_turn(text, float(seconds))
     return transcript
 
 
@@ -102,12 +109,17 @@ def compare(krisp: Transcript, meetily: Transcript, audio_check: Transcript | No
             "meetily_neighbor_turns_s": [meetily.times[left.b + left.size - 1], meetily.times[right.b]],
         }
         if audio_check:
-            matches = [audio_map[i] for i in range(left.a + left.size, right.a) if i in audio_map]
-            gap["audio_check_exact_words"] = len(matches)
-            if matches:
-                gap["audio_check_turn_start_range_s"] = [
-                    audio_check.times[matches[0]], audio_check.times[matches[-1]],
-                ]
+            before = audio_map.get(left.a + left.size - 1)
+            after = audio_map.get(right.a)
+            gap["audio_check_exact_words"] = None
+            if before is not None and after is not None:
+                matches = [audio_map[i] for i in range(left.a + left.size, right.a)
+                           if i in audio_map and before < audio_map[i] < after]
+                gap["audio_check_exact_words"] = len(matches)
+                if matches:
+                    gap["audio_check_turn_start_range_s"] = [
+                        audio_check.times[matches[0]], audio_check.times[matches[-1]],
+                    ]
         gaps.append(gap)
 
     return {

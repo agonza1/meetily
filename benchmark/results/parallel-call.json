@@ -45,11 +45,7 @@
           822.75,
           822.75
         ],
-        "audio_check_exact_words": 50,
-        "audio_check_turn_start_range_s": [
-          859.78,
-          883.54
-        ]
+        "audio_check_exact_words": null
       },
       {
         "krisp_words": 38,

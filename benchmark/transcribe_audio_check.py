@@ -39,7 +39,8 @@ def run(audio: Path, model: Path, output: Path) -> None:
             "audio_end_time": start + segment["end"],
         } for segment in result["segments"])
 
-    with output.open("x", encoding="utf-8") as handle:
+    fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump({"segments": segments}, handle)
 
 
@@ -51,10 +52,13 @@ def main() -> None:
     args = parser.parse_args()
     if not args.model.is_dir():
         parser.error("model must be a local directory")
-    if args.output.exists():
+    output = args.output.resolve()
+    if output.is_relative_to(Path(__file__).resolve().parents[1]):
+        parser.error("save the private audio-check JSON outside this checkout")
+    if output.exists():
         parser.error("output already exists")
     try:
-        run(args.audio.resolve(), args.model.resolve(), args.output)
+        run(args.audio.resolve(), args.model.resolve(), output)
     except (ImportError, OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 
