@@ -21,3 +21,17 @@ test('rendering and export keep renamed speakers and ambiguity groups distinct',
     '[speaker-1] Overlap: First\nOverlap: both\n[speaker-2] Overlap: second\nUnknown: last',
   );
 });
+
+test('Unknown and manually assigned rows expose the picker, while mixed rows keep separate labels', () => {
+  const unknown = { kind: 'unknown', label: 'Unknown', text: 'Sample text' } as const;
+  const alex = { kind: 'speaker', speaker_id: 'speaker-1', label: 'Alex', text: 'Sample text', manual: true } as const;
+  const assignment = { names: { 'speaker-1': 'Alex' }, saving: false, assign: () => {} };
+  const render = (groups: SpeakerText[]) =>
+    renderToStaticMarkup(<SpeakerPassages groups={groups} transcriptId="saved-row" assignment={assignment} />);
+
+  expect(render([unknown])).toContain('aria-label="Assign speaker to this transcript row"');
+  expect(render([unknown])).toContain('<option value="speaker-1">Alex</option>');
+  expect(render([alex])).toContain('<option value="speaker-1" selected="">Alex</option>');
+  expect(render([alex])).toContain('Automatic');
+  expect(render([alex, unknown])).not.toContain('<select');
+});

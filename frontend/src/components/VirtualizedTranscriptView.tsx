@@ -10,12 +10,13 @@ import { RecordingStatusBar } from "./RecordingStatusBar";
 import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
 import { Pencil } from "lucide-react";
-import { SpeakerPassages } from "./MeetingDetails/SpeakerPassages";
+import { SpeakerPassages, type SpeakerAssignment } from "./MeetingDetails/SpeakerPassages";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
     segments: TranscriptSegmentData[];
     onEdit?: (segment: TranscriptSegmentData) => void;
+    speakerAssignment?: SpeakerAssignment;
     /** Whether recording is in progress */
     isRecording?: boolean;
     /** Whether recording is paused */
@@ -76,6 +77,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     isStreaming,
     showConfidence,
     onEdit,
+    speakerAssignment,
 }: {
     id: string;
     timestamp: number;
@@ -85,6 +87,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     isStreaming: boolean;
     showConfidence: boolean;
     onEdit?: () => void;
+    speakerAssignment?: SpeakerAssignment;
 }) {
     const displayText = onEdit ? text : cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
 
@@ -109,7 +112,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
                             <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
                         </div>
                     ) : speakerText?.length ? (
-                        <SpeakerPassages groups={speakerText} />
+                        <SpeakerPassages groups={speakerText} transcriptId={id} assignment={speakerAssignment} />
                     ) : (
                         <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
                     )}
@@ -123,6 +126,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
 export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps> = ({
     segments,
     onEdit,
+    speakerAssignment,
     isRecording = false,
     isPaused = false,
     isProcessing = false,
@@ -305,6 +309,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         timestamp={segment.timestamp}
                                         text={getDisplayText(segment)}
                                         speakerText={segment.speakerText}
+                                        speakerAssignment={speakerAssignment}
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
@@ -363,6 +368,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         timestamp={segment.timestamp}
                                         text={getDisplayText(segment)}
                                         speakerText={segment.speakerText}
+                                        speakerAssignment={speakerAssignment}
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
