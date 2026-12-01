@@ -1,0 +1,91 @@
+{
+  "scenario": "parallel real call on Apple Silicon",
+  "meetily_recording_seconds": 4001.421,
+  "krisp_reported_recording_seconds": 4195,
+  "meetily_transcription_model": "parakeet-tdt-0.6b-v3-int8",
+  "speaker_labels": {
+    "meetily": 0,
+    "krisp": 7
+  },
+  "audio_check": {
+    "source": "saved Meetily audio",
+    "model": "mlx-community/whisper-small.en-mlx",
+    "revision": "1fa3439a64ecf5b59b4544e010f67d7a84537194",
+    "mlx_whisper_version": "0.4.3",
+    "chunk_seconds": 300
+  },
+  "comparison": {
+    "anchor_count": 239,
+    "krisp": {
+      "words": 9160,
+      "overlap_words": 8849,
+      "before_overlap": 118,
+      "after_overlap": 193
+    },
+    "meetily": {
+      "words": 6344,
+      "overlap_words": 6309,
+      "before_overlap": 5,
+      "after_overlap": 30
+    },
+    "overlap_edits_relative_to_krisp": {
+      "substitutions": 786,
+      "deletions": 2766,
+      "insertions": 226,
+      "normalized_disagreement_percent": 42.69
+    },
+    "krisp_spans_with_no_meetily_words": [
+      {
+        "krisp_words": 68,
+        "krisp_turn_start_range_s": [
+          1059,
+          1115
+        ],
+        "meetily_neighbor_turns_s": [
+          822.75,
+          822.75
+        ],
+        "audio_check_exact_words": 50,
+        "audio_check_turn_start_range_s": [
+          859.78,
+          883.54
+        ]
+      },
+      {
+        "krisp_words": 38,
+        "krisp_turn_start_range_s": [
+          1820,
+          1820
+        ],
+        "meetily_neighbor_turns_s": [
+          1614.33,
+          1635.87
+        ],
+        "audio_check_exact_words": 38,
+        "audio_check_turn_start_range_s": [
+          1620.4,
+          1631.94
+        ]
+      }
+    ],
+    "independent_audio_pass": {
+      "audio_check_words": 8344,
+      "audio_check_turn_start_range_s": [
+        12.0,
+        3882.6
+      ],
+      "krisp": {
+        "substitutions": 651,
+        "deletions": 155,
+        "insertions": 638,
+        "normalized_disagreement_percent": 17.31
+      },
+      "meetily": {
+        "substitutions": 895,
+        "deletions": 2406,
+        "insertions": 352,
+        "normalized_disagreement_percent": 43.78
+      }
+    }
+  }
+}
