@@ -9,7 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
-export type GoogleMeetStart = { call: string; automatic: boolean };
+export type AutomaticCallOwner = [family: number, recordingId: string];
 
 export interface RecordingState {
   is_recording: boolean;
@@ -17,7 +17,7 @@ export interface RecordingState {
   is_active: boolean;
   recording_duration: number | null;
   active_duration: number | null;
-  google_meet_owner?: [call: string, start: string] | null;
+  automatic_call_owner?: AutomaticCallOwner | null;
   microphone_available?: boolean;
   system_available?: boolean;
   audio_warning?: string | null;
@@ -98,13 +98,13 @@ export class RecordingService {
     micDeviceName: string | null,
     systemDeviceName: string | null,
     meetingName: string,
-    meet?: GoogleMeetStart
+    automaticCallFamily?: number
   ): Promise<void> {
-    return withStartTimeout(invoke(meet ? 'start_recording_for_google_meet' : 'start_recording_with_devices_and_meeting', {
+    return withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,
       meetingName,
-      ...meet,
+      automaticCallFamily,
     }));
   }
 
@@ -113,9 +113,9 @@ export class RecordingService {
    * @param savePath - Path to save audio file
    * @returns The shutdown ownership outcome
    */
-  async stopRecording(savePath: string): Promise<StopOutcome> {
+  async stopRecording(savePath: string, recordingId?: string): Promise<StopOutcome> {
     return invoke('stop_recording', {
-      args: { save_path: savePath }
+      args: { save_path: savePath, recording_id: recordingId }
     });
   }
 

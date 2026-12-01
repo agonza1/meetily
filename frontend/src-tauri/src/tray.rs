@@ -2,17 +2,13 @@ use crate::audio::recording_commands::StopOutcome;
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    AppHandle, Emitter, Manager, Runtime,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Monitor, Rect, Runtime,
+    WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 #[cfg(target_os = "macos")]
-use tauri::{
-    tray::{MouseButton, MouseButtonState, TrayIconEvent},
-    LogicalPosition, LogicalSize, Monitor, Rect, WebviewUrl, WebviewWindowBuilder, WindowEvent,
-};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 
-#[cfg(target_os = "macos")]
 const RECORDING_PANEL: &str = "recording-panel";
-#[cfg(target_os = "macos")]
 const PANEL_SIZE: LogicalSize<f64> = LogicalSize::new(370.0, 490.0);
 
 #[derive(Debug, Clone)]
@@ -92,7 +88,6 @@ fn toggle_recording_panel<R: Runtime>(app: &AppHandle<R>, rect: Rect) -> tauri::
     show_recording_panel(app, Some(rect), clicked_monitor.or(primary))
 }
 
-#[cfg(target_os = "macos")]
 fn show_recording_panel<R: Runtime>(
     app: &AppHandle<R>,
     rect: Option<Rect>,
@@ -174,40 +169,34 @@ fn show_recording_panel<R: Runtime>(
 
 #[tauri::command]
 pub(crate) async fn open_recording_companion<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let panel_app = app.clone();
-        app.run_on_main_thread(move || {
-            let _ = send.send((|| {
-                let rect = match panel_app.tray_by_id("main-tray") {
-                    Some(tray) => tray.rect()?,
-                    None => None,
-                };
-                let primary = panel_app.primary_monitor()?;
-                let monitor = match panel_app.get_webview_window("main") {
-                    Some(main) => main.current_monitor()?.or(primary),
-                    None => primary,
-                };
-                show_recording_panel(&panel_app, rect, monitor)
-            })());
-        })
-        .map_err(|error| error.to_string())?;
-        receive
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = app;
-        Err("The recording panel is available on macOS.".into())
-    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let panel_app = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = send.send((|| {
+            #[cfg(target_os = "macos")]
+            let rect = match panel_app.tray_by_id("main-tray") {
+                Some(tray) => tray.rect()?,
+                None => None,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let rect = None;
+            let primary = panel_app.primary_monitor()?;
+            let monitor = match panel_app.get_webview_window("main") {
+                Some(main) => main.current_monitor()?.or(primary),
+                None => primary,
+            };
+            show_recording_panel(&panel_app, rect, monitor)
+        })());
+    })
+    .map_err(|error| error.to_string())?;
+    receive
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
 pub(crate) fn open_recording_companion_settings<R: Runtime>(app: AppHandle<R>) {
-    #[cfg(target_os = "macos")]
     if let Some(panel) = app.get_webview_window(RECORDING_PANEL) {
         let _ = panel.hide();
     }

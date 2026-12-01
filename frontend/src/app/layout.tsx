@@ -26,7 +26,7 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
 import { ImportAudioDialog, ImportDropOverlay } from '@/components/ImportAudio'
 import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
 import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
-import { MeetRecordingPanel } from '@/components/MeetRecordingPanel'
+import { RecordingCompanion } from '@/components/RecordingCompanion'
 
 
 const sourceSans3 = Source_Sans_3({
@@ -266,7 +266,7 @@ function MainLayout({ children }: { children: React.ReactNode }) {
                                 <MainContent>{children}</MainContent>
                               </div>
                             )}
-                            {onboardingCompleted && <MeetRecordingPanel />}
+                            {onboardingCompleted && <RecordingCompanion />}
                             {/* Import audio overlay and dialog */}
                             <ImportDropOverlay visible={showDropOverlay} />
                             <ConditionalImportDialog

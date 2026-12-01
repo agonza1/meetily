@@ -6,7 +6,7 @@ import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AudioLines, CircleAlert, LoaderCircle, Mic, Pause, Play, Settings, Square, Volume2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Switch } from '@/components/ui/switch';
+import { CallEndPrompt } from '@/components/CallEndPrompt';
 import { NativeCallSettings } from '@/components/NativeCallSettings';
 import {
   COMPANION_ACTION,
@@ -25,18 +25,6 @@ const phases = {
   saving: { label: 'Saving recording…', color: 'bg-blue-500' },
   error: { label: 'Recording needs attention', color: 'bg-red-500' },
 } satisfies Record<CompanionSnapshot['phase'], { label: string; color: string }>;
-
-const preferences = [
-  { key: 'enabled', label: 'Detect joined calls' },
-  { key: 'autoStart', label: 'Start automatically' },
-  { key: 'autoStop', label: 'Stop automatically' },
-] as const;
-
-const offers = {
-  prompt: { title: 'Google Meet detected', detail: '', action: 'Start recording', dismiss: 'Dismiss' },
-  start: { title: 'Automatic start', detail: 'Countdown in the active Meet tab.', action: 'Start now', dismiss: 'Cancel' },
-  stop: { title: 'Automatic stop', detail: 'Countdown in the active Meet tab.', action: 'Stop now', dismiss: 'Cancel' },
-};
 
 function formatElapsed(seconds: number) {
   const total = Math.max(0, Math.floor(seconds));
@@ -126,7 +114,7 @@ export default function RecordingCompanionPage() {
   const phase = snapshot ? phases[snapshot.phase] : null;
   const active = snapshot?.phase === 'recording' || snapshot?.phase === 'paused';
   const transitioning = snapshot?.phase === 'starting' || snapshot?.phase === 'saving';
-  const offer = snapshot?.offer ? offers[snapshot.offer] : null;
+  const endOffer = snapshot?.endOffer;
 
   return (
     <main className="h-screen overflow-y-auto bg-slate-50 text-slate-950">
@@ -163,7 +151,7 @@ export default function RecordingCompanionPage() {
                 <Button type="button" size="sm" variant="outline" className="flex-1" disabled={snapshot.busy} onClick={() => send({ type: snapshot.phase === 'paused' ? 'resume' : 'pause' })}>
                   {snapshot.phase === 'paused' ? <><Play aria-hidden /> Resume</> : <><Pause aria-hidden /> Pause</>}
                 </Button>
-                {snapshot.offer !== 'stop' && (
+                {!endOffer && (
                   <Button type="button" size="sm" variant="destructive" className="flex-1" disabled={snapshot.busy} onClick={() => send({ type: 'stop' })}>
                     <Square aria-hidden /> Stop
                   </Button>
@@ -174,20 +162,13 @@ export default function RecordingCompanionPage() {
               <Button onClick={() => send({ type: 'native-offer', family: snapshot.nativeFamily!, record: true })}>Start recording</Button>
               <Button variant="outline" onClick={() => send({ type: 'native-offer', family: snapshot.nativeFamily!, record: false })}>Cancel</Button>
             </div>}
-            {!active && !transitioning && !offer && snapshot.nativeFamily === null && (
+            {!active && !transitioning && snapshot.nativeFamily === null && (
               <Button type="button" size="sm" variant="destructive" className="w-full" disabled={snapshot.busy} onClick={() => send({ type: 'start' })}>
                 <Mic aria-hidden /> Start recording
               </Button>
             )}
-            {offer && (
-              <div className="rounded-lg bg-blue-50 p-2.5">
-                <div role="status" className="text-sm font-semibold text-blue-950">{offer.title}</div>
-                {offer.detail && <p className="mt-0.5 text-xs text-blue-900">{offer.detail}</p>}
-                <div className="mt-2 flex gap-2">
-                  <Button type="button" size="sm" className="flex-1" disabled={snapshot.busy} onClick={() => send({ type: 'accept-offer' })}>{offer.action}</Button>
-                  <Button type="button" size="sm" variant="outline" disabled={snapshot.busy} onClick={() => send({ type: 'dismiss-offer' })}>{offer.dismiss}</Button>
-                </div>
-              </div>
+            {active && endOffer && (
+              <CallEndPrompt busy={snapshot.busy} respond={save => send({ type: 'native-end', recordingId: endOffer, save })} />
             )}
             {deliveryError && (
               <div role="alert" className="flex items-start gap-1.5 text-xs text-red-700">
@@ -201,19 +182,6 @@ export default function RecordingCompanionPage() {
             <AudioSource kind="system" device={snapshot.systemAudio} available={active ? snapshot.systemAvailable : undefined} />
           </section>
 
-          <section aria-labelledby="companion-meet-heading" className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5">
-            <h2 id="companion-meet-heading" className="mb-1 text-sm font-semibold">Google Meet</h2>
-            {preferences.map(({ key, label }) => (
-              <label key={key} className="flex min-h-8 items-center justify-between gap-3 text-sm text-slate-700">
-                {label}
-                <Switch
-                  checked={snapshot.preferences[key]}
-                  disabled={key !== 'enabled' && !snapshot.preferences.enabled}
-                  onCheckedChange={value => send({ type: 'preference', key, value })}
-                />
-              </label>
-            ))}
-          </section>
           <NativeCallSettings prefs={snapshot.native} status={snapshot.nativeStatus} update={(key, value) => send({ type: 'native-preference', key, value })} />
         </div>
       ) : (

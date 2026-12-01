@@ -15,6 +15,7 @@
 // TECH-02.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
@@ -27,8 +28,10 @@ use libpulse_binding::context::introspect::ServerInfo;
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
 use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::operation::{Operation, State as OperationState};
-use libpulse_binding::proplist::Proplist;
+use libpulse_binding::proplist::{properties, Proplist};
 use log::{debug, info, warn};
+
+use crate::native_call::Activity;
 
 use super::pulse_linux::{PulseSink, PulseSource};
 
@@ -124,6 +127,7 @@ const CALLER_TIMEOUT: Duration = Duration::from_secs(7);
 /// because closures over libpulse types are not `Send`.
 enum Request {
     ListSinks(mpsc::Sender<Result<Vec<PulseSink>>>),
+    CallActivity(mpsc::Sender<Result<Vec<Activity>>>),
     ListSources(mpsc::Sender<Result<Vec<PulseSource>>>),
     DefaultSourceName(mpsc::Sender<Result<Option<String>>>),
     DefaultSinkName(mpsc::Sender<Result<Option<String>>>),
@@ -202,6 +206,10 @@ fn enumerator_thread(receiver: mpsc::Receiver<Request>) {
         let (ref mut mainloop, ref context) = connection.as_mut().expect("connection set above");
 
         match request {
+            Request::CallActivity(reply) => {
+                let result = call_activity_impl(mainloop, context);
+                let _ = reply.send(result);
+            }
             Request::ListSinks(reply) => {
                 let result = list_sinks_impl(mainloop, context);
                 let _ = reply.send(result);
@@ -236,6 +244,9 @@ fn enumerator_thread(receiver: mpsc::Receiver<Request>) {
 /// caller with the error.
 fn send_error(request: Request, error: anyhow::Error) {
     match request {
+        Request::CallActivity(reply) => {
+            let _ = reply.send(Err(error));
+        }
         Request::ListSinks(reply) => {
             let _ = reply.send(Err(error));
         }
@@ -308,28 +319,25 @@ fn run_operation_to_completion<T: ?Sized>(
 ) -> Result<()> {
     let deadline = Instant::now() + PULSE_OP_TIMEOUT;
     loop {
+        match operation.get_state() {
+            OperationState::Done => return Ok(()),
+            OperationState::Cancelled => {
+                return Err(anyhow!("PulseAudio operation was cancelled"));
+            }
+            OperationState::Running => {}
+        }
         if Instant::now() > deadline {
             return Err(anyhow!(
                 "PulseAudio/PipeWire operation timed out after {:?}",
                 PULSE_OP_TIMEOUT
             ));
         }
-
-        // Same timeout caveat as `connect()`: deadline is checked between
-        // blocking iterations only.
-        match mainloop.iterate(true) {
+        match mainloop.iterate(false) {
             IterateResult::Quit(_) | IterateResult::Err(_) => {
                 return Err(anyhow!("PulseAudio mainloop iteration failed"));
             }
+            IterateResult::Success(0) => thread::sleep(Duration::from_millis(1)),
             IterateResult::Success(_) => {}
-        }
-
-        match operation.get_state() {
-            OperationState::Done => return Ok(()),
-            OperationState::Cancelled => {
-                return Err(anyhow!("PulseAudio operation was cancelled"));
-            }
-            OperationState::Running => continue,
         }
     }
 }
@@ -368,6 +376,89 @@ fn list_sinks_impl(mainloop: &mut Mainloop, context: &Context) -> Result<Vec<Pul
         .context("Failed to list PulseAudio sinks")?;
     operation_result?;
     Ok(result)
+}
+
+pub(crate) fn call_activity() -> Result<Vec<Activity>> {
+    let (tx, rx) = mpsc::channel();
+    get_sender()?
+        .send(Request::CallActivity(tx))
+        .map_err(|_| anyhow!("Could not request PulseAudio stream activity"))?;
+    rx.recv_timeout(CALLER_TIMEOUT)
+        .context("Could not receive PulseAudio stream activity")?
+}
+
+fn call_activity_impl(mainloop: &mut Mainloop, context: &Context) -> Result<Vec<Activity>> {
+    let introspector = context.introspect();
+    let sources = Rc::new(RefCell::new(Ok(Vec::new())));
+    let source_cb = sources.clone();
+    let sources_op = introspector.get_source_info_list(move |result| {
+        collect_list_result(result, &mut source_cb.borrow_mut(), |info| {
+            info.monitor_of_sink.is_none().then_some(info.index)
+        });
+    });
+    let capture = Rc::new(RefCell::new(Ok(Vec::new())));
+    let capture_cb = capture.clone();
+    let capture_op = introspector.get_source_output_info_list(move |result| {
+        collect_list_result(result, &mut capture_cb.borrow_mut(), |info| {
+            stream_pid(&info.proplist, info.corked).map(|pid| (pid, info.source))
+        });
+    });
+    let playback = Rc::new(RefCell::new(Ok(Vec::new())));
+    let playback_cb = playback.clone();
+    let playback_op = introspector.get_sink_input_info_list(move |result| {
+        collect_list_result(result, &mut playback_cb.borrow_mut(), |info| {
+            stream_pid(&info.proplist, info.corked)
+        });
+    });
+
+    // Issue the independent queries together, then reject partial snapshots.
+    run_operation_to_completion(mainloop, &sources_op)?;
+    run_operation_to_completion(mainloop, &capture_op)?;
+    run_operation_to_completion(mainloop, &playback_op)?;
+    let microphones: HashSet<_> = sources.replace(Ok(Vec::new()))?.into_iter().collect();
+    let inputs = capture.replace(Ok(Vec::new()))?.into_iter()
+        .filter_map(|(pid, source)| microphones.contains(&source).then_some((pid, true)));
+    let outputs = playback.replace(Ok(Vec::new()))?.into_iter().map(|pid| (pid, false));
+    let mut families = HashMap::new();
+    let mut activity = Vec::new();
+    for (pid, input) in inputs.chain(outputs) {
+        let family = *families.entry(pid).or_insert_with(|| linux_call_family(pid));
+        if let Some(family) = family {
+            activity.push(Activity { family, input: u32::from(input), output: u32::from(!input) });
+        }
+    }
+    Ok(activity)
+}
+
+fn stream_pid(proplist: &Proplist, corked: bool) -> Option<i32> {
+    if corked {
+        return None;
+    }
+    let pid: i32 = proplist.get_str(properties::APPLICATION_PROCESS_ID)?.parse().ok()?;
+    (pid > 1 && pid as u32 != std::process::id()).then_some(pid)
+}
+
+// Audio input and output can run in separate browser helpers. Only group
+// helpers with an ancestor from the same executable.
+fn linux_call_family(mut pid: i32) -> Option<i32> {
+    let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let mut family = pid;
+    for _ in 0..64 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, fields) = stat.rsplit_once(')')?;
+        let parent: i32 = fields.split_whitespace().nth(1)?.parse().ok()?;
+        if parent as u32 == std::process::id() {
+            return None;
+        }
+        if parent <= 1 {
+            return Some(family);
+        }
+        if std::fs::read_link(format!("/proc/{parent}/exe")).is_ok_and(|path| path == executable) {
+            family = parent;
+        }
+        pid = parent;
+    }
+    None
 }
 
 fn microphone_port_usable(availability: Option<libpulse_binding::def::PortAvailable>) -> bool {

@@ -40,10 +40,7 @@ pub mod analytics;
 pub mod api;
 pub mod audio;
 mod glossary;
-mod google_meet;
 mod native_call;
-#[cfg(target_os = "macos")]
-pub use google_meet::run_chrome_host as run_google_meet_chrome_host;
 pub mod config;
 pub mod console_utils;
 pub mod database;
@@ -258,6 +255,7 @@ static LANGUAGE_PREFERENCE: std::sync::LazyLock<StdMutex<String>> =
 #[derive(Debug, Deserialize)]
 struct RecordingArgs {
     save_path: String,
+    recording_id: Option<uuid::Uuid>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -331,15 +329,16 @@ async fn start_recording<R: Runtime>(
 async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<audio::recording_commands::StopOutcome, String> {
     log_info!("Attempting to stop recording...");
 
-    // Call the actual audio recording system to stop
-    match audio::recording_commands::stop_recording(
-        app.clone(),
-        audio::recording_commands::RecordingArgs {
-            save_path: args.save_path.clone(),
-        },
-    )
-    .await
-    {
+    let audio_args = audio::recording_commands::RecordingArgs {
+        save_path: args.save_path.clone(),
+    };
+    let result = if let Some(recording_id) = args.recording_id {
+        audio::recording_commands::stop_recording_with_id(app.clone(), audio_args, recording_id)
+            .await
+    } else {
+        audio::recording_commands::stop_recording(app.clone(), audio_args).await
+    };
+    match result {
         Ok(audio::recording_commands::StopOutcome::Stopped) => {
             RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
@@ -481,7 +480,7 @@ async fn start_recording_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None).await
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None).await
 }
 
 #[tauri::command]
@@ -490,6 +489,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     meeting_name: Option<String>,
+    automatic_call_family: Option<i32>,
 ) -> Result<(), String> {
     log_info!(
         "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
@@ -498,7 +498,16 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
         meeting_name.is_some()
     );
     let meeting_name_for_notification = meeting_name.clone();
-    let recording_result = if mic_device_name.is_none() && system_device_name.is_none() {
+    let recording_result = if let Some(family) = automatic_call_family {
+        audio::recording_commands::start_with_devices(
+            app.clone(),
+            mic_device_name,
+            system_device_name,
+            meeting_name,
+            Some(family),
+        )
+        .await
+    } else if mic_device_name.is_none() && system_device_name.is_none() {
         audio::recording_commands::start_recording_with_meeting_name(app.clone(), meeting_name)
             .await
     } else {
@@ -818,15 +827,9 @@ pub fn run() {
             audio::recording_commands::resume_recording,
             audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
-            google_meet::google_meet_probe,
             native_call::native_call_activity,
-            google_meet::google_meet_attention,
             tray::open_recording_companion,
             tray::open_recording_companion_settings,
-            google_meet::google_meet_countdown,
-            google_meet::google_meet_confirm_execute,
-            audio::recording_commands::start_recording_for_google_meet,
-            audio::recording_commands::stop_recording_for_google_meet,
             audio::recording_commands::get_meeting_folder_path,
             // Reload sync commands (retrieve transcript history and meeting name)
             audio::recording_commands::get_transcript_history,
