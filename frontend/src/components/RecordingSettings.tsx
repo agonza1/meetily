@@ -4,7 +4,6 @@ import { FolderOpen } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { DeviceSelection, SelectedDevices } from '@/components/DeviceSelection';
 import Analytics from '@/lib/analytics';
-import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
@@ -34,7 +33,8 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [showRecordingNotification, setShowRecordingNotification] = useState(true);
+  const [showRecordingNotification, setShowRecordingNotification] = useState<boolean | null>(null);
+  const [savingNotification, setSavingNotification] = useState(false);
   const { isRecording } = useRecordingState();
   const { setSelectedDevices } = useConfig();
 
@@ -72,46 +72,33 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
         setShowRecordingNotification(show);
       } catch (error) {
         console.error('Failed to load notification preference:', error);
+        toast.error('Could not load recording notification preference');
       }
     };
     loadNotificationPref();
   }, []);
 
   const handleAutoSaveToggle = async (enabled: boolean) => {
-    const newPreferences = { ...preferences, auto_save: enabled };
-    setPreferences(newPreferences);
-    await savePreferences(newPreferences);
-
-    // Track auto-save setting change
-    await Analytics.track('auto_save_recording_toggled', {
-      enabled: enabled.toString()
-    });
+    if (await savePreferences(current => ({ ...current, auto_save: enabled }))) {
+      void Analytics.track('auto_save_recording_toggled', { enabled: enabled.toString() });
+    }
   };
 
   const handleDeviceChange = async (devices: SelectedDevices) => {
-    const newPreferences: RecordingPreferences = {
-      ...preferences,
+    if (await savePreferences(current => ({
+      ...current,
       device_selection_version: [
-        devices.micDevice !== preferences.preferred_mic_device ? 1 : preferences.device_selection_version[0],
-        devices.systemDevice !== preferences.preferred_system_device ? 1 : preferences.device_selection_version[1],
+        devices.micDevice !== current.preferred_mic_device ? 1 : current.device_selection_version[0],
+        devices.systemDevice !== current.preferred_system_device ? 1 : current.device_selection_version[1],
       ],
       preferred_mic_device: devices.micDevice,
-      preferred_system_device: devices.systemDevice
-    };
-    setPreferences(newPreferences);
-    // Sync the in-memory selection ConfigContext exposes to the start path.
-    // Without this, the picker only writes to disk (loaded into context once at
-    // app mount), so a newly-chosen mic isn't honored until the next launch —
-    // start keeps sending the stale launch-time device.
-    setSelectedDevices(devices);
-    await savePreferences(newPreferences);
-
-    // Track default device preference changes
-    // Note: Individual device selection analytics are tracked in DeviceSelection component
-    await Analytics.track('default_devices_changed', {
-      has_preferred_microphone: (!!devices.micDevice).toString(),
-      has_preferred_system_audio: (!!devices.systemDevice).toString()
-    });
+      preferred_system_device: devices.systemDevice,
+    }))) {
+      void Analytics.track('default_devices_changed', {
+        has_preferred_microphone: (!!devices.micDevice).toString(),
+        has_preferred_system_audio: (!!devices.systemDevice).toString(),
+      });
+    }
   };
 
   const handleOpenFolder = async () => {
@@ -123,42 +110,51 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
   };
 
   const handleNotificationToggle = async (enabled: boolean) => {
+    if (showRecordingNotification === null || savingNotification) return;
+    setSavingNotification(true);
     try {
-      setShowRecordingNotification(enabled);
       const { Store } = await import('@tauri-apps/plugin-store');
       const store = await Store.load('preferences.json');
-      await store.set('show_recording_notification', enabled);
-      await store.save();
+      const key = 'show_recording_notification';
+      const previous = await store.get<boolean>(key);
+      await store.set(key, enabled);
+      try {
+        await store.save();
+      } catch (error) {
+        if (previous === undefined) await store.delete(key);
+        else await store.set(key, previous);
+        throw error;
+      }
+      setShowRecordingNotification(enabled);
       toast.success('Preference saved');
-      await Analytics.track('recording_notification_preference_changed', {
-        enabled: enabled.toString()
+      void Analytics.track('recording_notification_preference_changed', {
+        enabled: enabled.toString(),
       });
     } catch (error) {
       console.error('Failed to save notification preference:', error);
-      toast.error('Failed to save preference');
+      toast.error('Could not save recording notification preference');
+    } finally {
+      setSavingNotification(false);
     }
   };
 
-  const savePreferences = async (prefs: RecordingPreferences) => {
+  const savePreferences = async (update: (prefs: RecordingPreferences) => RecordingPreferences) => {
+    if (saving) return false;
     setSaving(true);
     try {
-      await invoke('set_recording_preferences', { preferences: prefs });
+      // Another control may have changed a preference since this tab loaded.
+      const current = await invoke<RecordingPreferences>('get_recording_preferences');
+      await invoke('set_recording_preferences', { preferences: update(current) });
       const saved = await invoke<RecordingPreferences>('get_recording_preferences');
       setPreferences(saved);
       setSelectedDevices({ micDevice: saved.preferred_mic_device, systemDevice: saved.preferred_system_device });
       onSave?.(saved);
-
-      // Show success toast with device details
-      const micDevice = prefs.preferred_mic_device ? cachedDeviceLabel(prefs.preferred_mic_device) : 'Default';
-      const systemDevice = prefs.preferred_system_device ? cachedDeviceLabel(prefs.preferred_system_device) : 'Default';
-      toast.success("Device preferences saved", {
-        description: `Microphone: ${micDevice}, System Audio: ${systemDevice}`
-      });
+      toast.success('Recording preferences saved');
+      return true;
     } catch (error) {
       console.error('Failed to save recording preferences:', error);
-      toast.error("Failed to save device preferences", {
-        description: error instanceof Error ? error.message : String(error)
-      });
+      toast.error('Could not save recording preferences', { description: String(error) });
+      return false;
     } finally {
       setSaving(false);
     }
@@ -192,6 +188,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
           </div>
         </div>
         <Switch
+          aria-label="Save audio recordings"
           checked={preferences.auto_save}
           onCheckedChange={handleAutoSaveToggle}
           disabled={saving}
@@ -244,7 +241,9 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
           </div>
         </div>
         <Switch
-          checked={showRecordingNotification}
+          aria-label="Recording start notification"
+          checked={showRecordingNotification ?? false}
+          disabled={showRecordingNotification === null || savingNotification}
           onCheckedChange={handleNotificationToggle}
         />
       </div>

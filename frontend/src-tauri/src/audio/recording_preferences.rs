@@ -372,6 +372,7 @@ pub async fn save_recording_preferences<R: Runtime>(
     }
     normalize_legacy_preferences(&mut normalized).await;
     let preferences = &normalized;
+    ensure_recordings_directory(&preferences.save_folder)?;
 
     // Serialize preferences to JSON value
     let prefs_value = serde_json::to_value(preferences)
@@ -401,9 +402,6 @@ pub async fn save_recording_preferences<R: Runtime>(
             crate::audio::capture::set_current_backend(backend);
         }
     }
-
-    // Ensure the directory exists
-    ensure_recordings_directory(&preferences.save_folder)?;
 
     Ok(())
 }
