@@ -22,7 +22,7 @@ test('rendering and export keep renamed speakers and ambiguity groups distinct',
   );
 });
 
-test('Unknown and manually assigned rows expose the picker, while mixed rows keep separate labels', () => {
+test('Unknown and manually assigned passages expose a picker without replacing neighboring labels', () => {
   const unknown = { kind: 'unknown', label: 'Unknown', text: 'Sample text' } as const;
   const alex = { kind: 'speaker', speaker_id: 'speaker-1', label: 'Alex', text: 'Sample text', manual: true } as const;
   const assignment = { names: { 'speaker-1': 'Alex' }, saving: false, assign: () => {} };
@@ -33,5 +33,12 @@ test('Unknown and manually assigned rows expose the picker, while mixed rows kee
   expect(render([unknown])).toContain('<option value="speaker-1">Alex</option>');
   expect(render([alex])).toContain('<option value="speaker-1" selected="">Alex</option>');
   expect(render([alex])).toContain('Automatic');
-  expect(render([alex, unknown])).not.toContain('<select');
+  const known = { ...alex, manual: false };
+  const mixed = render([known, { ...unknown, passage_key: 'range-key' }]);
+  expect(mixed.match(/<select /g)).toHaveLength(1);
+  expect(mixed).toContain('aria-label="Assign speaker to this passage"');
+  expect(mixed).toContain('data-attribution="speaker" data-speaker-id="speaker-1"');
+  const saved = render([known, { ...alex, passage_key: 'range-key' }]);
+  expect(saved).toContain('aria-label="Change assigned speaker"');
+  expect(saved).toContain('Automatic');
 });

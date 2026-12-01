@@ -70,11 +70,11 @@ export function TranscriptPanel({
     onTranscriptChange?.();
     await refreshRows();
   }
-  async function assignSpeaker(transcriptId: string, speakerId: string | null) {
+  async function assignSpeaker(transcriptId: string, speakerId: string | null, passageKey?: string) {
     if (!meetingId || speakerSaving) return;
     setSpeakerSaving(true);
     try {
-      const groups = await invoke<SpeakerText[]>('speaker_assign', { meetingId, transcriptId, speakerId });
+      const groups = await invoke<SpeakerText[]>('speaker_assign', { meetingId, transcriptId, speakerId, passageKey });
       if (mounted.current) setSpeakerEdits(current => ({ ...current, [transcriptId]: groups }));
     } catch (error) {
       if (mounted.current) toast.error(String(error));
