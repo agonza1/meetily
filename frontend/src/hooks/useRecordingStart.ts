@@ -4,7 +4,7 @@ import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
-import { recordingService, type GoogleMeetStart } from '@/services/recordingService';
+import { recordingService } from '@/services/recordingService';
 import Analytics from '@/lib/analytics';
 import { showRecordingNotification } from '@/lib/recordingNotification';
 import {
@@ -21,7 +21,7 @@ const isTranscriptionRuntimeStartError = (error: unknown) =>
   String(error) === TRANSCRIPTION_RUNTIME_START_ERROR_CODE;
 
 interface UseRecordingStartReturn {
-  handleRecordingStart: (meet?: GoogleMeetStart, beforeCapture?: () => Promise<boolean>) => Promise<void>;
+  handleRecordingStart: (automaticCallFamily?: number, beforeCapture?: () => Promise<boolean>) => Promise<void>;
   isAutoStarting: boolean;
 }
 
@@ -117,7 +117,7 @@ export function useRecordingStart(
   const checkModelReady = checkTranscriptionModelReady;
 
   // Handle manual recording start (from button click)
-  const handleRecordingStart = useCallback(async (meet?: GoogleMeetStart, beforeCapture?: () => Promise<boolean>) => {
+  const handleRecordingStart = useCallback(async (automaticCallFamily?: number, beforeCapture?: () => Promise<boolean>) => {
     if (isStartingRef.current) {
       console.log('handleRecordingStart ignored - start already in progress');
       return;
@@ -164,7 +164,7 @@ export function useRecordingStart(
         selectedDevices?.micDevice || null,
         selectedDevices?.systemDevice || null,
         randomTitle,
-        meet,
+        automaticCallFamily,
       );
       console.log('Backend recording started successfully');
 

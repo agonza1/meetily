@@ -4,12 +4,12 @@
 )]
 
 fn main() {
+    // Ignore invocations from a previously installed native messaging host.
     #[cfg(target_os = "macos")]
-    if let Some(result) = app_lib::run_google_meet_chrome_host() {
-        if let Err(error) = result {
-            eprintln!("Meetily Chrome bridge: {error}");
-            std::process::exit(1);
-        }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|origin| origin.as_encoded_bytes().starts_with(b"chrome-extension://"))
+    {
         return;
     }
     app_lib::run();

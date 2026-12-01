@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { recordingService } from '@/services/recordingService';
+import { recordingService, type AutomaticCallOwner } from '@/services/recordingService';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
@@ -33,7 +33,7 @@ interface RecordingState {
   isActive: boolean;              // Is actively recording (recording && !paused)
   recordingDuration: number | null;  // Total duration including pauses
   activeDuration: number | null;     // Active recording time (excluding pauses)
-  googleMeetOwner?: [call: string, start: string] | null;
+  automaticCallOwner?: AutomaticCallOwner | null;
   microphoneAvailable?: boolean;
   systemAvailable?: boolean;
   audioWarning?: string | null;
@@ -103,7 +103,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         isActive: backendState.is_active,
         recordingDuration: backendState.recording_duration,
         activeDuration: backendState.active_duration,
-        googleMeetOwner: backendState.google_meet_owner,
+        automaticCallOwner: backendState.automatic_call_owner,
         microphoneAvailable: backendState.microphone_available,
         systemAvailable: backendState.system_available,
         audioWarning: backendState.audio_warning,
@@ -157,6 +157,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
             isRecording: true,
             isPaused: false,
             isActive: true,
+            automaticCallOwner: undefined,
             status: RecordingStatus.RECORDING,  // NEW: Set status to RECORDING
           }));
           startPolling();
@@ -206,6 +207,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
               isRecording: false,
               isPaused: false,
               isActive: false,
+              automaticCallOwner: undefined,
               recordingDuration: null,
               activeDuration: null,
             };
