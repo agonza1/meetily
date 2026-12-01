@@ -144,7 +144,14 @@ test('the recording companion dismisses the current prompt or saves only its rec
     await tick([], 16);
     expect(delivered?.endOffer).toBe('first');
     expect(JSON.stringify(renderer!.toJSON())).toContain('Call may have ended');
-    expect(calls.some(call => call.cmd === 'open_recording_companion')).toBe(true);
+    const panelOpens = () => calls.filter(call => call.cmd === 'open_recording_companion').length;
+    expect(panelOpens()).toBe(1);
+
+    await tick(activity);
+    expect(delivered?.endOffer).toBeNull();
+    await tick([], 16);
+    expect(delivered?.endOffer).toBe('first');
+    expect(panelOpens()).toBe(2);
 
     const keep = renderer!.root.findAllByType('button').find(button => button.children.includes('Keep recording'));
     await act(async () => keep!.props.onClick());
@@ -152,6 +159,7 @@ test('the recording companion dismisses the current prompt or saves only its rec
     await tick([], 16);
     expect(delivered?.endOffer).toBeNull();
     expect(stopCalls()).toHaveLength(0);
+    expect(panelOpens()).toBe(2);
 
     activeRecording = 'second';
     await act(async () => renderer!.update(<RecordingCompanion />));

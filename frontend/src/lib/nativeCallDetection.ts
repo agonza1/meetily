@@ -5,10 +5,9 @@ export type Activity = { family: number; input: number; output: number };
 const MAX_SAMPLE_GAP_MS = 2500;
 const CALL_END_GRACE_MS = 15000;
 
-// Only consider a recording that the countdown started for this family.
+// Only automatic starts carry an owner, after the final duplex check succeeds.
 export class NativeCallEnd {
   private recordingId?: string;
-  private seenActivity = false;
   private absentSince?: number;
   private lastSample?: number;
   private keepRecording = false;
@@ -25,18 +24,16 @@ export class NativeCallEnd {
     const recordingId = owner?.[1];
     if (recordingId !== this.recordingId) {
       this.recordingId = recordingId;
-      this.seenActivity = this.keepRecording = false;
+      this.keepRecording = false;
       this.unknown();
     }
     if (!owner || this.keepRecording) return null;
     if (this.lastSample !== undefined && now - this.lastSample > MAX_SAMPLE_GAP_MS) this.unknown();
     this.lastSample = now;
     if (rows.some(row => row.family === owner[0] && (row.input || row.output))) {
-      this.seenActivity = true;
       this.absentSince = undefined;
       return null;
     }
-    if (!this.seenActivity) return null;
     this.absentSince ??= now;
     return now - this.absentSince >= CALL_END_GRACE_MS ? owner[1] : null;
   }

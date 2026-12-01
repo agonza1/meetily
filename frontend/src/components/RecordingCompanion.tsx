@@ -58,12 +58,8 @@ function DesktopRecordingControls() {
   const nativeFamily = nativeCall.offer?.family ?? null;
   useEffect(() => publishNativeStatus(nativeStatus), [nativeStatus]);
   const endOffer = nativeCall.endOffer;
-  const lastPresentedEnd = useRef<string | null>(null);
   useEffect(() => {
-    if (endOffer && lastPresentedEnd.current !== endOffer) {
-      lastPresentedEnd.current = endOffer;
-      void invoke('open_recording_companion').catch(console.error);
-    }
+    if (endOffer) void invoke('open_recording_companion').catch(console.error);
   }, [endOffer]);
 
   function respondToEnd(recordingId: string, save: boolean) {

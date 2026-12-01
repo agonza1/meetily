@@ -79,9 +79,17 @@ test('failed reads and suspended polling reset the call-end grace period', () =>
   expect(end.sample([], 71000, owner)).toBe(owner[1]);
 });
 
-test('manual or unobserved recordings do not prompt, and Keep recording only dismisses the current capture', () => {
+test('a call that ends during recorder startup still prompts after the grace period', () => {
   const end = new NativeCallEnd();
-  for (let second = 0; second < 20; second++) expect(end.sample([], second * 1000, owner)).toBeNull();
+  for (let second = 0; second < 15; second++) {
+    expect(end.sample([], second * 1000, owner)).toBeNull();
+  }
+  expect(end.sample([], 15000, owner)).toBe(owner[1]);
+});
+
+test('manual recordings do not prompt, and Keep recording only dismisses the current capture', () => {
+  const end = new NativeCallEnd();
+  for (let second = 0; second < 20; second++) expect(end.sample([], second * 1000)).toBeNull();
   end.sample(both, 20000, owner);
   for (let second = 21; second < 36; second++) end.sample([], second * 1000, owner);
   expect(end.sample([], 36000, owner)).toBe(owner[1]);
