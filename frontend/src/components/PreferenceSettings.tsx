@@ -123,6 +123,12 @@ export function PreferenceSettings() {
             onCheckedChange={handleNotificationToggle}
           />
         </div>
+        {!notificationSettings && !isLoadingPreferences && (
+          <p role="status" className="mt-2 text-sm text-gray-600">
+            Could not load notification preferences.{' '}
+            <button type="button" className="underline" onClick={() => void loadPreferences()}>Retry</button>
+          </p>
+        )}
       </div>
 
       {/* Data Storage Locations Section */}

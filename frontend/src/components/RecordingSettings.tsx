@@ -144,8 +144,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
     try {
       // Another control may have changed a preference since this tab loaded.
       const current = await invoke<RecordingPreferences>('get_recording_preferences');
-      await invoke('set_recording_preferences', { preferences: update(current) });
-      const saved = await invoke<RecordingPreferences>('get_recording_preferences');
+      const saved = await invoke<RecordingPreferences>('set_recording_preferences', { preferences: update(current) });
       setPreferences(saved);
       setSelectedDevices({ micDevice: saved.preferred_mic_device, systemDevice: saved.preferred_system_device });
       onSave?.(saved);

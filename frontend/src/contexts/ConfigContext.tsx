@@ -456,8 +456,8 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
         recordings: recordingsDir
       });
 
-      // Mark as loaded
-      preferencesLoadedRef.current = true;
+      // The native notification manager may still be starting. Let the user retry.
+      preferencesLoadedRef.current = settings !== null;
     } catch (error) {
       console.error('[ConfigContext] Failed to load preferences:', error);
     } finally {

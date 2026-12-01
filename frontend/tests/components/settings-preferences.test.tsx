@@ -13,7 +13,7 @@ const originals = await Promise.all(modules.map(async path => [path, { ...await 
 afterAll(() => { for (const [path, exports] of originals) mock.module(path, () => exports); });
 
 let notificationSettings: NotificationSettings | null = null;
-const loadPreferences = async () => {};
+const loadPreferences = mock(async () => {});
 const updateNotificationSettings = mock(async (settings: NotificationSettings) => { notificationSettings = settings; });
 const setSelectedDevices = mock(() => {});
 const toastError = mock(() => {});
@@ -23,11 +23,17 @@ let storedRecording = {
   preferred_mic_device: 'Test microphone', preferred_system_device: null, system_audio_backend: 'coreaudio',
 };
 let rejectWrite = false;
+let rejectRecordingRead = false;
 const invoke = mock(async (command: string, args?: { preferences: typeof storedRecording }) => {
-  if (command === 'get_recording_preferences') return { ...storedRecording };
+  if (command === 'get_recording_preferences') {
+    if (rejectRecordingRead) throw new Error('Synthetic readback failure');
+    return { ...storedRecording };
+  }
   if (command === 'set_recording_preferences') {
     if (rejectWrite) throw new Error('Synthetic disk failure');
     storedRecording = args!.preferences;
+    rejectRecordingRead = true;
+    return { ...storedRecording };
   }
 });
 let cachedReminder: boolean | undefined = true;
@@ -63,6 +69,7 @@ const toggle = (label: string) => act(async () => switchByLabel(label).props.onC
 afterEach(async () => {
   await act(async () => renderer.unmount());
   rejectWrite = false;
+  rejectRecordingRead = false;
   toastError.mockClear();
   toastSuccess.mockClear();
 });
@@ -71,6 +78,9 @@ test('opening General preserves stored notification choices until a user changes
   notificationSettings = null;
   await mount(<PreferenceSettings />);
   expect(switchByLabel('Meeting notifications').props.disabled).toBe(true);
+  expect(loadPreferences).toHaveBeenCalledTimes(1);
+  await act(async () => renderer.root.findAllByType('button').find(button => button.props.children === 'Retry')!.props.onClick());
+  expect(loadPreferences).toHaveBeenCalledTimes(2);
   notificationSettings = { notification_preferences: {
     show_recording_started: true, show_recording_stopped: false,
   } } as NotificationSettings;
@@ -90,9 +100,14 @@ test('recording preferences preserve recent settings and show the value saved on
   expect(switchByLabel('Save audio recordings').props['aria-checked']).toBe(true);
   expect(toastError).toHaveBeenCalled();
   rejectWrite = false;
+  toastError.mockClear();
   await toggle('Save audio recordings');
+  expect(toastError).not.toHaveBeenCalled();
+  expect(setSelectedDevices).toHaveBeenLastCalledWith({ micDevice: 'Test microphone', systemDevice: null });
+  expect(switchByLabel('Save audio recordings').props['aria-checked']).toBe(false);
   expect(storedRecording.system_audio_backend).toBe('screencapturekit');
   await act(async () => renderer.unmount());
+  rejectRecordingRead = false;
   await mount(<RecordingSettings />);
   expect(switchByLabel('Save audio recordings').props['aria-checked']).toBe(false);
 });
