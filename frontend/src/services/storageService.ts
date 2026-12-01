@@ -18,6 +18,8 @@ export interface SaveMeetingResponse {
   meeting_id: string;
 }
 
+type FolderTranscriptMode = 'preserve' | 'patchLive';
+
 export interface Meeting {
   id: string;
   title: string;
@@ -34,17 +36,29 @@ export class StorageService {
    * @param meetingTitle - Title of the meeting
    * @param transcripts - Array of transcript segments
    * @param folderPath - Optional folder path for audio file
+   * @param folderTranscriptMode - How to handle the native folder transcript, if any
    * @returns Promise with { meeting_id: string }
    */
   async saveMeeting(
     meetingTitle: string,
     transcripts: Transcript[],
-    folderPath: string | null
+    folderPath: string | null,
+    folderTranscriptMode: FolderTranscriptMode = 'preserve'
   ): Promise<SaveMeetingResponse> {
     return invoke<SaveMeetingResponse>('api_save_transcript', {
       meetingTitle,
       transcripts,
       folderPath,
+      folderTranscriptMode,
+    });
+  }
+
+  async saveMlxFinalMeeting(meetingTitle: string, folderPath: string, mlxFinalReceipt: string): Promise<SaveMeetingResponse> {
+    return invoke<SaveMeetingResponse>('api_save_transcript', {
+      meetingTitle,
+      transcripts: [],
+      folderPath,
+      mlxFinalReceipt,
     });
   }
 

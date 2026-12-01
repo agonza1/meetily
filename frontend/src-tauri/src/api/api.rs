@@ -10,7 +10,7 @@ use crate::{
         models::MeetingModel,
         repositories::{
             meeting::MeetingsRepository, setting::SettingsRepository,
-            transcript::TranscriptsRepository,
+            transcript::{FolderTranscriptMode, RecordingSaveSegment, TranscriptsRepository, PENDING_MLX_FINAL},
         },
     },
     state::AppState,
@@ -959,26 +959,32 @@ pub async fn api_update_transcript(
     transcript_id: String,
     original_text: String,
     text: String,
+    remember: Option<crate::glossary::Remember>,
 ) -> Result<(), String> {
     if text.trim().is_empty() || text.len() > 256_000 {
         return Err("Enter transcript text, or shorten this passage before saving.".into());
     }
-    match TranscriptsRepository::update_text(
-        state.db_manager.pool(),
+    if let Some(pair) = &remember {
+        pair.validate_edit(&original_text, &text)?;
+    }
+    let save_error = "Could not save this transcript. Try again.";
+    let mut tx = state.db_manager.pool().begin().await.map_err(|_| save_error)?;
+    let changed = TranscriptsRepository::update_text_in_transaction(
+        &mut tx,
         &meeting_id,
         &transcript_id,
         &original_text,
         &text,
     )
-    .await
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(
-            "This transcript changed or is unavailable. Reopen this meeting before editing it."
-                .into(),
-        ),
-        Err(_) => Err("Could not save this transcript. Try again.".into()),
+    .await.map_err(|_| save_error)?;
+    if !changed {
+        return Err("This transcript changed or is unavailable. Reopen this meeting before editing it.".into());
     }
+    if let Some(pair) = &remember {
+        // The passage update acquired SQLite's writer lock before checking rule conflicts.
+        pair.insert(&mut tx).await?;
+    }
+    tx.commit().await.map_err(|_| save_error.into())
 }
 
 #[tauri::command]
@@ -989,6 +995,8 @@ pub async fn api_save_transcript<R: Runtime>(
     transcripts: Vec<serde_json::Value>,
     folder_path: Option<String>,
     auth_token: Option<String>,
+    folder_transcript_mode: Option<FolderTranscriptMode>,
+    mlx_final_receipt: Option<uuid::Uuid>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Transcript save requested; transcript_count={}, folder_configured={}, auth_present={}",
@@ -997,28 +1005,26 @@ pub async fn api_save_transcript<R: Runtime>(
         auth_token.is_some()
     );
 
-    // Convert serde_json::Value to TranscriptSegment
-    let transcripts_to_save: Vec<TranscriptSegment> = transcripts
-        .into_iter()
-        .map(serde_json::from_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            log_error!("Failed to parse transcript segments: {}", e);
-            format!("Invalid transcript data format: {}. Please check the data structure.", e)
-        })?;
-
-
     let pool = state.db_manager.pool();
-
-    // Now, call the repository with the correctly typed data.
-    match TranscriptsRepository::save_transcript(
-        pool,
-        &meeting_title,
-        &transcripts_to_save,
-        folder_path,
-    )
-    .await
-    {
+    let saved = if let Some(receipt) = mlx_final_receipt {
+        // A caller-provided flag or transcript payload cannot bypass glossary processing.
+        let finalized = PENDING_MLX_FINAL.take(receipt, folder_path.as_deref())
+            .ok_or("The finalized transcript handoff is no longer available.")?;
+        finalized.save(pool, &meeting_title).await
+    } else {
+        let transcripts_to_save: Vec<RecordingSaveSegment> = transcripts
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                log_error!("Failed to parse transcript segments: {}", e);
+                format!("Invalid transcript data format: {}. Please check the data structure.", e)
+            })?;
+        TranscriptsRepository::save_finalized_recording(
+            pool, &meeting_title, transcripts_to_save, folder_path, folder_transcript_mode.unwrap_or_default(),
+        ).await
+    };
+    match saved {
         Ok(meeting_id) => {
             log_info!(
                 "Successfully saved transcript and created meeting with id: {}",

@@ -1160,9 +1160,12 @@ async fn stop_recording_for_session<R: Runtime>(
     };
 
     #[allow(unused_mut)]
-    let mut final_transcript: Option<Vec<crate::api::TranscriptSegment>> = None;
+    let mut final_transcript = None::<serde_json::Value>;
+    #[allow(unused_mut)]
+    let mut mlx_final_receipt = None::<uuid::Uuid>;
     #[cfg(target_os = "macos")]
-    if let Some((Some(folder), _, Some(audio))) = &saved_for_final_pass {
+    if let Some((Some(folder), Some(_), Some(audio))) = &saved_for_final_pass {
+        use crate::database::repositories::transcript::{MlxFinalizedRecording, PENDING_MLX_FINAL};
         let engine = crate::parakeet_engine::commands::PARAKEET_ENGINE.lock().unwrap().clone();
         if let Some(engine) = engine {
             let _ = app.emit("recording-shutdown-progress", serde_json::json!({
@@ -1172,14 +1175,20 @@ async fn stop_recording_for_session<R: Runtime>(
             }));
             let selected_model = config.as_ref().map_or("", |config| config.model.as_str());
             match transcribe_final_recording(&app, &engine, selected_model, audio.into()).await {
-                Ok(results) if !results.is_empty() => {
+                Ok(results) => {
+                    let state = app.state::<crate::state::AppState>();
                     let segments = super::common::create_transcript_segments(&results);
-                    match super::common::write_transcripts_json(folder, &segments) {
-                        Ok(()) => final_transcript = Some(segments),
+                    match MlxFinalizedRecording::persist(state.db_manager.pool(), folder, segments).await {
+                        Ok(Some(final_recording)) => {
+                            let (receipt, segments) = final_recording.handoff();
+                            final_transcript = Some(serde_json::json!(segments));
+                            mlx_final_receipt = Some(receipt);
+                            PENDING_MLX_FINAL.publish(final_recording);
+                        }
+                        Ok(None) => info!("Final transcription was empty; keeping the live transcript"),
                         Err(_) => warn!("Could not save the final transcript; keeping the live transcript"),
                     }
                 }
-                Ok(_) => info!("Final transcription was empty; keeping the live transcript"),
                 Err(_) => warn!("Could not prepare the final transcript; keeping the live transcript"),
             }
         }
@@ -1411,7 +1420,8 @@ async fn stop_recording_for_session<R: Runtime>(
             "message": "Recording stopped - frontend will save after all transcripts received",
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
-            "final_transcript": final_transcript
+            "final_transcript": final_transcript,
+            "mlx_final_receipt": mlx_final_receipt
         }),
     )
     .map_err(|e| e.to_string())?;

@@ -2,11 +2,116 @@ use crate::api::{TranscriptSearchResult, TranscriptSegment};
 use chrono::Utc;
 use sqlx::{Connection, Error as SqlxError, SqlitePool};
 use log::{error, info};
+use std::{path::Path, sync::Mutex};
 use uuid::Uuid;
 
 pub struct TranscriptsRepository;
 
+#[derive(serde::Deserialize)]
+pub(crate) struct RecordingSaveSegment {
+    #[serde(flatten)]
+    pub segment: TranscriptSegment,
+    pub sequence_id: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderTranscriptMode {
+    #[default]
+    Preserve,
+    PatchLive,
+}
+
+// One native Stop handoff, bounded even if the WebView never receives the event.
+pub(crate) static PENDING_MLX_FINAL: PendingMlxFinal = PendingMlxFinal(Mutex::new(None));
+
+#[derive(Default)]
+pub(crate) struct PendingMlxFinal(Mutex<Option<MlxFinalizedRecording>>);
+
+pub(crate) struct MlxFinalizedRecording {
+    receipt: Uuid,
+    folder: String,
+    segments: Vec<TranscriptSegment>,
+}
+
+impl PendingMlxFinal {
+    pub(crate) fn publish(&self, final_recording: MlxFinalizedRecording) {
+        *self.0.lock().unwrap() = Some(final_recording);
+    }
+
+    pub(crate) fn take(&self, receipt: Uuid, folder: Option<&str>) -> Option<MlxFinalizedRecording> {
+        let mut pending = self.0.lock().unwrap();
+        if pending.as_ref().is_some_and(|recording| {
+            recording.receipt == receipt && Some(recording.folder.as_str()) == folder
+        }) {
+            pending.take()
+        } else {
+            None
+        }
+    }
+}
+
+impl MlxFinalizedRecording {
+    pub(crate) async fn persist(
+        pool: &SqlitePool,
+        folder: &Path,
+        mut segments: Vec<TranscriptSegment>,
+    ) -> anyhow::Result<Option<Self>> {
+        if segments.is_empty() {
+            return Ok(None);
+        }
+        crate::glossary::apply(pool, &mut segments).await;
+        let folder_path = folder.to_owned();
+        let segments = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            crate::audio::common::write_mlx_final_transcripts_json(&folder_path, &segments)?;
+            Ok(segments)
+        }).await??;
+        Ok(Some(Self { receipt: Uuid::new_v4(), folder: folder.to_string_lossy().into_owned(), segments }))
+    }
+
+    pub(crate) fn handoff(&self) -> (Uuid, &[TranscriptSegment]) {
+        (self.receipt, &self.segments)
+    }
+
+    pub(crate) async fn save(self, pool: &SqlitePool, title: &str) -> Result<String, SqlxError> {
+        TranscriptsRepository::save_transcript(pool, title, &self.segments, Some(self.folder)).await
+    }
+}
+
 impl TranscriptsRepository {
+    pub(crate) async fn save_finalized_recording(
+        pool: &SqlitePool,
+        title: &str,
+        input: Vec<RecordingSaveSegment>,
+        folder: Option<String>,
+        folder_mode: FolderTranscriptMode,
+    ) -> Result<String, SqlxError> {
+        let (mut segments, sequence_ids): (Vec<_>, Vec<_>) = input.into_iter()
+            .map(|entry| (entry.segment, entry.sequence_id)).unzip();
+        let changed = crate::glossary::apply(pool, &mut segments).await;
+        let meeting_id = Self::save_transcript(pool, title, &segments, folder.clone()).await?;
+        if let Some(folder) = folder {
+            let write = tokio::task::spawn_blocking(move || {
+                let folder = std::path::Path::new(&folder);
+                match folder_mode {
+                    FolderTranscriptMode::Preserve => Ok(()),
+                    FolderTranscriptMode::PatchLive => {
+                        let corrections = changed.into_iter()
+                            .map(|i| sequence_ids[i].map(|id| (id, segments[i].text.as_str()))
+                                .ok_or_else(|| anyhow::anyhow!("Corrected live segment has no sequence ID")))
+                            .collect::<anyhow::Result<_>>()?;
+                        crate::audio::common::update_recording_transcript_text(folder, corrections)
+                    }
+                }
+            })
+            .await;
+            if !matches!(write, Ok(Ok(()))) {
+                log::warn!("Could not update the recording folder transcript; SQLite save succeeded");
+            }
+        }
+        Ok(meeting_id)
+    }
+
     /// Saves a new meeting and its associated transcript segments.
     /// This function uses a transaction to ensure that either both the meeting
     /// and all its transcripts are saved, or none of them are.
@@ -80,14 +185,13 @@ impl TranscriptsRepository {
     }
 
     /// Change one passage without altering its timing. Compare the original text to avoid lost edits.
-    pub async fn update_text(
-        pool: &SqlitePool,
+    pub async fn update_text_in_transaction(
+        conn: &mut sqlx::SqliteConnection,
         meeting_id: &str,
         transcript_id: &str,
         original: &str,
         text: &str,
     ) -> Result<bool, SqlxError> {
-        let mut tx = pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE transcripts SET transcript = ? WHERE id = ? AND meeting_id = ? AND transcript = ?",
         )
@@ -95,7 +199,7 @@ impl TranscriptsRepository {
         .bind(transcript_id)
         .bind(meeting_id)
         .bind(original)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?
         .rows_affected()
             == 1;
@@ -103,9 +207,21 @@ impl TranscriptsRepository {
             sqlx::query("UPDATE meetings SET updated_at = ? WHERE id = ?")
                 .bind(Utc::now())
                 .bind(meeting_id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
+        Ok(changed)
+    }
+    #[cfg(test)]
+    async fn update_text(
+        pool: &SqlitePool,
+        meeting_id: &str,
+        transcript_id: &str,
+        original: &str,
+        text: &str,
+    ) -> Result<bool, SqlxError> {
+        let mut tx = pool.begin().await?;
+        let changed = Self::update_text_in_transaction(&mut tx, meeting_id, transcript_id, original, text).await?;
         tx.commit().await?;
         Ok(changed)
     }
