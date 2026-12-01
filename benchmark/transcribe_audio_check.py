@@ -53,7 +53,8 @@ def main() -> None:
     if not args.model.is_dir():
         parser.error("model must be a local directory")
     output = args.output.resolve()
-    if output.is_relative_to(Path(__file__).resolve().parents[1]):
+    checkout = Path(__file__).resolve().parents[1]
+    if any(parent.exists() and parent.samefile(checkout) for parent in output.parents):
         parser.error("save the private audio-check JSON outside this checkout")
     if output.exists():
         parser.error("output already exists")
