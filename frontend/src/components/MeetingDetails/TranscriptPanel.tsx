@@ -1,6 +1,6 @@
 "use client";
 
-import { Transcript, TranscriptSegmentData } from '@/types';
+import type { SpeakerText, Transcript, TranscriptSegmentData } from '@/types';
 import { TranscriptEditor, type RememberedCorrection } from './TranscriptEditor';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
@@ -56,12 +56,31 @@ export function TranscriptPanel({
 }: TranscriptPanelProps) {
   const [editing, setEditing] = useState<TranscriptSegmentData | null>(null);
   const [edits, setEdits] = useState<Record<string, string>>({});
+  const [speakerNames, setSpeakerNames] = useState<Record<string, string>>({});
+  const [speakerEdits, setSpeakerEdits] = useState<Record<string, SpeakerText[]>>({});
+  const [speakerSaving, setSpeakerSaving] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => { onEditingChange?.(editing !== null); }, [editing, onEditingChange]);
+  async function refreshRows() {
+    await onRefetchTranscripts?.();
+    if (mounted.current) setSpeakerEdits({});
+  }
   async function refetch() {
     onTranscriptChange?.();
-    await onRefetchTranscripts?.();
+    await refreshRows();
+  }
+  async function assignSpeaker(transcriptId: string, speakerId: string | null, passageKey?: string) {
+    if (!meetingId || speakerSaving) return;
+    setSpeakerSaving(true);
+    try {
+      const groups = await invoke<SpeakerText[]>('speaker_assign', { meetingId, transcriptId, speakerId, passageKey });
+      if (mounted.current) setSpeakerEdits(current => ({ ...current, [transcriptId]: groups }));
+    } catch (error) {
+      if (mounted.current) toast.error(String(error));
+    } finally {
+      if (mounted.current) setSpeakerSaving(false);
+    }
   }
   async function save(text: string, remember?: RememberedCorrection) {
     if (!editing || !meetingId) return;
@@ -72,21 +91,25 @@ export function TranscriptPanel({
     try { await refetch(); }
     catch { toast.warning('Transcript saved. Reopen this meeting to refresh the transcript.'); }
   }
-  // Convert transcripts to segments if pagination is not used but we want virtualization
   const convertedSegments = useMemo(() => {
-    if (usePagination && segments) {
-      return segments.map(segment => edits[segment.id] === undefined || edits[segment.id] === segment.text ? segment : { ...segment, text: edits[segment.id], speakerText: undefined });
-    }
-    // Convert transcripts to segments for virtualization
-    return transcripts.map(t => ({
+    const rows = usePagination && segments ? segments : transcripts.map(t => ({
       id: t.id,
       timestamp: t.audio_start_time ?? 0,
       endTime: t.audio_end_time,
-      text: edits[t.id] ?? t.text,
-      speakerText: edits[t.id] === undefined || edits[t.id] === t.text ? t.speaker_text : undefined,
+      text: t.text,
+      speakerText: t.speaker_text,
       confidence: t.confidence,
     }));
-  }, [transcripts, usePagination, segments, edits]);
+    return rows.map(row => {
+      const text = edits[row.id] ?? row.text;
+      const groups = speakerEdits[row.id] ?? row.speakerText;
+      if (text === row.text && groups === row.speakerText) return row;
+      const manual = groups?.length === 1 && groups[0].manual ? groups[0] : undefined;
+      const speakerText = manual ? [{ ...manual, text }]
+        : groups?.map(group => group.text).join('') === text ? groups : undefined;
+      return { ...row, text, speakerText };
+    });
+  }, [transcripts, usePagination, segments, edits, speakerEdits]);
 
   return (
     <div className="flex h-full min-w-0 w-full bg-white flex-col relative @container">
@@ -100,13 +123,16 @@ export function TranscriptPanel({
           meetingFolderPath={meetingFolderPath}
           onRefetchTranscripts={refetch}
         />
-        {meetingId && <SpeakerControls key={meetingId} meetingId={meetingId} isRecording={isRecording} onLabelsChanged={onRefetchTranscripts} />}
+        {meetingId && <SpeakerControls key={meetingId} meetingId={meetingId} isRecording={isRecording} onLabelsChanged={refreshRows} onSpeakerNamesChanged={setSpeakerNames} />}
       </div>
 
       {/* Transcript content - use virtualized view for better performance */}
       <div className="flex-1 min-h-0 overflow-hidden pb-4">
         <VirtualizedTranscriptView
           segments={convertedSegments}
+          speakerAssignment={meetingId && !isRecording && Object.keys(speakerNames).length ? {
+            names: speakerNames, saving: speakerSaving, assign: assignSpeaker,
+          } : undefined}
           onEdit={meetingId && !isRecording && !isSummaryGenerating ? setEditing : undefined}
           isRecording={isRecording}
           isPaused={false}

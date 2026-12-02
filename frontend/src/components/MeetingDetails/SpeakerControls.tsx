@@ -33,10 +33,11 @@ function clock(sample: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-export function SpeakerControls({ meetingId, isRecording, onLabelsChanged }: {
+export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpeakerNamesChanged }: {
   meetingId: string;
   isRecording: boolean;
   onLabelsChanged?: () => Promise<void>;
+  onSpeakerNamesChanged?: (names: Record<string, string>) => void;
 }) {
   const [state, setState] = useState<SpeakerState>();
   const [job, setJob] = useState<Progress>();
@@ -73,6 +74,10 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged }: {
     }).catch(() => {}); // Older builds and other platforms do not expose this command.
     return () => { disposed = true; void subscription.then(unlisten => unlisten()).catch(() => {}); };
   }, [load, meetingId]);
+
+  useEffect(() => {
+    if (state) onSpeakerNamesChanged?.(state.display_names ?? state.speakers);
+  }, [state, onSpeakerNamesChanged]);
 
   async function perform(action: () => Promise<void>) {
     setSaving(true);

@@ -3,16 +3,20 @@ use serde::{Deserialize, Serialize};
 mod word_times;
 pub(crate) use word_times::{TextBoundWordTimes, WordTime};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SpeakerText {
     pub label: String,
     pub text: String,
     pub kind: SpeakerKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker_id: Option<String>,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passage_key: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SpeakerKind { Speaker, Overlap, Unknown }
 

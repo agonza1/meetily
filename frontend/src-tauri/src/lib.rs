@@ -753,6 +753,8 @@ pub fn run() {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             audio::diarization::speaker_rename,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_assign,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             audio::diarization::speaker_set_automatic,
             start_recording,
             stop_recording,

@@ -8,6 +8,8 @@ export interface SpeakerText {
   label: string;
   text: string;
   kind?: 'speaker' | 'overlap' | 'unknown';
+  manual?: boolean;
+  passage_key?: string;
   speaker_id?: string;
 }
 
