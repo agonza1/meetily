@@ -3,7 +3,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { UsersRound } from 'lucide-react';
+import { ChevronRight, UsersRound } from 'lucide-react';
 import { speakerTranscriptText } from '@/lib/speaker-transcript';
 import type { SpeakerNames } from './SpeakerPassages';
 import type { PaginatedTranscriptsResponse, Transcript } from '@/types';
@@ -69,9 +69,9 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
     });
     const labels = listen<string>('speaker-labels-changed', ({ payload }) => {
       if (disposed || payload !== meetingId) return;
-      void Promise.all([load(), refreshRows.current?.()]).then(([value]) => {
-        if (!disposed) setState(value);
-      }).catch(() => { if (!disposed) setError('Name saved. Reopen the meeting to refresh the transcript.'); });
+      const refreshNames = load().then(value => { if (!disposed) setState(value); });
+      void Promise.all([refreshNames, refreshRows.current?.()])
+        .catch(() => { if (!disposed) setError('Name saved. Reopen the meeting to refresh the transcript.'); });
     });
     void Promise.all([subscription, labels]).then(load).then(value => {
       if (!disposed) {
@@ -130,9 +130,12 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
     : ownJob?.stage === 'complete' ? 'Speaker analysis saved.' : '';
 
   return (
-    <section aria-label="Local speaker labels" className="mt-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-800">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="inline-flex items-center gap-1.5 font-medium"><UsersRound size={15} aria-hidden /> Local speakers</span>
+    <details className="group mt-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-800">
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded font-medium focus-visible:outline-blue-500 [&::-webkit-details-marker]:hidden">
+        <span className="inline-flex items-center gap-1.5"><UsersRound size={15} aria-hidden /> Local speakers</span>
+        <ChevronRight size={15} aria-hidden className="text-gray-500 group-open:rotate-90" />
+      </summary>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
         {state.available ? working(ownJob) ? (
           <button className={button} disabled={cancelling} onClick={() => {
             setCancelling(true);
@@ -179,6 +182,6 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
           {turnLimit < state.turns.length && <button type="button" className="underline" onClick={() => setTurnLimit(turnLimit + 30)}>Show more turns</button>}
         </div>}
       </div>}
-    </section>
+    </details>
   );
 }

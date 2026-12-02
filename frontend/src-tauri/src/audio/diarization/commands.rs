@@ -3,7 +3,7 @@ use crate::{api::api::MeetingTranscript, state::AppState};
 use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
-use sqlx::{Executor, Sqlite, SqlitePool};
+use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool};
 use std::{collections::{BTreeMap, BTreeSet}, os::unix::fs::MetadataExt, path::{Path, PathBuf}, sync::Mutex, time::Duration};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio_util::sync::CancellationToken;
@@ -384,25 +384,32 @@ fn speaker_name(name: &str) -> Result<&str> {
 
 #[tauri::command]
 pub(crate) async fn speaker_rename<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, meeting_id: String, speaker_id: String, name: String) -> Result<(), String> {
-    async fn rename(pool: &SqlitePool, meeting_id: &str, speaker_id: &str, name: &str) -> Result<()> {
-        let name = speaker_name(name)?;
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let json: Option<String> = sqlx::query_scalar("SELECT analysis FROM meeting_speaker_analysis WHERE meeting_id = ?")
-            .bind(meeting_id).fetch_optional(&mut *tx).await?;
-        let mut analysis = read_analysis(json.as_deref()).context("No saved speakers for this meeting.")?;
-        ensure!(
-            analysis.turns.iter().any(|turn| turn.speaker == speaker_id)
-                || assigned_speakers(&analysis).any(|id| id == speaker_id),
-            "This speaker is no longer in the current analysis."
-        );
-        analysis.names.insert(speaker_id.into(), name.into());
-        sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = ?")
-            .bind(serde_json::to_string(&analysis)?).bind(meeting_id).execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(())
-    }
     rename(state.db_manager.pool(), &meeting_id, &speaker_id, &name).await.map_err(public_error)?;
     let _ = app.emit("speaker-labels-changed", &meeting_id);
+    Ok(())
+}
+
+async fn rename(pool: &SqlitePool, meeting_id: &str, speaker_id: &str, name: &str) -> Result<()> {
+    let name = speaker_name(name)?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let (folder, clock, saved) = meeting(&mut *tx, meeting_id).await?;
+    let mut analysis = read_analysis(saved.as_deref()).context("No saved speakers for this meeting.")?;
+    ensure!(
+        analysis.turns.iter().any(|turn| turn.speaker == speaker_id)
+            || assigned_speakers(&analysis).any(|id| id == speaker_id),
+        "This speaker is no longer in the current analysis."
+    );
+    let legacy = clock.is_none() && legacy_batch(folder.as_deref());
+    if supports_speaker_suggestions(&analysis, clock.as_deref(), legacy) {
+        let audio = audio_path(folder.as_deref()).and_then(|path| identify_file(&path)).ok();
+        ensure!(audio.as_ref() == Some(&analysis.audio), "Saved audio changed. Analyze speakers again.");
+        let timeline = Timeline::from_turns(analysis.turns.clone());
+        confirm_matching_suggestions(&mut tx, meeting_id, speaker_id, &timeline, &mut analysis).await?;
+    }
+    analysis.names.insert(speaker_id.into(), name.into());
+    sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = ?")
+        .bind(serde_json::to_string(&analysis)?).bind(meeting_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -454,6 +461,7 @@ async fn assign(
                 && suggested_speaker(&timeline, bounds, allow_suggestion) == Some(id.as_str()),
                 "This suggested speaker changed. Reopen the meeting and try again.");
             analysis.names.insert(id.clone(), speaker_name(name)?.into());
+            confirm_matching_suggestions(&mut tx, meeting_id, id, &timeline, &mut analysis).await?;
         }
     } else {
         ensure!(name.is_none(), "Choose a speaker to name.");
@@ -631,6 +639,22 @@ fn suggested_speaker(timeline: &Timeline, bounds: Option<(f64, f64)>, allowed: b
     }
 }
 
+async fn confirm_matching_suggestions(
+    db: &mut SqliteConnection, meeting_id: &str, speaker_id: &str, timeline: &Timeline, analysis: &mut Analysis,
+) -> Result<()> {
+    let rows: Vec<(String, f64, f64)> = sqlx::query_as(
+        "SELECT id, audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ? AND audio_start_time IS NOT NULL AND audio_end_time IS NOT NULL",
+    ).bind(meeting_id).fetch_all(db).await?;
+    for (row_id, start, end) in rows {
+        // Preserve earlier manual decisions, including assignments within a row.
+        if analysis.passage_assignments.contains_key(&row_id) || analysis.assignments.contains_key(&row_id) { continue; }
+        if suggested_speaker(timeline, Some((start, end)), true) == Some(speaker_id) {
+            analysis.assignments.insert(row_id, speaker_id.into());
+        }
+    }
+    Ok(())
+}
+
 fn add_speaker_suggestion(groups: &mut [SpeakerText], timeline: &Timeline, bounds: Option<(f64, f64)>, allowed: bool) {
     if let [group] = groups {
         if group.kind == SpeakerKind::Unknown {
@@ -739,7 +763,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tentative_batch_speaker_requires_confirmation_before_naming_and_attributing() {
+    async fn naming_a_suggested_speaker_applies_to_matching_sections_only() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let folder = tempfile::tempdir().unwrap();
@@ -752,12 +776,18 @@ mod tests {
         analysis.stream = Some(SpeechStream::Unverified);
         sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES ('m', ?)")
             .bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES ('row', 'm', 'Test text', 'now', 0.5, 1.5)")
-            .execute(&pool).await.unwrap();
-        let mut rows = [MeetingTranscript {
-            id: "row".into(), text: "Test text".into(), timestamp: "now".into(),
-            audio_start_time: Some(0.5), audio_end_time: Some(1.5), duration: Some(1.0), speaker_text: None,
-        }];
+        let mut rows = [
+            ("row", 0.5, 1.5), ("next", 0.7, 1.4), ("other-speaker", 2.5, 3.5),
+            ("ambiguous", 1.9, 2.1), ("already-assigned", 0.5, 1.5),
+        ].map(|(id, start, end)| MeetingTranscript {
+            id: id.into(), text: "Test text".into(), timestamp: "now".into(),
+            audio_start_time: Some(start), audio_end_time: Some(end), duration: Some(end - start), speaker_text: None,
+        });
+        for row in &rows {
+            sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES (?, 'm', ?, 'now', ?, ?)")
+                .bind(&row.id).bind(&row.text).bind(row.audio_start_time).bind(row.audio_end_time).execute(&pool).await.unwrap();
+        }
+        assign(&pool, "m", "already-assigned", Some("speaker-2".into()), None, None).await.unwrap();
         decorate(&pool, "m", &mut rows).await.unwrap();
         let hinted = &rows[0].speaker_text.as_ref().unwrap()[0];
         assert_eq!(hinted.kind, SpeakerKind::Unknown);
@@ -772,9 +802,28 @@ mod tests {
         assert_eq!(assigned[0].label, "Alice");
         decorate(&pool, "m", &mut rows).await.unwrap();
         assert_eq!(rows[0].speaker_text.as_ref().unwrap()[0].label, "Alice");
-        let cleared = assign(&pool, "m", "row", None, None, None).await.unwrap();
+        let next = &rows[1].speaker_text.as_ref().unwrap()[0];
+        assert!(next.manual);
+        assert_eq!(next.label, "Alice");
+        let other = &rows[2].speaker_text.as_ref().unwrap()[0];
+        assert_eq!(other.kind, SpeakerKind::Unknown);
+        assert_eq!(other.suggested_speaker_id.as_deref(), Some("speaker-2"));
+        let ambiguous = &rows[3].speaker_text.as_ref().unwrap()[0];
+        assert_eq!(ambiguous.kind, SpeakerKind::Unknown);
+        assert!(ambiguous.suggested_speaker_id.is_none());
+        let prior = &rows[4].speaker_text.as_ref().unwrap()[0];
+        assert!(prior.manual);
+        assert_eq!(prior.label, "Speaker 2");
+
+        let cleared = assign(&pool, "m", "next", None, None, None).await.unwrap();
         assert_eq!(cleared[0].kind, SpeakerKind::Unknown);
         assert_eq!(cleared[0].suggested_speaker_id.as_deref(), Some("speaker-1"));
+        rename(&pool, "m", "speaker-1", "Raj").await.unwrap();
+        decorate(&pool, "m", &mut rows).await.unwrap();
+        for row in &rows[..2] {
+            assert_eq!(row.speaker_text.as_ref().unwrap()[0].label, "Raj");
+        }
+        assert_eq!(rows[4].speaker_text.as_ref().unwrap()[0].label, "Speaker 2");
     }
 
     #[tokio::test]

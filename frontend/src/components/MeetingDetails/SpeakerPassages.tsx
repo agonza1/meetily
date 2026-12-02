@@ -60,7 +60,7 @@ function SpeakerNameEditor({ label, name, suggested, saving, save, children }: {
           <button type="submit" disabled={pending || saving || !draft.trim()}
             className="rounded bg-blue-600 px-2 py-1 text-sm font-medium text-white disabled:opacity-50">Save</button>
         </div>
-        {suggested && <p className="text-xs text-gray-600">Save to confirm the speaker for this row.</p>}
+        {suggested && <p className="text-xs text-gray-600">Save to confirm this speaker on matching sections in this meeting.</p>}
         {error && <p role="alert" className="text-xs text-red-700">{error}</p>}
         {children}
       </form>
