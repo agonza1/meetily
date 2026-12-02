@@ -14,6 +14,8 @@ pub(crate) struct SpeakerText {
     pub manual: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passage_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_speaker_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { UsersRound } from 'lucide-react';
 import { speakerTranscriptText } from '@/lib/speaker-transcript';
+import type { SpeakerNames } from './SpeakerPassages';
 import type { PaginatedTranscriptsResponse, Transcript } from '@/types';
 
 type Progress = {
@@ -37,7 +38,7 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
   meetingId: string;
   isRecording: boolean;
   onLabelsChanged?: () => Promise<void>;
-  onSpeakerNamesChanged?: (names: Record<string, string>) => void;
+  onSpeakerNamesChanged?: (names: SpeakerNames) => void;
 }) {
   const [state, setState] = useState<SpeakerState>();
   const [job, setJob] = useState<Progress>();
@@ -66,17 +67,26 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
         }
       }
     });
-    void subscription.then(load).then(value => {
+    const labels = listen<string>('speaker-labels-changed', ({ payload }) => {
+      if (disposed || payload !== meetingId) return;
+      void Promise.all([load(), refreshRows.current?.()]).then(([value]) => {
+        if (!disposed) setState(value);
+      }).catch(() => { if (!disposed) setError('Name saved. Reopen the meeting to refresh the transcript.'); });
+    });
+    void Promise.all([subscription, labels]).then(load).then(value => {
       if (!disposed) {
         setState(value);
         if (!receivedEvent) setJob(value.job);
       }
     }).catch(() => {}); // Older builds and other platforms do not expose this command.
-    return () => { disposed = true; void subscription.then(unlisten => unlisten()).catch(() => {}); };
+    return () => {
+      disposed = true;
+      for (const pending of [subscription, labels]) void pending.then(unlisten => unlisten()).catch(() => {});
+    };
   }, [load, meetingId]);
 
   useEffect(() => {
-    if (state) onSpeakerNamesChanged?.(state.display_names ?? state.speakers);
+    if (state) onSpeakerNamesChanged?.({ saved: state.speakers, display: state.display_names ?? state.speakers });
   }, [state, onSpeakerNamesChanged]);
 
   async function perform(action: () => Promise<void>) {
@@ -154,8 +164,6 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
         void perform(async () => {
           await invoke('speaker_rename', { meetingId, speakerId: rename.id, name: rename.name });
           setRename(undefined);
-          setState(await load());
-          await refreshRows.current?.();
         });
       }}>
         <label>Speaker name <input className="rounded border px-2 py-1" value={rename.name} maxLength={80} onChange={event => setRename({ ...rename, name: event.target.value })} /></label>
