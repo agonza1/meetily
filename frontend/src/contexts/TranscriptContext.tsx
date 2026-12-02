@@ -128,11 +128,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
               const { invoke } = await import('@tauri-apps/api/core');
               const folderPath = await invoke<string>('get_meeting_folder_path');
               if (folderPath) {
-                const metadata = await indexedDBService.getMeetingMetadata(meetingId);
-                if (metadata) {
-                  metadata.folderPath = folderPath;
-                  await indexedDBService.saveMeetingMetadata(metadata);
-                }
+                await indexedDBService.updateMeetingFolder(meetingId, folderPath);
               }
             } catch (error) {
               // Non-fatal - will be set on stop if recording completes normally
@@ -145,14 +141,11 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         // Listen for recording-stopped event
         unlistenRecordingStopped = await recordingService.onRecordingStopped(async (payload) => {
           try {
-            if (currentMeetingId) {
-              // Update folder path in IndexedDB
-              const metadata = await indexedDBService.getMeetingMetadata(currentMeetingId);
-
-              if (metadata && payload.folder_path) {
-                metadata.folderPath = payload.folder_path;
-                await indexedDBService.saveMeetingMetadata(metadata);
-              }
+            const meetingId = payload.automatic_call_id
+              ? `meeting-${payload.automatic_call_id}`
+              : payload.saved_natively ? null : currentMeetingId;
+            if (meetingId && payload.folder_path) {
+              await indexedDBService.updateMeetingFolder(meetingId, payload.folder_path);
             }
           } catch (error) {
             console.error('Failed to update meeting metadata on stop:', error);

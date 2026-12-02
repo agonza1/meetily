@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { afterAll, expect, mock, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import type { MeetingMetadata } from '../../src/services/indexedDBService';
 
 const paths = [
   'next/navigation', '@tauri-apps/api/core', '@tauri-apps/api/event', 'sonner',
@@ -24,13 +25,14 @@ let pinned: string | null;
 let loseAck: boolean;
 let search: URLSearchParams;
 let viewMeeting: () => void;
-const listeners = new Map<string, () => void>();
+const listeners = new Map<string, (event?: { payload: unknown }) => void>();
 const push = mock((_url: string) => {});
 const router = { push };
 const refetch = mock(async () => {});
 const setCurrentMeeting = () => {};
 const legacyStop = mock(() => {});
 const recover = mock(async (_id: string) => {});
+const recovery = originals[8][1].indexedDBService as typeof import('../../src/services/indexedDBService').indexedDBService;
 const pinLanguage = mock(async (_id: string) => pinned);
 const detectLanguage = mock(async (_id: string, _texts: string[]) => {});
 const success = mock((_message: string, options: { action: { onClick: () => void } }) => {
@@ -44,6 +46,8 @@ const invoke = mock(async (cmd: string, args?: { recordingId: string }) => {
       receipts = receipts.filter(row => row.recordingId !== args?.recordingId);
       return;
     case 'get_recording_state': return { is_recording: active };
+    case 'get_recording_meeting_name': return 'Synthetic current recording';
+    case 'get_meeting_folder_path': return '/synthetic/current';
     case 'api_get_meeting': return { transcripts };
     case 'api_get_summary': return { status: 'idle', data: null };
     case 'chatgpt_plan_status': return null;
@@ -53,7 +57,7 @@ const invoke = mock(async (cmd: string, args?: { recordingId: string }) => {
 });
 mock.module('next/navigation', () => ({ useRouter: () => router, useSearchParams: () => search }));
 mock.module('@tauri-apps/api/core', () => ({ ...originals[1][1], invoke, isTauri: () => true }));
-mock.module('@tauri-apps/api/event', () => ({ ...originals[2][1], listen: async (event: string, callback: () => void) => {
+mock.module('@tauri-apps/api/event', () => ({ ...originals[2][1], listen: async (event: string, callback: (event?: { payload: unknown }) => void) => {
   listeners.set(event, callback);
   return () => { listeners.delete(event); };
 } }));
@@ -65,7 +69,13 @@ mock.module('../../src/contexts/RecordingStateContext', () => ({
 }));
 mock.module('../../src/components/Sidebar/SidebarProvider', () => ({ useSidebar: () => ({ refetchMeetings: refetch, setCurrentMeeting }) }));
 mock.module('../../src/hooks/useRecordingStop', () => ({ useRecordingStop: () => ({ handleRecordingStop: legacyStop }) }));
-mock.module('../../src/services/indexedDBService', () => ({ indexedDBService: { markMeetingSaved: recover } }));
+mock.module('../../src/services/indexedDBService', () => ({ indexedDBService: {
+  markMeetingSaved: recover,
+  init: recovery.init.bind(recovery),
+  saveMeetingMetadata: recovery.saveMeetingMetadata.bind(recovery),
+  getMeetingMetadata: recovery.getMeetingMetadata.bind(recovery),
+  updateMeetingFolder: recovery.updateMeetingFolder.bind(recovery),
+} }));
 mock.module('../../src/lib/summary-language-preferences', () => ({ applyPinnedSummaryLanguageToMeeting: pinLanguage, detectAndCacheSummaryLanguage: detectLanguage }));
 mock.module('../../src/hooks/usePaginatedTranscripts', () => ({ usePaginatedTranscripts: () => {
   const [loading, setLoading] = useState(true);
@@ -77,6 +87,7 @@ mock.module('../../src/app/meeting-details/page-content', () => ({
 }));
 
 const { RecordingPostProcessingProvider } = await import('../../src/contexts/RecordingPostProcessingProvider');
+const { TranscriptProvider } = await import('../../src/contexts/TranscriptContext');
 const { default: MeetingDetails } = await import('../../src/app/meeting-details/page');
 
 for (const scenario of ['on', 'off', 'newer recording'] as const) {
@@ -128,6 +139,105 @@ for (const scenario of ['on', 'off', 'newer recording'] as const) {
         if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
         else Reflect.deleteProperty(globalThis, key);
       }
+    }
+  });
+}
+
+function recoveryDatabase(...initial: MeetingMetadata[]) {
+  const rows = new Map(initial.map(row => [row.meetingId, structuredClone(row)]));
+  const transactions: (() => void)[] = [];
+  const runNext = () => {
+    transactions[0]();
+    transactions.shift();
+    if (transactions.length) queueMicrotask(runNext);
+  };
+  const db = {
+    transaction(_stores: string[], mode: IDBTransactionMode) {
+      const requests: (() => void)[] = [];
+      const request = <T,>(operation: () => T) => {
+        const result = { result: undefined as T | undefined, onsuccess: () => {} };
+        requests.push(() => {
+          result.result = operation();
+          result.onsuccess();
+        });
+        return result;
+      };
+      const tx = {
+        oncomplete: () => {},
+        objectStore: () => ({
+          get: (id: string) => request(() => structuredClone(rows.get(id))),
+          getAll: () => request(() => structuredClone([...rows.values()])),
+          put: (row: MeetingMetadata) => {
+            if (mode !== 'readwrite') throw new Error('Read-only transaction');
+            const snapshot = structuredClone(row);
+            return request(() => rows.set(snapshot.meetingId, snapshot));
+          },
+        }),
+      };
+      // A get success handler can queue a put within its transaction, ahead of
+      // other writers. A new transaction would queue behind those writers.
+      transactions.push(() => {
+        for (const run of requests) run();
+        tx.oncomplete();
+      });
+      if (transactions.length === 1) queueMicrotask(runNext);
+      return tx;
+    },
+  };
+  return { db, rows };
+}
+
+for (const first of ['stop folder', 'saved marker'] as const) {
+  test(`recovery metadata preserves both updates: ${first} first`, async () => {
+    const stopped: MeetingMetadata = {
+      meetingId: 'meeting-old-recording', title: 'Synthetic stopped recording',
+      startTime: 1, lastUpdated: 2, transcriptCount: 3, savedToSQLite: false,
+    };
+    const { db, rows } = recoveryDatabase(stopped);
+    const previousDB = Reflect.get(recovery, 'db');
+    const session = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    Reflect.set(recovery, 'db', db);
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: { setItem: () => {} } });
+    let renderer: ReactTestRenderer | undefined;
+    const emit = (event: string, payload: unknown) => listeners.get(event)!({ payload });
+    try {
+      await act(async () => { renderer = create(<TranscriptProvider>{null}</TranscriptProvider>); });
+      await act(async () => { emit('recording-started', { automatic_call_id: 'current' }); });
+      const other = rows.get('meeting-current')!;
+      expect(other.folderPath).toBe('/synthetic/current');
+
+      const folder = '/synthetic/stopped';
+      const nativeStop = (id: string | null, path = folder) => emit('recording-stopped', {
+        message: 'Recording stopped', saved_natively: true, automatic_call_id: id, folder_path: path,
+      });
+      // A native SQLite save failure still records the exact folder for recovery.
+      await act(async () => { nativeStop('old-recording', '/synthetic/recoverable'); });
+      expect(await recovery.getAllMeetings()).toContainEqual({ ...stopped, folderPath: '/synthetic/recoverable' });
+      await act(async () => {
+        if (first === 'stop folder') nativeStop('old-recording');
+        const marked = recovery.markMeetingSaved(stopped.meetingId);
+        if (first === 'saved marker') nativeStop('old-recording');
+        await marked;
+      });
+      expect(rows.get(stopped.meetingId)).toEqual({
+        ...stopped, folderPath: folder, savedToSQLite: true, lastUpdated: expect.any(Number),
+      });
+      expect(await recovery.getAllMeetings()).toEqual([other]);
+      await act(async () => { nativeStop(null); nativeStop('absent'); });
+      await recovery.markMeetingSaved('meeting-absent');
+      expect(rows.size).toBe(2);
+      expect(rows.get('meeting-current')).toEqual(other);
+
+      await act(async () => {
+        emit('recording-stopped', { message: 'Recording stopped', saved_natively: false,
+          automatic_call_id: null, folder_path: '/synthetic/manual' });
+      });
+      expect(rows.get('meeting-current')).toEqual({ ...other, folderPath: '/synthetic/manual' });
+    } finally {
+      if (renderer) await act(async () => { renderer!.unmount(); });
+      Reflect.set(recovery, 'db', previousDB);
+      if (session) Object.defineProperty(globalThis, 'sessionStorage', session);
+      else Reflect.deleteProperty(globalThis, 'sessionStorage');
     }
   });
 }

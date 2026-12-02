@@ -1554,6 +1554,7 @@ async fn stop_recording_for_session<R: Runtime>(
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
             "saved_natively": automatic_end.is_some(),
+            "automatic_call_id": automatic_end.map(|(id, _)| id),
             "final_transcript": if automatic_end.is_none() { final_transcript } else { None },
             "mlx_final_receipt": mlx_final_receipt.filter(|_| automatic_end.is_none())
         }),

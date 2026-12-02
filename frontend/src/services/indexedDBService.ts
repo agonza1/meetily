@@ -172,28 +172,43 @@ class IndexedDBService {
     try {
       if (!this.db) await this.init();
 
-      const transaction = this.db!.transaction(['meetings'], 'readwrite');
-      const store = transaction.objectStore('meetings');
-
-      return new Promise((resolve, reject) => {
-        const getRequest = store.get(meetingId);
-        getRequest.onsuccess = () => {
-          const meeting = getRequest.result;
-          if (meeting) {
-            meeting.savedToSQLite = true;
-            meeting.lastUpdated = Date.now();
-            const putRequest = store.put(meeting);
-            putRequest.onsuccess = () => resolve();
-            putRequest.onerror = () => reject(putRequest.error);
-          } else {
-            resolve();
-          }
-        };
-        getRequest.onerror = () => reject(getRequest.error);
+      return this.mutateMeetingMetadata(meetingId, meeting => {
+        meeting.savedToSQLite = true;
+        meeting.lastUpdated = Date.now();
       });
     } catch (error) {
       console.warn('Failed to mark meeting as saved:', error);
     }
+  }
+
+  async updateMeetingFolder(meetingId: string, folderPath: string): Promise<void> {
+    try {
+      if (!this.db) await this.init();
+
+      await this.mutateMeetingMetadata(meetingId, meeting => {
+        meeting.folderPath = folderPath;
+      });
+    } catch (error) {
+      console.warn('Failed to update meeting folder in IndexedDB:', error);
+    }
+  }
+
+  private mutateMeetingMetadata(meetingId: string, mutate: (meeting: MeetingMetadata) => void): Promise<void> {
+    const transaction = this.db!.transaction(['meetings'], 'readwrite');
+    const store = transaction.objectStore('meetings');
+
+    return new Promise((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error ?? new Error('Meeting metadata transaction aborted'));
+      const request = store.get(meetingId);
+      request.onsuccess = () => {
+        const meeting = request.result as MeetingMetadata | undefined;
+        if (meeting) {
+          mutate(meeting);
+          store.put(meeting);
+        }
+      };
+    });
   }
 
   /**
