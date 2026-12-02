@@ -471,7 +471,9 @@ async fn assign(
         if let Some(id) = speaker_id {
             analysis.passage_assignments.entry(transcript_id.into()).or_default().insert(key.into(), id);
         } else if let Some(assignments) = analysis.passage_assignments.get_mut(transcript_id) {
-            assignments.remove(key);
+            if assignments.remove(key).is_some() {
+                analysis.cleared_assignments.insert(transcript_id.into());
+            }
             if assignments.is_empty() { analysis.passage_assignments.remove(transcript_id); }
         }
     } else if let Some(id) = speaker_id {
@@ -902,6 +904,16 @@ mod tests {
         assert_eq!(cleared.len(), 1);
         assert_eq!(cleared[0].speaker_id.as_deref(), Some("speaker-1"));
         assert_eq!(cleared[0].text, original);
+
+        let (_, _, saved) = meeting(&pool, "m").await.unwrap();
+        let mut cleared_analysis = read_analysis(saved.as_deref()).unwrap();
+        assert!(cleared_analysis.cleared_assignments.contains("row"));
+        let merged_timeline = Timeline::from_turns(cleared_analysis.turns.clone());
+        assert_eq!(suggested_speaker(&merged_timeline, Some((0.0, 3.0)), true), Some("speaker-1"));
+        let mut db = pool.acquire().await.unwrap();
+        confirm_matching_suggestions(&mut db, "m", "speaker-1", &merged_timeline, &mut cleared_analysis).await.unwrap();
+        assert!(!cleared_analysis.assignments.contains_key("row"));
+        drop(db);
 
         analysis.turns = original_turns;
         sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = 'm'")
