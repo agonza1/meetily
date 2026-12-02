@@ -428,8 +428,10 @@ async fn assign(
     let bounds = verified.then(|| start.zip(end)).flatten();
     let times = read_word_times(word_times.as_deref());
     let words = times.as_ref().and_then(|times| times.for_text(&text));
-    let mut groups = annotate(&Timeline::from_turns(analysis.turns.clone()), &names, &text, bounds, words);
-    label_passages(&mut groups, &text, &names, None);
+    let timeline = Timeline::from_turns(analysis.turns.clone());
+    let automatic = || annotate(&timeline, &names, &text, bounds, words);
+    let mut groups = automatic();
+    label_passages(&mut groups, &text, &names, analysis.passage_assignments.get(transcript_id));
 
     if let Some(ref id) = speaker_id {
         ensure!(analysis.names.contains_key(id), "Choose a saved speaker for this meeting.");
@@ -463,6 +465,7 @@ async fn assign(
     if let Some(group) = manual_group(&analysis.assignments, &names, transcript_id, &text) {
         return Ok(vec![group]);
     }
+    let mut groups = automatic();
     label_passages(&mut groups, &text, &names, analysis.passage_assignments.get(transcript_id));
     Ok(groups)
 }
@@ -472,27 +475,68 @@ fn assigned_speakers(analysis: &Analysis) -> impl Iterator<Item = &String> {
 }
 
 fn label_passages(
-    groups: &mut [SpeakerText], text: &str, names: &BTreeMap<String, String>, assignments: Option<&BTreeMap<String, String>>,
+    groups: &mut Vec<SpeakerText>, text: &str, names: &BTreeMap<String, String>, assignments: Option<&BTreeMap<String, String>>,
 ) {
-    if groups.len() < 2 || !groups.iter().any(|group| group.kind == SpeakerKind::Unknown) { return; }
-    // Bind an override to the original row text and exact byte range. Edits or
-    // changed automatic boundaries must never move a label to different words.
+    if assignments.is_none() && (groups.len() < 2 || !groups.iter().any(|group| group.kind == SpeakerKind::Unknown)) {
+        return;
+    }
+    // Bind assignments to unchanged text and UTF-8 byte ranges. Reanalysis
+    // can change automatic boundaries while the selected words stay the same.
     let hash = URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref());
+    if let Some(assignments) = assignments {
+        let mut ranges: Vec<_> = assignments.iter().filter_map(|(key, id)| {
+            let (start, end) = key.strip_prefix(&hash)?.strip_prefix(':')?.split_once(':')?;
+            let (start, end): (usize, usize) = (start.parse().ok()?, end.parse().ok()?);
+            let selected = text.get(start..end)?.to_owned();
+            let label = names.get(id)?.clone();
+            (start < end).then_some((start, end, SpeakerText {
+                kind: SpeakerKind::Speaker,
+                speaker_id: Some(id.clone()),
+                label,
+                text: selected,
+                manual: true,
+                passage_key: Some(key.clone()),
+            }))
+        }).collect();
+        ranges.sort_by_key(|(start, end, _)| (*start, *end));
+        let mut previous_end = 0;
+        for (start, end, replacement) in ranges {
+            if start < previous_end { continue; }
+            replace_passage(groups, start, end, replacement);
+            previous_end = end;
+        }
+    }
+    if groups.len() < 2 { return; }
     let mut end = 0;
     for group in groups {
         let start = end;
         end += group.text.len();
-        if group.kind != SpeakerKind::Unknown { continue; }
-        let key = format!("{hash}:{start}:{end}");
-        if let Some(id) = assignments.and_then(|saved| saved.get(&key)) {
-            if let Some(name) = names.get(id) {
-                group.kind = SpeakerKind::Speaker;
-                group.speaker_id = Some(id.clone());
-                group.label = name.clone();
-                group.manual = true;
-            }
+        if group.kind == SpeakerKind::Unknown {
+            group.passage_key = Some(format!("{hash}:{start}:{end}"));
         }
-        group.passage_key = Some(key);
+    }
+}
+
+fn replace_passage(groups: &mut Vec<SpeakerText>, start: usize, end: usize, replacement: SpeakerText) {
+    let mut replacement = Some(replacement);
+    let mut group_end = 0;
+    for mut group in std::mem::take(groups) {
+        let group_start = group_end;
+        group_end += group.text.len();
+        if group_end <= start || end <= group_start {
+            groups.push(group);
+            continue;
+        }
+        if group_start < start {
+            let mut prefix = group.clone();
+            prefix.text.truncate(start - group_start);
+            groups.push(prefix);
+        }
+        if let Some(part) = replacement.take() { groups.push(part); }
+        if end < group_end {
+            group.text = group.text[end - group_start..].to_owned();
+            groups.push(group);
+        }
     }
 }
 
@@ -684,10 +728,26 @@ mod tests {
         assert_eq!(saved[1].text, "mystery");
         decorate(&pool, "m", &mut rows).await.unwrap();
         assert!(rows[0].speaker_text.as_ref().unwrap()[1].manual);
+        let (_, _, saved) = meeting(&pool, "m").await.unwrap();
+        let mut analysis = read_analysis(saved.as_deref()).unwrap();
+        let original_turns = analysis.turns.clone();
+        analysis.turns[0].end = 48000;
+        sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = 'm'")
+            .bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
+        decorate(&pool, "m", &mut rows).await.unwrap();
+        let reanalyzed = rows[0].speaker_text.as_ref().unwrap();
+        assert_eq!(reanalyzed[0].speaker_id.as_deref(), Some("speaker-1"));
+        assert_eq!(reanalyzed[1].speaker_id.as_deref(), Some("speaker-2"));
+        assert!(reanalyzed[1].manual);
+        assert_eq!(reanalyzed[1].text, "mystery");
         let cleared = assign(&pool, "m", "row", None, Some(&key)).await.unwrap();
-        assert_eq!(cleared[1].kind, SpeakerKind::Unknown);
-        assign(&pool, "m", "row", Some("speaker-2".into()), Some(&key)).await.unwrap();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].speaker_id.as_deref(), Some("speaker-1"));
+        assert_eq!(cleared[0].text, original);
 
+        analysis.turns = original_turns;
+        sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = 'm'")
+            .bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
         let revised = "Known edited!";
         sqlx::query("UPDATE transcripts SET transcript = ? WHERE id = 'row'")
             .bind(revised).execute(&pool).await.unwrap();
