@@ -51,10 +51,14 @@ function DesktopRecordingControls() {
   const finalizing = state.isStopping || state.isProcessing || state.isSaving || pending === 'stop';
   const statusError = state.status === RecordingStatus.ERROR ? state.statusMessage : undefined;
   const busy = finalizing || state.isStartingRecording || state.status === RecordingStatus.COMPLETED || pending !== null;
-  const callOwner = state.isRecording && !finalizing && !state.isPaused ? state.automaticCallOwner ?? undefined : undefined;
+  const callOwner = state.isRecording && !finalizing ? state.automaticCallOwner ?? undefined : undefined;
   const nativeCall = useNativeCalls(native, state.isRecording || busy, callOwner,
     (guard, automaticFamily) => void run('start', undefined, guard, automaticFamily),
-    recordingId => { if (!busy) void run('stop', recordingId); });
+    recordingId => {
+      if (busy || inFlight.current) return false;
+      void run('stop', recordingId);
+      return true;
+    });
   const nativeStatus = nativeCall.offer ? nativeCall.status : statusError ?? controlError ?? nativeCall.status;
   const nativeFamily = nativeCall.offer?.family ?? null;
   useEffect(() => publishNativeStatus(nativeStatus), [nativeStatus]);
@@ -80,7 +84,6 @@ function DesktopRecordingControls() {
       } else if (action === 'stop') {
         if (await recordingService.stopRecording('', recordingId) === 'stopped') await emit('recording-stop-complete', true);
       } else if (action === 'pause') {
-        if (endingRecordingId) nativeCall.dismissEnd(endingRecordingId);
         if (state.isPaused) await recordingService.resumeRecording();
         else await recordingService.pauseRecording();
       }

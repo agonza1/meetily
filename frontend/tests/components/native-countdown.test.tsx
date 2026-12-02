@@ -18,6 +18,8 @@ let delivered: CompanionSnapshot | undefined;
 const stale = 'Previous recording failed';
 let activeRecording: string | undefined;
 let manuallyOwned = false;
+let paused = false;
+let resumePending: Promise<void> | undefined;
 let detectorError = false;
 let stopResult = 'stopped';
 let streams = activity;
@@ -33,6 +35,11 @@ mock.module('@tauri-apps/api/core', () => ({
       return finalSnapshot ?? streams;
     }
     calls.push({ cmd, args });
+    if (cmd === 'pause_recording') paused = true;
+    if (cmd === 'resume_recording') {
+      await resumePending;
+      paused = false;
+    }
     return cmd === 'stop_recording' ? stopResult : null;
   },
 }));
@@ -46,7 +53,7 @@ mock.module('@tauri-apps/api/event', () => ({
 }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({
   useRecordingState: () => activeRecording
-    ? { status: RecordingStatus.RECORDING, isRecording: true, automaticCallOwner: manuallyOwned ? undefined : [11, activeRecording] }
+    ? { status: RecordingStatus.RECORDING, isRecording: true, isPaused: paused, automaticCallOwner: manuallyOwned ? undefined : [11, activeRecording] }
     : { status: RecordingStatus.ERROR, statusMessage: stale },
 }));
 mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({}) }));
@@ -161,6 +168,9 @@ test('the recording companion dismisses the current prompt or saves only its rec
 
     const keep = renderer!.root.findAllByType('button').find(button => button.children.includes('Keep recording'));
     await act(async () => keep!.props.onClick());
+    for (const type of ['pause', 'resume']) {
+      await act(async () => handleCompanion!({ payload: { type } }));
+    }
     await tick(activity);
     await tick([], 25);
     expect(delivered?.endOffer).toBeNull();
@@ -180,6 +190,7 @@ test('the recording companion dismisses the current prompt or saves only its rec
   } finally {
     if (renderer) await act(async () => renderer!.unmount());
     activeRecording = undefined;
+    paused = false;
     streams = activity;
     schedule.mockRestore();
     clock.mockRestore();
@@ -190,7 +201,7 @@ test('the recording companion dismisses the current prompt or saves only its rec
   }
 });
 
-for (const scenario of ['hang-up', 'resumed', 'one-direction', 'manual', 'detect-only', 'error', 'unknown', 'sample-gap', 'disabled', 'takeover', 'replacement', 'racing-stop'] as const) {
+for (const scenario of ['hang-up', 'paused', 'resume-at-expiry', 'resumed', 'one-direction', 'manual', 'detect-only', 'error', 'unknown', 'sample-gap', 'disabled', 'takeover', 'replacement', 'racing-stop'] as const) {
   test(`automatic call end through Stop and save IPC: ${scenario}`, async () => {
     let settings = JSON.stringify({ enabled: true, autoStart: scenario !== 'detect-only' });
     const globals = Object.getOwnPropertyDescriptors(globalThis);
@@ -232,10 +243,25 @@ for (const scenario of ['hang-up', 'resumed', 'one-direction', 'manual', 'detect
         expect(delivered?.endOffer).toBeNull();
       } else {
         expect(delivered?.endOffer).toEqual({ recordingId: 'owned', seconds: 5 });
+        if (scenario === 'paused' || scenario === 'resume-at-expiry') {
+          await act(async () => handleCompanion!({ payload: { type: 'pause' } }));
+          expect(delivered?.phase).toBe('paused');
+        }
         await tick(4);
         expect(delivered?.endOffer?.seconds).toBe(1);
       }
       expect(calls.filter(call => call.cmd === 'stop_recording')).toHaveLength(0);
+
+      if (scenario === 'resume-at-expiry') {
+        let finishResume = () => {};
+        resumePending = new Promise(resolve => { finishResume = resolve; });
+        await act(async () => handleCompanion!({ payload: { type: 'resume' } }));
+        await tick(1);
+        expect(calls.filter(call => call.cmd === 'stop_recording')).toHaveLength(0);
+        await act(async () => finishResume());
+        expect(delivered?.phase).toBe('recording');
+        expect(calls.filter(call => call.cmd === 'stop_recording')).toHaveLength(0);
+      }
 
       if (scenario === 'resumed') streams = activity;
       if (scenario === 'error') detectorError = true;
@@ -260,14 +286,17 @@ for (const scenario of ['hang-up', 'resumed', 'one-direction', 'manual', 'detect
       if (scenario !== 'disabled') await tick(8);
       expect(delivered?.endOffer).toBeNull();
       const saves = calls.filter(call => call.cmd === 'stop_recording');
-      expect(saves).toEqual(scenario === 'hang-up' || scenario === 'racing-stop'
+      const shouldSave = ['hang-up', 'paused', 'resume-at-expiry'].includes(scenario);
+      expect(saves).toEqual(shouldSave || scenario === 'racing-stop'
         ? [{ cmd: 'stop_recording', args: { args: { save_path: '', recording_id: 'owned' } } }]
         : []);
-      expect(calls.filter(call => call.cmd === 'recording-stop-complete')).toHaveLength(scenario === 'hang-up' ? 1 : 0);
+      expect(calls.filter(call => call.cmd === 'recording-stop-complete')).toHaveLength(shouldSave ? 1 : 0);
     } finally {
       if (renderer) await act(async () => renderer!.unmount());
       activeRecording = undefined;
       manuallyOwned = detectorError = false;
+      paused = false;
+      resumePending = undefined;
       finalSnapshot = undefined;
       streams = activity;
       stopResult = 'stopped';

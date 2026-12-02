@@ -9,7 +9,7 @@ export function useNativeCalls(
   occupied: boolean,
   owner: AutomaticCallOwner | undefined,
   start: (guard: () => Promise<boolean>, automaticFamily?: number) => void,
-  stop: (recordingId: string) => void,
+  stop: (recordingId: string) => boolean,
 ) {
   const tracker = useRef(new NativeSessions());
   const end = useRef(new NativeCallEnd());
@@ -88,9 +88,11 @@ export function useNativeCalls(
           // Expiry only comes from a new snapshot requested at or after the deadline.
           const ending = end.current.sample(rows, now, owner);
           if (ending?.seconds === 0) {
-            end.current.dismiss(ending.recordingId);
-            showEndOffer(null);
-            latest.current.stop(ending.recordingId);
+            // A pause/resume command may be in flight; retry only on another fresh sample.
+            if (latest.current.stop(ending.recordingId)) {
+              end.current.dismiss(ending.recordingId);
+              showEndOffer(null);
+            }
           } else showEndOffer(ending);
         }
         setError('');

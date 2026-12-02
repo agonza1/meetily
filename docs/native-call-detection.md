@@ -2,7 +2,7 @@
 
 Enable **Detect possible calls** in Recordings settings or the recording panel. The optional **Start after visible countdown** setting allows Meetily to start recording automatically. Focus changes reset the countdown. Always get participants’ consent before recording.
 
-After an automatic start, Meetily checks audio activity for the same app. When both the microphone and playback streams have been inactive for 15 seconds, the recording panel shows a five-second countdown. If the call stays inactive, Meetily stops and saves even if the panel is closed or Meetily is not focused. Choose **Stop and save** to finish right away, or **Keep recording** to turn off automatic stopping for that recording. Pausing the recording manually also takes over from the detector.
+After an automatic start, Meetily checks audio activity for the same app. When both the microphone and playback streams have been inactive for 15 seconds, the recording panel shows a five-second countdown. If the call stays inactive, Meetily stops and saves even if the recording is paused, the panel is closed, or Meetily is not focused. Choose **Stop and save** to finish right away, or **Keep recording** to turn off automatic stopping for that recording.
 
 Meetily uses audio-session metadata from Core Audio on macOS, WASAPI on Windows, and PulseAudio or PipeWire’s PulseAudio compatibility service on Linux. Detection requires four seconds of concurrent input and playback from one application family. The app never reads audio samples for detection.
 
