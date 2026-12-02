@@ -919,7 +919,7 @@ async fn save_stopped_recording<R: Runtime>(
     ).await {
         Ok(Ok(path)) => path,
         Ok(Err(_)) | Err(_) => {
-            warn!("Could not finalize the audio file; keeping the live transcript");
+            warn!("Could not finalize the recording folder; keeping the live transcript");
             None
         }
     };
@@ -1253,8 +1253,11 @@ async fn stop_recording_for_session<R: Runtime>(
         }
     };
 
-    let live_segment_count = manager_for_cleanup.as_ref()
-        .map_or(0, |manager| manager.get_transcript_segments().len() as u64);
+    // The audio saver clears its live buffer after a successful finalization.
+    let drained_segments = manager_for_cleanup.as_ref()
+        .map(|manager| manager.get_transcript_segments()).unwrap_or_default();
+    let live_segment_count = drained_segments.len() as u64;
+    let drained_segments = automatic_end.is_some().then_some(drained_segments);
     let provider = config.as_ref().map(|config| config.provider.as_str());
     let saved_before_unload = if automatic_end.is_some() || should_prepare_mlx_final_transcript(config.as_ref()) {
         Some(save_stopped_recording(&app, manager_for_cleanup.as_mut()).await)
@@ -1307,13 +1310,7 @@ async fn stop_recording_for_session<R: Runtime>(
         let transcripts = if mlx_final_receipt.is_some() {
             Vec::new() // The existing native final transcript receipt is authoritative.
         } else {
-            let mut segments = manager_for_cleanup.as_ref().unwrap().get_transcript_segments();
-            segments.sort_unstable_by_key(|row| row.sequence_id);
-            segments.into_iter().map(|row| serde_json::json!({
-                "id": row.id, "text": row.text, "timestamp": row.display_time,
-                "audio_start_time": row.audio_start_time, "audio_end_time": row.audio_end_time,
-                "duration": row.duration, "sequence_id": row.sequence_id,
-            })).collect()
+            super::recording_saver::live_save_payload(drained_segments.unwrap_or_default())
         };
         match crate::api::api::api_save_transcript(
             app.clone(), app.state(), name.clone().unwrap_or_else(|| "New Meeting".into()),

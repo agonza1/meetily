@@ -7,8 +7,11 @@ import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { indexedDBService } from '@/services/indexedDBService';
-import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
+import { storageService } from '@/services/storageService';
+import { applyPinnedSummaryLanguageToMeeting, detectAndCacheSummaryLanguage } from '@/lib/summary-language-preferences';
 import { useRecordingStop } from '@/hooks/useRecordingStop';
+import { useRecordingState } from '@/contexts/RecordingStateContext';
+import type { Transcript } from '@/types';
 
 /**
  * RecordingPostProcessingProvider
@@ -26,6 +29,10 @@ import { useRecordingStop } from '@/hooks/useRecordingStop';
 export function RecordingPostProcessingProvider({ children }: { children: React.ReactNode }) {
   const { refetchMeetings } = useSidebar();
   const router = useRouter();
+  const { isStartingRecording, isProcessing, isSaving } = useRecordingState();
+  const busy = useRef(false);
+  busy.current = isStartingRecording || isProcessing || isSaving;
+  const awaitingAck = useRef(new Set<string>());
   const refresh = useRef(refetchMeetings);
   refresh.current = refetchMeetings;
   // No-op functions since the global RecordingStateContext already handles state updates
@@ -84,24 +91,53 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
       if (draining) return;
       draining = true;
       try {
-        while (requested && !disposed) {
+        while (requested && !disposed && !document.hidden) {
           requested = false;
           const results = await invoke<{ recordingId: string; meetingId: string | null }[]>('native_call_end_completions');
           for (const { recordingId, meetingId } of results) {
-            if (disposed) return;
-            if (meetingId) {
-              // Do not touch a newer recording's recovery entry when the view resumes.
-              await indexedDBService.markMeetingSaved(`meeting-${recordingId}`);
-              await applyPinnedSummaryLanguageToMeeting(meetingId).catch(console.error);
-              void refresh.current().catch(console.error);
-              toast.success('Recording saved successfully!', {
-                id: recordingId,
-                action: { label: 'View Meeting', onClick: () => router.push(`/meeting-details?id=${meetingId}`) },
-              });
-            } else {
-              toast.error('Could not finish saving the recording. Check the recording folder.', { id: recordingId });
+            if (disposed || document.hidden) return;
+            if (!awaitingAck.current.has(recordingId)) {
+              if (meetingId) {
+                // Only mark this receipt's recovery entry; never clear the current session.
+                await indexedDBService.markMeetingSaved(`meeting-${recordingId}`).catch(console.error);
+                try {
+                  if (!(await applyPinnedSummaryLanguageToMeeting(meetingId))) {
+                    const meeting = await storageService.getMeeting(meetingId);
+                    await detectAndCacheSummaryLanguage(meetingId, (meeting.transcripts as Transcript[]).map(row => row.text));
+                  }
+                } catch (error) {
+                  console.warn('Could not initialize summary language for the saved recording:', error);
+                }
+
+                // On foreground return there may be several receipts, or a newer recording.
+                // Only the newest receipt may navigate automatically, and only when idle.
+                const state = recordingId === results[results.length - 1]?.recordingId
+                  ? await invoke<{ is_recording: boolean }>('get_recording_state').catch(() => null)
+                  : null;
+                if (disposed || document.hidden) return;
+
+                const url = `/meeting-details?id=${encodeURIComponent(meetingId)}`;
+                const recordingUrl = `${url}&source=recording`;
+                const autoOpen = state?.is_recording === false && !busy.current;
+                let openedFromRecording = false;
+                const openMeeting = () => {
+                  router.push(openedFromRecording ? url : recordingUrl);
+                  openedFromRecording = true;
+                };
+                void refresh.current().catch(console.error);
+                toast.success('Recording saved successfully!', {
+                  id: recordingId,
+                  action: { label: 'View Meeting', onClick: openMeeting },
+                });
+                // The normal meeting route owns Auto Summary, including consent and preflight.
+                if (autoOpen) openMeeting();
+              } else {
+                toast.error('Could not finish saving the recording. Check the recording folder.', { id: recordingId });
+              }
+              awaitingAck.current.add(recordingId);
             }
             await invoke('acknowledge_native_call_end', { recordingId });
+            awaitingAck.current.delete(recordingId);
           }
         }
       } catch (error) {
