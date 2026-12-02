@@ -527,6 +527,10 @@ impl RecordingManager {
         self.recording_saver.add_transcript_segment(segment);
     }
 
+    pub(super) fn transcript_buffer(&self) -> Arc<std::sync::Mutex<Vec<super::recording_saver::TranscriptSegment>>> {
+        self.recording_saver.transcript_buffer()
+    }
+
     /// Add a transcript chunk to be saved later (legacy method)
     pub fn add_transcript_chunk(&self, text: String) {
         self.recording_saver.add_transcript_chunk(text);

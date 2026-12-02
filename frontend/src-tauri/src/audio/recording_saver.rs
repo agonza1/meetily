@@ -24,6 +24,15 @@ pub struct TranscriptSegment {
     pub sequence_id: u64,
 }
 
+pub(super) fn upsert_transcript_segment(buffer: &Mutex<Vec<TranscriptSegment>>, segment: TranscriptSegment) {
+    let mut segments = buffer.lock().unwrap();
+    if let Some(existing) = segments.iter_mut().find(|row| row.sequence_id == segment.sequence_id) {
+        *existing = segment;
+    } else {
+        segments.push(segment);
+    }
+}
+
 /// Meeting metadata structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingMetadata {
@@ -92,21 +101,7 @@ impl RecordingSaver {
     /// Add or update a structured transcript segment (upserts based on sequence_id)
     /// Also saves incrementally to disk
     pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            // Check if segment with same sequence_id exists (update it)
-            if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
-                *existing = segment.clone();
-                info!("Updated transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
-            } else {
-                // New segment, add it
-                segments.push(segment.clone());
-                info!("Added new transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
-            }
-        } else {
-            error!("Failed to lock transcript segments for adding segment {}", segment.id);
-        }
+        upsert_transcript_segment(&self.transcript_segments, segment);
 
         // NEW: Save incrementally to disk
         if let Some(folder) = &self.meeting_folder {
@@ -114,6 +109,10 @@ impl RecordingSaver {
                 warn!("Failed to write incremental transcript update");
             }
         }
+    }
+
+    pub(super) fn transcript_buffer(&self) -> Arc<Mutex<Vec<TranscriptSegment>>> {
+        self.transcript_segments.clone()
     }
 
     /// Legacy method for backward compatibility - converts text to basic segment

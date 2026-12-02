@@ -8,6 +8,8 @@ import { AudioLines, CircleAlert, LoaderCircle, Mic, Pause, Play, Settings, Squa
 import { Button } from '@/components/ui/button';
 import { CallEndPrompt } from '@/components/CallEndPrompt';
 import { NativeCallSettings } from '@/components/NativeCallSettings';
+import { respondToNativeCallEnd, useNativeCallEnd } from '@/hooks/useNativeCallEnd';
+import { saveNative } from '@/lib/nativeCallDetection';
 import {
   COMPANION_ACTION,
   COMPANION_REQUEST,
@@ -114,7 +116,7 @@ export default function RecordingCompanionPage() {
   const phase = snapshot ? phases[snapshot.phase] : null;
   const active = snapshot?.phase === 'recording' || snapshot?.phase === 'paused';
   const transitioning = snapshot?.phase === 'starting' || snapshot?.phase === 'saving';
-  const endOffer = snapshot?.endOffer;
+  const endOffer = useNativeCallEnd();
 
   return (
     <main className="h-screen overflow-y-auto bg-slate-50 text-slate-950">
@@ -167,9 +169,6 @@ export default function RecordingCompanionPage() {
                 <Mic aria-hidden /> Start recording
               </Button>
             )}
-            {active && endOffer && (
-              <CallEndPrompt seconds={endOffer.seconds} busy={snapshot.busy} respond={save => send({ type: 'native-end', recordingId: endOffer.recordingId, save })} />
-            )}
             {deliveryError && (
               <div role="alert" className="flex items-start gap-1.5 text-xs text-red-700">
                 <CircleAlert aria-hidden className="size-3.5 shrink-0" /> Could not reach Meetily. Try opening the panel again.
@@ -182,7 +181,9 @@ export default function RecordingCompanionPage() {
             <AudioSource kind="system" device={snapshot.systemAudio} available={active ? snapshot.systemAvailable : undefined} />
           </section>
 
-          <NativeCallSettings prefs={snapshot.native} status={snapshot.nativeStatus} update={(key, value) => send({ type: 'native-preference', key, value })} />
+          <NativeCallSettings prefs={snapshot.native} status={snapshot.nativeStatus} update={(key, value) => {
+            void saveNative(key, value).catch(() => setDeliveryError(true));
+          }} />
         </div>
       ) : (
         <div className="space-y-3 p-4">
@@ -201,6 +202,12 @@ export default function RecordingCompanionPage() {
           {deliveryError && <p role="alert" className="text-xs text-red-700">Could not open Meetily.</p>}
         </div>
       )}
+      {endOffer && <section className="p-4" aria-label="Detected call ended">
+        <CallEndPrompt seconds={endOffer.seconds} busy={false} respond={save => {
+          setDeliveryError(false);
+          void respondToNativeCallEnd(endOffer.recordingId, save).catch(() => setDeliveryError(true));
+        }} />
+      </section>}
     </main>
   );
 }

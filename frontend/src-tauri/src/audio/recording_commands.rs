@@ -12,6 +12,9 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::task::JoinHandle;
+use crate::call_end_evidence::{EndControl, MAX_GAP};
+use crate::native_call::{confirms_inactive, EndOffer};
+use std::time::{Duration, Instant};
 
 use super::{
     recording_manager::RecordingStartError,
@@ -59,6 +62,7 @@ static START_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// too, otherwise a fallback queued before Stop retries against a taken manager
 /// and surfaces a spurious "Microphone fallback failed" toast.
 static IS_RECORDING_STOPPING: AtomicBool = AtomicBool::new(false);
+static NATIVE_CALL_STOP_COMPLETED: AtomicBool = AtomicBool::new(false);
 
 /// Recording is live and not being torn down — the only state in which the
 /// mic-disconnect fallback should run or report.
@@ -126,6 +130,7 @@ fn take_for_stop<'a, T>(
 /// the mic-recovery budget already exhausted).
 fn finalize_recording_start() {
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
+    NATIVE_CALL_STOP_COMPLETED.store(false, Ordering::SeqCst);
     IS_RECORDING.store(true, Ordering::SeqCst);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
@@ -133,6 +138,8 @@ fn finalize_recording_start() {
 
 // Global recording manager and transcription task to keep them alive during recording
 static RECORDING_MANAGER: Mutex<Option<RecordingManager>> = Mutex::new(None);
+// Mutations are serialized with RECORDING_MANAGER, including stop admission.
+static CALL_END: Mutex<EndControl<uuid::Uuid>> = Mutex::new(EndControl::new());
 static TRANSCRIPTION_TASK: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 // Listener ID for proper cleanup - prevents microphone from staying active after recording stops
@@ -669,6 +676,10 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     meeting_name: Option<String>,
     automatic_call_family: Option<i32>,
 ) -> Result<(), String> {
+    let end_generation = {
+        let control = CALL_END.lock().unwrap();
+        control.enabled.then_some(control.generation)
+    };
     info!(
         "Starting recording with specific devices; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
         mic_device_name.is_some(),
@@ -803,6 +814,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+    let tail_segments = session.automatic_call_owner.get().map(|_| manager.transcript_buffer());
 
     // Store the manager globally to keep it alive
     {
@@ -812,7 +824,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
 
     // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session, (mic_device_name.is_none(), system_device_name.is_none()));
+        spawn_device_event_processor(app.clone(), receiver, session.clone(), (mic_device_name.is_none(), system_device_name.is_none()));
     }
 
     // Flip recording live + reset per-session flags (speech-detected latch,
@@ -851,6 +863,9 @@ pub(crate) async fn start_with_devices<R: Runtime>(
                 if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
                     if let Some(manager) = manager_guard.as_ref() {
                         manager.add_transcript_segment(segment);
+                    } else if let Some(segments) = &tail_segments {
+                        // Stop has taken the manager, but its transcript worker is still draining.
+                        super::recording_saver::upsert_transcript_segment(segments, segment);
                     }
                 }
             }
@@ -863,12 +878,23 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     // Emit success event
     app.emit("recording-started", serde_json::json!({
         "message": "Recording started with custom devices and parallel processing",
+        "automatic_call_id": session.automatic_call_owner.get().map(|(_, id)| id),
         "devices": [
             mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
             system_device_name.unwrap_or_else(|| "Default System Audio".to_string())
         ],
         "workers": 3
     })).map_err(|e| e.to_string())?;
+    if let (Some(&(family, id)), Some(end_generation)) = (session.automatic_call_owner.get(), end_generation) {
+        let armed = {
+            let manager = RECORDING_MANAGER.lock().unwrap();
+            manager.as_ref().is_some_and(|m| Arc::ptr_eq(m.get_state(), &session))
+                && CALL_END.lock().unwrap().arm(end_generation, id)
+        };
+        if armed {
+            tauri::async_runtime::spawn(monitor_call_end(app.clone(), family, id));
+        }
+    }
 
     // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
@@ -906,6 +932,94 @@ fn should_prepare_mlx_final_transcript(config: Option<&crate::api::TranscriptCon
             config.provider == "parakeet"
                 && config.model == crate::parakeet_engine::PARAKEET_MLX_MODEL_NAME
         })
+}
+
+#[tauri::command]
+pub(crate) async fn set_native_call_end_enabled<R: Runtime>(app: AppHandle<R>, enabled: bool) {
+    {
+        let _manager = RECORDING_MANAGER.lock().unwrap();
+        CALL_END.lock().unwrap().set_enabled(enabled);
+    }
+    if !enabled {
+        let _ = app.emit("native-call-end-changed", ());
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn native_call_end_offer() -> Option<EndOffer> {
+    let control = CALL_END.lock().unwrap();
+    let monitor = control.monitor.as_ref()?;
+    monitor.seconds.filter(|seconds| *seconds > 0 && monitor.evidence.fresh_at(Instant::now())).map(|seconds| EndOffer {
+        recording_id: monitor.recording_id,
+        seconds,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn keep_native_call_recording<R: Runtime>(app: AppHandle<R>, recording_id: uuid::Uuid) {
+    let dismissed = {
+        let _manager = RECORDING_MANAGER.lock().unwrap();
+        CALL_END.lock().unwrap().keep(recording_id)
+    };
+    if dismissed {
+        let _ = app.emit("native-call-end-changed", ());
+    }
+}
+
+async fn monitor_call_end<R: Runtime>(app: AppHandle<R>, family: i32, id: uuid::Uuid) {
+    loop {
+        if CALL_END.lock().unwrap().current(id).is_none() {
+            return;
+        }
+        let started = Instant::now();
+        let probe = crate::native_call::native_call_activity();
+        tokio::pin!(probe);
+        let snapshot = match tokio::time::timeout(MAX_GAP, &mut probe).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                let changed = {
+                    let mut control = CALL_END.lock().unwrap();
+                    let Some(monitor) = control.current(id) else { return };
+                    monitor.evidence = Default::default();
+                    monitor.seconds.take().is_some()
+                };
+                if changed { let _ = app.emit("native-call-end-changed", ()); }
+                // Do not accumulate blocking probes if a platform call stalls.
+                let _ = probe.await;
+                continue;
+            }
+        };
+        let (previous, seconds) = {
+            let mut control = CALL_END.lock().unwrap();
+            let Some(monitor) = control.current(id) else { return };
+            let previous = monitor.seconds;
+            monitor.seconds = monitor.evidence.sample(started, Instant::now(),
+                snapshot.as_deref().is_ok_and(|rows| confirms_inactive(rows, family)));
+            (previous, monitor.seconds)
+        };
+
+        if seconds == Some(0) {
+            match stop_recording_for_session(
+                app.clone(), RecordingArgs { save_path: String::new() }, None, Some((id, Some(started))),
+            ).await {
+                Ok(StopOutcome::NotActive) => {} // Cancellation or the probe aged out before admission.
+                Ok(_) => return,
+                Err(error) => { warn!("Native call stop failed: {error}"); return; }
+            }
+        } else if previous != seconds {
+            let _ = app.emit("native-call-end-changed", ());
+            if previous.is_none() && seconds.is_some() {
+                let app = app.clone();
+                // Opening the panel is best effort; never make sampling wait for a window.
+                tauri::async_runtime::spawn(async move {
+                    if native_call_end_offer().await.is_some_and(|offer| offer.recording_id == id) {
+                        let _ = crate::tray::open_recording_companion(app).await;
+                    }
+                });
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -948,7 +1062,7 @@ pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
     args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
-    stop_recording_for_session(app, args, None).await
+    stop_recording_for_session(app, args, None, None).await
 }
 
 pub(crate) async fn stop_recording_with_id<R: Runtime>(
@@ -956,24 +1070,14 @@ pub(crate) async fn stop_recording_with_id<R: Runtime>(
     args: RecordingArgs,
     recording_id: uuid::Uuid,
 ) -> Result<StopOutcome, String> {
-    let session = RECORDING_MANAGER.lock().unwrap().as_ref().and_then(|manager| {
-        let state = manager.get_state();
-        state
-            .automatic_call_owner
-            .get()
-            .filter(|(_, id)| *id == recording_id)
-            .map(|_| state.clone())
-    });
-    let Some(session) = session else {
-        return Ok(StopOutcome::NotActive);
-    };
-    stop_recording_for_session(app, args, Some(&session)).await
+    stop_recording_for_session(app, args, None, Some((recording_id, None))).await
 }
 
 async fn stop_recording_for_session<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
     expected_session: Option<&Arc<super::RecordingState>>,
+    automatic_end: Option<(uuid::Uuid, Option<Instant>)>,
 ) -> Result<StopOutcome, String> {
     let (manager_for_cleanup, _stopping_guard) = {
         let mut manager = RECORDING_MANAGER.lock().unwrap();
@@ -981,11 +1085,17 @@ async fn stop_recording_for_session<R: Runtime>(
             &mut manager,
             &IS_RECORDING_STOPPING,
             IS_RECORDING.load(Ordering::SeqCst),
-            |m| expected_session.map_or(true, |s| Arc::ptr_eq(m.get_state(), s)),
+            |m| {
+                expected_session.map_or(true, |s| Arc::ptr_eq(m.get_state(), s))
+                    && automatic_end.map_or(true, |(id, probe)| {
+                        m.get_state().automatic_call_owner.get().is_some_and(|(_, owner)| *owner == id)
+                            && CALL_END.lock().unwrap().stop_allowed(id, probe, Instant::now())
+                    })
+            },
         )?;
         // Manual idle Stop still cancels pending Linux startup; stale automatic Stop must not.
         #[cfg(target_os = "linux")]
-        if admission.is_ok() || (expected_session.is_none() && matches!(&admission, Err(StopOutcome::NotActive))) {
+        if admission.is_ok() || (expected_session.is_none() && automatic_end.is_none() && matches!(&admission, Err(StopOutcome::NotActive))) {
             START_GENERATION.fetch_add(1, Ordering::SeqCst);
             if let Some(cancel) = START_CANCEL.lock().unwrap().as_ref() {
                 cancel.store(true, Ordering::SeqCst);
@@ -993,6 +1103,7 @@ async fn stop_recording_for_session<R: Runtime>(
         }
         match admission {
             Ok((manager, guard)) => {
+                CALL_END.lock().unwrap().monitor = None;
                 #[cfg(target_os = "linux")]
                 manager.request_capture_finish();
                 (Some(manager), guard)
@@ -1000,6 +1111,7 @@ async fn stop_recording_for_session<R: Runtime>(
             Err(outcome) => return Ok(outcome),
         }
     };
+    let _ = app.emit("native-call-end-changed", ());
 
     // Emit shutdown progress to frontend
     let _ = app.emit(
@@ -1032,20 +1144,17 @@ async fn stop_recording_for_session<R: Runtime>(
         Err(e) => {
             error!("❌ Failed to stop audio streams: {}", e);
             #[cfg(not(target_os = "linux"))]
-            return Err(format!("Failed to stop audio streams: {}", e));
+            {
+                if let Some((id, _)) = automatic_end {
+                    NATIVE_CALL_STOP_COMPLETED.store(true, Ordering::SeqCst);
+                    IS_RECORDING.store(false, Ordering::SeqCst);
+                    crate::native_call::publish_completion(&app, id, None);
+                }
+                return Err(format!("Failed to stop audio streams: {}", e));
+            }
             #[cfg(target_os = "linux")]
             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true,
                 "message": format!("Some queued audio could not be preserved: {}. Saving the available recording.", e)}));
-        }
-    }
-
-    // Step 1.5: Clean up transcript listener to release microphone
-    // Unlisten transcript-update event to prevent lingering references
-    {
-        use tauri::Listener;
-        if let Some(listener_id) = TRANSCRIPT_LISTENER_ID.lock().unwrap().take() {
-            app.unlisten(listener_id);
-            info!("✅ Transcript-update listener removed");
         }
     }
 
@@ -1114,6 +1223,13 @@ async fn stop_recording_for_session<R: Runtime>(
     } else {
         info!("ℹ️ No transcription task found to wait for");
     }
+    // Keep the session's listener through the forced drain, then release it.
+    {
+        use tauri::Listener;
+        if let Some(listener_id) = TRANSCRIPT_LISTENER_ID.lock().unwrap().take() {
+            app.unlisten(listener_id);
+        }
+    }
 
     // Determine which provider was used and unload the appropriate model (with timeout)
     let config = match tokio::time::timeout(
@@ -1140,7 +1256,7 @@ async fn stop_recording_for_session<R: Runtime>(
     let live_segment_count = manager_for_cleanup.as_ref()
         .map_or(0, |manager| manager.get_transcript_segments().len() as u64);
     let provider = config.as_ref().map(|config| config.provider.as_str());
-    let saved_for_final_pass = if should_prepare_mlx_final_transcript(config.as_ref()) {
+    let saved_before_unload = if automatic_end.is_some() || should_prepare_mlx_final_transcript(config.as_ref()) {
         Some(save_stopped_recording(&app, manager_for_cleanup.as_mut()).await)
     } else {
         None
@@ -1151,7 +1267,8 @@ async fn stop_recording_for_session<R: Runtime>(
     #[allow(unused_mut)]
     let mut mlx_final_receipt = None::<uuid::Uuid>;
     #[cfg(target_os = "macos")]
-    if let Some((Some(folder), Some(_), Some(audio))) = &saved_for_final_pass {
+    if let Some((Some(folder), Some(_), Some(audio))) = saved_before_unload.as_ref()
+        .filter(|_| should_prepare_mlx_final_transcript(config.as_ref())) {
         use crate::database::repositories::transcript::{MlxFinalizedRecording, PENDING_MLX_FINAL};
         let engine = crate::parakeet_engine::commands::PARAKEET_ENGINE.lock().unwrap().clone();
         if let Some(engine) = engine {
@@ -1185,6 +1302,34 @@ async fn stop_recording_for_session<R: Runtime>(
             }
         }
     }
+
+    let saved_automatically = if let Some((folder, name, _)) = saved_before_unload.as_ref().filter(|_| automatic_end.is_some()) {
+        let transcripts = if mlx_final_receipt.is_some() {
+            Vec::new() // The existing native final transcript receipt is authoritative.
+        } else {
+            let mut segments = manager_for_cleanup.as_ref().unwrap().get_transcript_segments();
+            segments.sort_unstable_by_key(|row| row.sequence_id);
+            segments.into_iter().map(|row| serde_json::json!({
+                "id": row.id, "text": row.text, "timestamp": row.display_time,
+                "audio_start_time": row.audio_start_time, "audio_end_time": row.audio_end_time,
+                "duration": row.duration, "sequence_id": row.sequence_id,
+            })).collect()
+        };
+        match crate::api::api::api_save_transcript(
+            app.clone(), app.state(), name.clone().unwrap_or_else(|| "New Meeting".into()),
+            transcripts, folder.as_ref().map(|path| path.to_string_lossy().into_owned()),
+            None, Some(crate::database::repositories::transcript::FolderTranscriptMode::PatchLive),
+            mlx_final_receipt,
+        ).await {
+            Ok(result) => result["meeting_id"].as_str().map(str::to_owned),
+            Err(_) => {
+                warn!("Could not save automatically stopped meeting to SQLite");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // Step 3: Now safely unload Whisper model after ALL chunks are processed
     let _ = app.emit(
@@ -1365,19 +1510,21 @@ async fn stop_recording_for_session<R: Runtime>(
         }),
     );
 
-    let (meeting_folder, meeting_name, _) = match saved_for_final_pass {
+    let (meeting_folder, meeting_name, _) = match saved_before_unload {
         Some(saved) => saved,
         None => save_stopped_recording(&app, manager_for_cleanup.as_mut()).await,
     };
 
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
+    NATIVE_CALL_STOP_COMPLETED.store(automatic_end.is_some(), Ordering::SeqCst);
     IS_RECORDING.store(false, Ordering::SeqCst);
+    if let Some((id, _)) = automatic_end {
+        crate::native_call::publish_completion(&app, id, saved_automatically);
+    }
     // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
 
-    // Step 4.5: Prepare metadata for frontend (NO database save)
-    // NOTE: We do NOT save to database here. The frontend will save after all transcripts are displayed.
-    // This ensures the user sees all transcripts streaming in before the database save happens.
+    // Manual stops still hand off persistence to the frontend.
     let (folder_path_str, meeting_name_str) = match (&meeting_folder, &meeting_name) {
         (Some(path), Some(name)) => (
             Some(path.to_string_lossy().to_string()),
@@ -1392,9 +1539,6 @@ async fn stop_recording_for_session<R: Runtime>(
         meeting_name_str.is_some()
     );
 
-    // Database save removed - frontend will handle this after receiving all transcripts
-    info!("ℹ️ Skipping database save in Rust - frontend will save after all transcripts received");
-
     // Step 5: Complete shutdown
     let _ = app.emit(
         "recording-shutdown-progress",
@@ -1406,17 +1550,20 @@ async fn stop_recording_for_session<R: Runtime>(
     );
 
     // Emit final stop event with folder_path and meeting_name for frontend to save
-    app.emit(
+    let stopped_event = app.emit(
         "recording-stopped",
         serde_json::json!({
-            "message": "Recording stopped - frontend will save after all transcripts received",
+            "message": "Recording stopped",
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
-            "final_transcript": final_transcript,
-            "mlx_final_receipt": mlx_final_receipt
+            "saved_natively": automatic_end.is_some(),
+            "final_transcript": if automatic_end.is_none() { final_transcript } else { None },
+            "mlx_final_receipt": mlx_final_receipt.filter(|_| automatic_end.is_none())
         }),
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    if automatic_end.is_none() {
+        stopped_event.map_err(|e| e.to_string())?;
+    }
 
     // Update tray menu to reflect stopped state
     crate::tray::update_tray_menu(&app);
@@ -1546,6 +1693,7 @@ pub async fn get_recording_state() -> serde_json::Value {
     } else {
         serde_json::json!({
             "is_recording": is_recording,
+            "native_call_stop_completed": !is_recording && NATIVE_CALL_STOP_COMPLETED.load(Ordering::SeqCst),
             "is_paused": false,
             "is_active": false,
             "recording_duration": null,
@@ -1843,7 +1991,7 @@ fn spawn_device_event_processor<R: Runtime>(
                             && !MIC_SWAP_IN_PROGRESS.load(Ordering::SeqCst)
                         {
                             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": "Audio capture is unavailable. Stopping and saving this recording."}));
-                            let result = stop_recording_for_session(app.clone(), RecordingArgs { save_path: String::new() }, Some(&session)).await;
+                            let result = stop_recording_for_session(app.clone(), RecordingArgs { save_path: String::new() }, Some(&session), None).await;
                             let result = result.and_then(|outcome| {
                                 if outcome == StopOutcome::Stopped { app.emit("recording-stop-complete", true).map_err(|e| e.to_string()) } else { Ok(()) }
                             });

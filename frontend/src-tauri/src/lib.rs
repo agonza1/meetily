@@ -41,6 +41,7 @@ pub mod api;
 pub mod audio;
 mod glossary;
 mod native_call;
+mod call_end_evidence;
 pub mod config;
 pub mod console_utils;
 pub mod database;
@@ -840,6 +841,11 @@ pub fn run() {
             audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
             native_call::native_call_activity,
+            native_call::native_call_end_completions,
+            native_call::acknowledge_native_call_end,
+            audio::recording_commands::native_call_end_offer,
+            audio::recording_commands::keep_native_call_recording,
+            audio::recording_commands::set_native_call_end_enabled,
             tray::open_recording_companion,
             tray::open_recording_companion_settings,
             audio::recording_commands::get_meeting_folder_path,

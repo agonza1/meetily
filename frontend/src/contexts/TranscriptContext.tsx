@@ -92,10 +92,10 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         await indexedDBService.init();
 
         // Listen for recording-started event
-        unlistenRecordingStarted = await recordingService.onRecordingStarted(async () => {
+        unlistenRecordingStarted = await recordingService.onRecordingStarted(async automaticCallId => {
           try {
             // Generate unique meeting ID
-            const meetingId = `meeting-${Date.now()}`;
+            const meetingId = automaticCallId ? `meeting-${automaticCallId}` : `meeting-${Date.now()}`;
             setCurrentMeetingId(meetingId);
 
             // Store in sessionStorage as fallback for markMeetingAsSaved

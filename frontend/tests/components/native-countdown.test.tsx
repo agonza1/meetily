@@ -1,7 +1,7 @@
 import React from 'react';
 import { afterAll, expect, mock, spyOn, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { COMPANION_ACTION, type CompanionSnapshot } from '../../src/lib/recordingCompanion';
+import type { CompanionSnapshot } from '../../src/lib/recordingCompanion';
 import { RecordingStatus } from '../../src/contexts/RecordingStateContext';
 import { nativeKey } from '../../src/lib/nativeCallDetection';
 
@@ -17,13 +17,8 @@ let automaticFamily: number | undefined;
 let delivered: CompanionSnapshot | undefined;
 const stale = 'Previous recording failed';
 let activeRecording: string | undefined;
-let manuallyOwned = false;
-let paused = false;
-let resumePending: Promise<void> | undefined;
-let detectorError = false;
-let stopResult = 'stopped';
-let streams = activity;
-let handleCompanion: ((event: { payload: unknown }) => void) | undefined;
+let nativeOffer: { recordingId: string; seconds: number } | null = null;
+const listeners = new Map<string, (event: { payload: unknown }) => void>();
 const calls: { cmd: string; args: unknown }[] = [];
 
 mock.module('next/navigation', () => ({ useRouter: () => ({}) }));
@@ -31,29 +26,24 @@ mock.module('@tauri-apps/api/core', () => ({
   isTauri: () => true,
   invoke: async (cmd: string, args: unknown) => {
     if (cmd === 'native_call_activity') {
-      if (detectorError) throw new Error('No audio session metadata');
-      return finalSnapshot ?? streams;
+      return finalSnapshot ?? activity;
     }
     calls.push({ cmd, args });
-    if (cmd === 'pause_recording') paused = true;
-    if (cmd === 'resume_recording') {
-      await resumePending;
-      paused = false;
-    }
-    return cmd === 'stop_recording' ? stopResult : null;
+    if (cmd === 'native_call_end_offer') return nativeOffer;
+    return cmd === 'stop_recording' ? 'stopped' : null;
   },
 }));
 mock.module('@tauri-apps/api/event', () => ({
   listen: async (event: string, callback: (event: { payload: unknown }) => void) => {
-    if (event === COMPANION_ACTION) handleCompanion = callback;
-    return () => { if (event === COMPANION_ACTION) handleCompanion = undefined; };
+    listeners.set(event, callback);
+    return () => { listeners.delete(event); };
   },
   emit: async (event: string, args: unknown) => { calls.push({ cmd: event, args }); },
   emitTo: async (_window: string, _event: string, snapshot: CompanionSnapshot) => { delivered = snapshot; },
 }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({
   useRecordingState: () => activeRecording
-    ? { status: RecordingStatus.RECORDING, isRecording: true, isPaused: paused, automaticCallOwner: manuallyOwned ? undefined : [11, activeRecording] }
+    ? { status: RecordingStatus.RECORDING, isRecording: true, isPaused: true }
     : { status: RecordingStatus.ERROR, statusMessage: stale },
 }));
 mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({}) }));
@@ -125,187 +115,42 @@ for (const scenario of ['focused', 'blur', 'blur-refocus', 'hide-show', 'manual'
   });
 }
 
-test('the recording companion dismisses the current prompt or saves only its recording', async () => {
+test('a paused companion renders native offers and forwards only explicit actions by recording ID', async () => {
   const globals = Object.getOwnPropertyDescriptors(globalThis);
-  const storage = { getItem: () => '{"enabled":true,"autoStart":true}' };
-  const doc = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => false });
-  for (const [key, value] of Object.entries({ window: new EventTarget(), document: doc, localStorage: storage })) {
-    Object.defineProperty(globalThis, key, { configurable: true, value });
-  }
-  let now = 0;
-  let poll: () => void;
-  const clock = spyOn(performance, 'now').mockImplementation(() => now);
-  const schedule = spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void) => {
-    poll = fn;
-    return 0;
-  }) as typeof setTimeout);
-  activeRecording = 'first';
-  streams = activity;
-  finalSnapshot = undefined;
+  for (const [key, value] of Object.entries({
+    window: new EventTarget(),
+    document: Object.assign(new EventTarget(), { hidden: true, hasFocus: () => false }),
+    localStorage: { getItem: () => null },
+  })) Object.defineProperty(globalThis, key, { configurable: true, value });
+  activeRecording = 'original';
+  nativeOffer = { recordingId: 'original', seconds: 5 };
   calls.length = 0;
   let renderer: ReactTestRenderer | undefined;
-  const tick = async (rows: typeof activity, seconds = 1) => {
-    streams = rows;
-    for (let i = 0; i < seconds; i++) {
-      now += 1000;
-      await act(async () => poll());
-    }
-  };
-  const stopCalls = () => calls.filter(call => call.cmd === 'stop_recording');
   try {
     await act(async () => { renderer = create(<RecordingCompanion />); });
-    await tick([], 16);
-    expect(delivered?.endOffer).toEqual({ recordingId: 'first', seconds: 5 });
-    expect(JSON.stringify(renderer!.toJSON())).toContain('Call may have ended');
-    const panelOpens = () => calls.filter(call => call.cmd === 'open_recording_companion').length;
-    expect(panelOpens()).toBe(1);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Keep recording');
+    expect(calls.some(call => call.cmd === 'stop_recording')).toBe(false);
+    const click = (text: string) => renderer!.root.findAllByType('button').find(b => b.children.includes(text))!.props.onClick();
+    await act(async () => click('Keep recording'));
+    expect(calls).toContainEqual({ cmd: 'keep_native_call_recording', args: { recordingId: 'original' } });
 
-    await tick(activity);
-    expect(delivered?.endOffer).toBeNull();
-    await tick([], 16);
-    expect(delivered?.endOffer).toEqual({ recordingId: 'first', seconds: 5 });
-    expect(panelOpens()).toBe(2);
-
-    const keep = renderer!.root.findAllByType('button').find(button => button.children.includes('Keep recording'));
-    await act(async () => keep!.props.onClick());
-    for (const type of ['pause', 'resume']) {
-      await act(async () => handleCompanion!({ payload: { type } }));
-    }
-    await tick(activity);
-    await tick([], 25);
-    expect(delivered?.endOffer).toBeNull();
-    expect(stopCalls()).toHaveLength(0);
-    expect(panelOpens()).toBe(2);
-
-    activeRecording = 'second';
-    await act(async () => renderer!.update(<RecordingCompanion />));
-    await tick(activity);
-    await tick([], 16);
-    expect(delivered?.endOffer).toEqual({ recordingId: 'second', seconds: 5 });
-    await act(async () => handleCompanion!({ payload: { type: 'native-end', recordingId: 'first', save: true } }));
-    expect(stopCalls()).toHaveLength(0);
-    await act(async () => handleCompanion!({ payload: { type: 'native-end', recordingId: 'second', save: true } }));
-    await tick([], 10);
-    expect(stopCalls()).toEqual([{ cmd: 'stop_recording', args: { args: { save_path: '', recording_id: 'second' } } }]);
+    nativeOffer = null;
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('Keep recording');
+    nativeOffer = { recordingId: 'replacement', seconds: 1 };
+    await act(async () => listeners.get('native-call-end-changed')?.({ payload: null }));
+    await act(async () => click('Stop and save'));
+    expect(calls.filter(call => call.cmd === 'stop_recording')).toEqual([
+      { cmd: 'stop_recording', args: { args: { save_path: '', recording_id: 'replacement' } } },
+    ]);
+    expect(calls.some(call => call.cmd === 'recording-stop-complete')).toBe(false);
   } finally {
     if (renderer) await act(async () => renderer!.unmount());
     activeRecording = undefined;
-    paused = false;
-    streams = activity;
-    schedule.mockRestore();
-    clock.mockRestore();
+    nativeOffer = null;
     for (const key of ['window', 'document', 'localStorage'] as const) {
       if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
       else Reflect.deleteProperty(globalThis, key);
     }
   }
 });
-
-for (const scenario of ['hang-up', 'paused', 'resume-at-expiry', 'resumed', 'one-direction', 'manual', 'detect-only', 'error', 'unknown', 'sample-gap', 'disabled', 'takeover', 'replacement', 'racing-stop'] as const) {
-  test(`automatic call end through Stop and save IPC: ${scenario}`, async () => {
-    let settings = JSON.stringify({ enabled: true, autoStart: scenario !== 'detect-only' });
-    const globals = Object.getOwnPropertyDescriptors(globalThis);
-    const win = new EventTarget();
-    const doc = Object.assign(new EventTarget(), { hidden: true, hasFocus: () => false });
-    const storage = { getItem: () => settings };
-    for (const [key, value] of Object.entries({ window: win, document: doc, localStorage: storage })) {
-      Object.defineProperty(globalThis, key, { configurable: true, value });
-    }
-    let now = 0;
-    let poll: () => void;
-    const clock = spyOn(performance, 'now').mockImplementation(() => now);
-    const timeout = globalThis.setTimeout;
-    const schedule = spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => void, delay: number) => {
-      if (delay !== 1000) return timeout(fn, delay);
-      poll = fn;
-      return 0;
-    }) as typeof setTimeout);
-    const tick = async (seconds: number) => {
-      for (let i = 0; i < seconds; i++) {
-        now += 1000;
-        await act(async () => { void poll(); });
-      }
-    };
-    let renderer: ReactTestRenderer | undefined;
-    activeRecording = 'owned';
-    manuallyOwned = scenario === 'manual';
-    streams = activity;
-    stopResult = scenario === 'racing-stop' ? 'already_stopping' : 'stopped';
-    calls.length = 0;
-    try {
-      // The separate floating panel is never mounted and the main window is unfocused.
-      await act(async () => { renderer = create(<RecordingCompanion />); });
-      streams = scenario === 'one-direction' ? [{ ...activity[0], input: 0 }] : [{ ...activity[0], family: 22 }];
-      await tick(15);
-      expect(delivered?.endOffer).toBeNull();
-      await tick(1);
-      if (['one-direction', 'manual', 'detect-only'].includes(scenario)) {
-        expect(delivered?.endOffer).toBeNull();
-      } else {
-        expect(delivered?.endOffer).toEqual({ recordingId: 'owned', seconds: 5 });
-        if (scenario === 'paused' || scenario === 'resume-at-expiry') {
-          await act(async () => handleCompanion!({ payload: { type: 'pause' } }));
-          expect(delivered?.phase).toBe('paused');
-        }
-        await tick(4);
-        expect(delivered?.endOffer?.seconds).toBe(1);
-      }
-      expect(calls.filter(call => call.cmd === 'stop_recording')).toHaveLength(0);
-
-      if (scenario === 'resume-at-expiry') {
-        let finishResume = () => {};
-        resumePending = new Promise(resolve => { finishResume = resolve; });
-        await act(async () => handleCompanion!({ payload: { type: 'resume' } }));
-        await tick(1);
-        expect(calls.filter(call => call.cmd === 'stop_recording')).toHaveLength(0);
-        await act(async () => finishResume());
-        expect(delivered?.phase).toBe('recording');
-        expect(calls.filter(call => call.cmd === 'stop_recording')).toHaveLength(0);
-      }
-
-      if (scenario === 'resumed') streams = activity;
-      if (scenario === 'error') detectorError = true;
-      if (scenario === 'unknown') streams = [{ ...activity[0], family: 0 }];
-      if (scenario === 'sample-gap') now += 3000;
-      if (scenario === 'disabled') {
-        settings = '{"enabled":false}';
-        await act(async () => win.dispatchEvent(new Event(nativeKey)));
-      }
-      if (scenario === 'takeover' || scenario === 'replacement') {
-        // Change ownership while the expiry snapshot is in flight.
-        let finish: (rows: typeof activity) => void = () => {};
-        finalSnapshot = new Promise(resolve => { finish = resolve; });
-        await tick(1);
-        if (scenario === 'takeover') manuallyOwned = true;
-        else activeRecording = 'different';
-        await act(async () => renderer!.update(<RecordingCompanion />));
-        await act(async () => finish([]));
-        finalSnapshot = undefined;
-      }
-      // Disabled detection removes the polling timer.
-      if (scenario !== 'disabled') await tick(8);
-      expect(delivered?.endOffer).toBeNull();
-      const saves = calls.filter(call => call.cmd === 'stop_recording');
-      const shouldSave = ['hang-up', 'paused', 'resume-at-expiry'].includes(scenario);
-      expect(saves).toEqual(shouldSave || scenario === 'racing-stop'
-        ? [{ cmd: 'stop_recording', args: { args: { save_path: '', recording_id: 'owned' } } }]
-        : []);
-      expect(calls.filter(call => call.cmd === 'recording-stop-complete')).toHaveLength(shouldSave ? 1 : 0);
-    } finally {
-      if (renderer) await act(async () => renderer!.unmount());
-      activeRecording = undefined;
-      manuallyOwned = detectorError = false;
-      paused = false;
-      resumePending = undefined;
-      finalSnapshot = undefined;
-      streams = activity;
-      stopResult = 'stopped';
-      schedule.mockRestore();
-      clock.mockRestore();
-      for (const key of ['window', 'document', 'localStorage'] as const) {
-        if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
-        else Reflect.deleteProperty(globalThis, key);
-      }
-    }
-  });
-}

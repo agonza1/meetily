@@ -14,15 +14,20 @@ export function NativeCallPreferences() {
       try { setPrefs(parseNative(localStorage.getItem(nativeKey))); } catch { /* Storage unavailable. */ }
     };
     refresh();
+    const onStorage = (event: StorageEvent) => { if (event.key === nativeKey) refresh(); };
     window.addEventListener(nativeKey, refresh);
-    return () => window.removeEventListener(nativeKey, refresh);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(nativeKey, refresh);
+      window.removeEventListener('storage', onStorage);
+    };
   }, []);
   if (!prefs) return null;
 
   return <NativeCallSettings prefs={prefs} status={status} openPanel={() => {
     void invoke('open_recording_companion').catch(() => toast.error('Could not open the recording panel'));
   }} update={(key, value) => {
-    try { saveNative(key, value); } catch { toast.error('Could not save call preferences'); }
+    void saveNative(key, value).catch(() => toast.error('Could not save call preferences'));
   }} />;
 }
 

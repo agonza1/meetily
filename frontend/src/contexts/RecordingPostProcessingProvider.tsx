@@ -2,6 +2,12 @@
 
 import React, { useEffect, useRef } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { useRouter } from 'next/navigation';
+import { toast } from 'sonner';
+import { useSidebar } from '@/components/Sidebar/SidebarProvider';
+import { indexedDBService } from '@/services/indexedDBService';
+import { applyPinnedSummaryLanguageToMeeting } from '@/lib/summary-language-preferences';
 import { useRecordingStop } from '@/hooks/useRecordingStop';
 
 /**
@@ -18,6 +24,10 @@ import { useRecordingStop } from '@/hooks/useRecordingStop';
  * regardless of which page the user is currently on.
  */
 export function RecordingPostProcessingProvider({ children }: { children: React.ReactNode }) {
+  const { refetchMeetings } = useSidebar();
+  const router = useRouter();
+  const refresh = useRef(refetchMeetings);
+  refresh.current = refetchMeetings;
   // No-op functions since the global RecordingStateContext already handles state updates
   // These are only needed for the hook's local component state management
   const setIsRecording = () => { };
@@ -62,6 +72,57 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let draining = false;
+    let requested = false;
+    const drain = async () => {
+      requested = true;
+      if (draining) return;
+      draining = true;
+      try {
+        while (requested && !disposed) {
+          requested = false;
+          const results = await invoke<{ recordingId: string; meetingId: string | null }[]>('native_call_end_completions');
+          for (const { recordingId, meetingId } of results) {
+            if (disposed) return;
+            if (meetingId) {
+              // Do not touch a newer recording's recovery entry when the view resumes.
+              await indexedDBService.markMeetingSaved(`meeting-${recordingId}`);
+              await applyPinnedSummaryLanguageToMeeting(meetingId).catch(console.error);
+              void refresh.current().catch(console.error);
+              toast.success('Recording saved successfully!', {
+                id: recordingId,
+                action: { label: 'View Meeting', onClick: () => router.push(`/meeting-details?id=${meetingId}`) },
+              });
+            } else {
+              toast.error('Could not finish saving the recording. Check the recording folder.', { id: recordingId });
+            }
+            await invoke('acknowledge_native_call_end', { recordingId });
+          }
+        }
+      } catch (error) {
+        console.error('Could not retrieve native recording completion:', error);
+      } finally {
+        draining = false;
+      }
+    };
+    void listen('native-call-end-completed', drain).then(remove => {
+      if (disposed) remove();
+      else { unlisten = remove; void drain(); }
+    }).catch(console.error);
+    window.addEventListener('focus', drain);
+    document.addEventListener('visibilitychange', drain);
+    return () => {
+      disposed = true;
+      unlisten?.();
+      window.removeEventListener('focus', drain);
+      document.removeEventListener('visibilitychange', drain);
+    };
+  }, [router]);
 
   return <>{children}</>;
 }
