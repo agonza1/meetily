@@ -589,7 +589,7 @@ impl ParakeetEngine {
     pub(crate) async fn transcribe_saved_recording(
         &self,
         path: std::path::PathBuf,
-    ) -> Result<Vec<(String, f64, f64)>> {
+    ) -> Result<crate::audio::final_transcription::Transcript> {
         let current = self.current_model.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = current.try_write()

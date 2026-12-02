@@ -1,6 +1,7 @@
 // src/audio/mod.rs
 pub mod audio_processing;
 pub mod decoder;
+pub(crate) mod diarization;
 pub mod encode;
 pub mod ffmpeg;
 #[cfg(target_os = "macos")]
@@ -120,4 +121,3 @@ pub use decoder::{decode_audio_file, DecodedAudio};
 
 // Export audio constants
 pub use constants::AUDIO_EXTENSIONS;
-

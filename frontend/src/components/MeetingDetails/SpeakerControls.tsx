@@ -1,0 +1,171 @@
+'use client';
+
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { UsersRound } from 'lucide-react';
+import { speakerTranscriptText } from '@/lib/speaker-transcript';
+import type { PaginatedTranscriptsResponse, Transcript } from '@/types';
+
+type Progress = {
+  meeting_id: string;
+  stage: 'preparing' | 'downloading' | 'decoding' | 'analyzing' | 'complete' | 'failed' | 'cancelled';
+  current: number;
+  total?: number;
+  error?: string;
+};
+type SpeakerState = {
+  available: boolean;
+  installed: boolean;
+  automatic: boolean;
+  aligned: boolean;
+  alignment_notice?: string;
+  speakers: Record<string, string>;
+  display_names?: Record<string, string>;
+  turns: { speaker: string; start: number; end: number }[];
+  job?: Progress;
+};
+
+const working = (job?: Progress) => !!job && !['complete', 'failed', 'cancelled'].includes(job.stage);
+const button = 'rounded border border-gray-300 bg-white px-2.5 py-1.5 font-medium hover:bg-gray-100 disabled:opacity-50';
+function clock(sample: number) {
+  const seconds = Math.floor(sample / 16000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+export function SpeakerControls({ meetingId, isRecording, onLabelsChanged }: {
+  meetingId: string;
+  isRecording: boolean;
+  onLabelsChanged?: () => Promise<void>;
+}) {
+  const [state, setState] = useState<SpeakerState>();
+  const [job, setJob] = useState<Progress>();
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [rename, setRename] = useState<{ id: string; name: string }>();
+  const [showTurns, setShowTurns] = useState(false);
+  const [turnLimit, setTurnLimit] = useState(30);
+  const refreshRows = useRef(onLabelsChanged);
+  refreshRows.current = onLabelsChanged;
+  const load = useCallback(() => invoke<SpeakerState>('speaker_state', { meetingId }), [meetingId]);
+
+  useEffect(() => {
+    let disposed = false;
+    let receivedEvent = false;
+    const subscription = listen<Progress>('speaker-progress', ({ payload }) => {
+      if (disposed) return;
+      receivedEvent = true;
+      setJob(payload);
+      if (!working(payload)) {
+        setCancelling(false);
+        void load().then(value => { if (!disposed) setState(value); }).catch(() => {});
+        if (payload.meeting_id === meetingId && payload.stage === 'complete') {
+          void refreshRows.current?.().catch(() => { if (!disposed) setError('Labels saved. Reopen the meeting to refresh the transcript.'); });
+        }
+      }
+    });
+    void subscription.then(load).then(value => {
+      if (!disposed) {
+        setState(value);
+        if (!receivedEvent) setJob(value.job);
+      }
+    }).catch(() => {}); // Older builds and other platforms do not expose this command.
+    return () => { disposed = true; void subscription.then(unlisten => unlisten()).catch(() => {}); };
+  }, [load, meetingId]);
+
+  async function perform(action: () => Promise<void>) {
+    setSaving(true);
+    setError('');
+    try { await action(); }
+    catch (cause) { setError(String(cause)); }
+    finally { setSaving(false); }
+  }
+
+  async function exportTranscript() {
+    const rows: Transcript[] = [];
+    for (;;) {
+      const page = await invoke<PaginatedTranscriptsResponse>('api_get_meeting_transcripts', { meetingId, limit: 500, offset: rows.length });
+      rows.push(...page.transcripts);
+      if (!page.has_more || !page.transcripts.length) break;
+    }
+    if (!rows.length) throw new Error('There is no transcript to export.');
+    const text = rows.map(row => `[${row.audio_start_time == null ? row.timestamp : clock(row.audio_start_time * 16000)}] ${speakerTranscriptText(row)}`).join('\n');
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'transcript-with-speakers.txt';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  }
+
+  if (!state) return null;
+  const ownJob = job?.meeting_id === meetingId ? job : undefined;
+  const busy = working(job);
+  const names = Object.entries(state.speakers);
+  const status = ownJob?.stage === 'downloading'
+    ? `Downloading local speaker pack (${Math.floor(100 * ownJob.current / (ownJob.total || 1))}%)`
+    : ownJob?.stage === 'decoding' ? `Preparing saved audio (${ownJob.current}s)`
+    : ownJob?.stage === 'analyzing' ? `Analyzing on this Mac (${ownJob.current}s elapsed)`
+    : ownJob?.stage === 'preparing' ? 'Preparing local speaker analysis'
+    : ownJob?.stage === 'cancelled' ? 'Cancelled. Existing text and labels were kept.'
+    : ownJob?.stage === 'failed' ? ownJob.error
+    : ownJob?.stage === 'complete' ? 'Speaker analysis saved.' : '';
+
+  return (
+    <section aria-label="Local speaker labels" className="mt-3 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 text-sm text-gray-800">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1.5 font-medium"><UsersRound size={15} aria-hidden /> Local speakers</span>
+        {state.available ? working(ownJob) ? (
+          <button className={button} disabled={cancelling} onClick={() => {
+            setCancelling(true);
+            void invoke('speaker_cancel', { meetingId }).catch(cause => { setCancelling(false); setError(String(cause)); });
+          }}>{cancelling ? 'Cancelling' : 'Cancel analysis'}</button>
+        ) : (
+          <button className={button} disabled={isRecording || busy || saving} onClick={() => void perform(async () => {
+            setJob({ meeting_id: meetingId, stage: 'preparing', current: 0 });
+            try { await invoke('speaker_start', { meetingId }); }
+            catch (cause) { setJob(undefined); throw cause; }
+          })}>{ownJob?.stage === 'failed' || ownJob?.stage === 'cancelled' ? 'Retry speakers' : names.length ? 'Analyze again' : state.installed ? 'Identify speakers' : 'Download & identify speakers'}</button>
+        ) : <span className="text-gray-600">No saved audio available</span>}
+        {names.length > 0 && <button className={button} disabled={saving} onClick={() => void perform(exportTranscript)}>Export transcript</button>}
+      </div>
+      {!state.installed && state.available && <p className="mt-1 text-xs text-gray-600">Optional 36 MB download. Only the model and helper are downloaded; audio stays on this Mac.</p>}
+      {state.installed && <label className="mt-2 inline-flex items-center gap-1.5 text-xs">
+        <input type="checkbox" checked={state.automatic} disabled={saving} onChange={event => {
+          const enabled = event.target.checked;
+          void perform(async () => { await invoke('speaker_set_automatic', { enabled }); setState(await load()); });
+        }} /> Analyze after saving new recordings and imports
+      </label>}
+      {(status || (busy && !ownJob)) && <p role="status" className="mt-1 text-xs">{status || 'A different meeting is being analyzed.'}</p>}
+      {error && <p role="alert" className="mt-1 text-xs text-red-700">{error}</p>}
+      {names.length > 0 && <div className="mt-2 flex max-h-24 flex-wrap gap-1.5 overflow-auto">
+        {names.map(([id, name]) => <button key={id} className={button} title={`Rename ${state.display_names?.[id] ?? name}`} onClick={() => setRename({ id, name })}>{state.display_names?.[id] ?? name}</button>)}
+      </div>}
+      {rename && <form className="mt-2 flex flex-wrap items-center gap-2" onSubmit={event => {
+        event.preventDefault();
+        void perform(async () => {
+          await invoke('speaker_rename', { meetingId, speakerId: rename.id, name: rename.name });
+          setRename(undefined);
+          setState(await load());
+          await refreshRows.current?.();
+        });
+      }}>
+        <label>Speaker name <input className="rounded border px-2 py-1" value={rename.name} maxLength={80} onChange={event => setRename({ ...rename, name: event.target.value })} /></label>
+        <button className={button} disabled={saving || !rename.name.trim()}>Save name</button>
+        <button type="button" className={button} onClick={() => setRename(undefined)}>Cancel rename</button>
+      </form>}
+      {state.alignment_notice && <p className="mt-2 text-xs text-gray-600">{state.alignment_notice}</p>}
+      {state.turns.length > 0 && <div className="mt-2 text-xs">
+        <button type="button" className="underline" aria-expanded={showTurns} onClick={() => setShowTurns(!showTurns)}>{showTurns ? 'Hide audio timeline' : 'Show audio timeline'}</button>
+        {showTurns && <div className="mt-1 max-h-28 overflow-auto">
+          <p>Intersecting times indicate overlapping speech.</p>
+          <ol>{state.turns.slice(0, turnLimit).map((turn, i) => <li key={i}>{clock(turn.start)}–{clock(turn.end)}: {state.display_names?.[turn.speaker] ?? state.speakers[turn.speaker]}</li>)}</ol>
+          {turnLimit < state.turns.length && <button type="button" className="underline" onClick={() => setTurnLimit(turnLimit + 30)}>Show more turns</button>}
+        </div>}
+      </div>}
+    </section>
+  );
+}

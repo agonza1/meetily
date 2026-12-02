@@ -25,6 +25,7 @@ const FFMPEG_ONLY_EXTENSIONS: &[&str] = &["mkv", "webm", "wma"];
 /// Progress callback for long-running operations
 /// Returns current progress (0-100) and a message
 pub type ProgressCallback = Box<dyn Fn(u32, &str) + Send>;
+pub(super) const BATCH_SAMPLE_RATE: u32 = 16000;
 
 /// Decoded audio data from a file
 #[derive(Debug, Clone)]
@@ -68,8 +69,7 @@ impl DecodedAudio {
         let mono_samples = normalize_audio_samples(mono_samples);
 
         // Step 2: Resample to 16kHz if needed
-        const WHISPER_SAMPLE_RATE: u32 = 16000;
-        if self.sample_rate != WHISPER_SAMPLE_RATE {
+        if self.sample_rate != BATCH_SAMPLE_RATE {
             // Large files are processed in chunks through the sinc resampler
             // to keep memory bounded while preserving audio quality.
             // Linear interpolation (fast_resample) was removed because it lacks
@@ -82,17 +82,17 @@ impl DecodedAudio {
                     "Chunked sinc resampling {} samples from {}Hz to {}Hz (large file mode)",
                     mono_samples.len(),
                     self.sample_rate,
-                    WHISPER_SAMPLE_RATE
+                    BATCH_SAMPLE_RATE
                 );
-                chunked_resample_with_progress(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE, progress_callback)
+                chunked_resample_with_progress(&mono_samples, self.sample_rate, BATCH_SAMPLE_RATE, progress_callback)
             } else {
                 info!(
                     "Resampling {} samples from {}Hz to {}Hz",
                     mono_samples.len(),
                     self.sample_rate,
-                    WHISPER_SAMPLE_RATE
+                    BATCH_SAMPLE_RATE
                 );
-                resample_audio(&mono_samples, self.sample_rate, WHISPER_SAMPLE_RATE)
+                resample_audio(&mono_samples, self.sample_rate, BATCH_SAMPLE_RATE)
             };
 
             // Clamp after resampling: the sinc resampler can overshoot
@@ -262,11 +262,27 @@ fn normalize_audio_samples(mut samples: Vec<f32>) -> Vec<f32> {
 }
 
 /// Check if a file extension requires ffmpeg pre-conversion
-fn needs_ffmpeg_conversion(path: &Path) -> bool {
+pub(super) fn needs_ffmpeg_conversion(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|ext| FFMPEG_ONLY_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+// Both batch ASR and diarization must leave audio selection to FFmpeg for these formats.
+pub(super) const FFMPEG_BATCH_SELECTION: &str = "-vn";
+pub(super) const FFMPEG_BATCH_CODEC: &str = "pcm_s16le";
+
+fn probe_audio(path: &Path) -> Result<Box<dyn symphonia::core::formats::FormatReader>> {
+    let file = std::fs::File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    Ok(symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())?
+        .format)
 }
 
 /// Convert an audio file to WAV using ffmpeg for formats Symphonia can't decode.
@@ -323,8 +339,8 @@ fn convert_to_wav_with_ffmpeg(
     command
         .args([
             "-i", input_str,
-            "-vn",                  // Strip video tracks
-            "-acodec", "pcm_s16le", // Output PCM WAV (Symphonia handles natively)
+            FFMPEG_BATCH_SELECTION,
+            "-acodec", FFMPEG_BATCH_CODEC, // Output PCM WAV (Symphonia handles natively)
             "-y",                   // Overwrite without prompt
             output_str,
         ])
@@ -420,29 +436,8 @@ pub fn decode_audio_file_with_progress(
             (None, Cow::Borrowed(path))
         };
 
-    // Open the file (use decode_path which may be the temp WAV)
-    let file = std::fs::File::open(decode_path.as_ref())
-        .map_err(|e| anyhow!("Failed to open audio file '{}': {}", decode_path.display(), e))?;
-
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-    // Set up format hint based on file extension
-    let mut hint = Hint::new();
-    if let Some(ext) = decode_path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-
-    // Probe the file format
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|e| anyhow!("Failed to probe audio format: {}", e))?;
-
-    let mut format = probed.format;
+    let mut format = probe_audio(&decode_path)
+        .map_err(|e| anyhow!("Failed to open or probe audio file '{}': {}", decode_path.display(), e))?;
 
     // Find the first audio track
     let track = format
@@ -593,6 +588,23 @@ pub fn decode_audio_file_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_resample_clock_drift_reproduces_at_chunk_seam() {
+        let input_rate = 48000;
+        let block = input_rate as usize * 60;
+        let overlap = input_rate as usize / 10;
+        let mut input = vec![0.0; block + overlap];
+        input[input_rate as usize] = 1.0;
+        let output = resample(&input, input_rate, BATCH_SAMPLE_RATE).unwrap();
+        let peak = output.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        // The production stitch removes the fixed 100ms overlap from each hop.
+        let hop = output.len() - (BATCH_SAMPLE_RATE / 10) as usize;
+        let later_marker = 30 * hop + peak;
+        assert_eq!((output.len(), peak, hop, later_marker), (961514, 15999, 959914, 28813419));
+        assert_eq!(1801 * BATCH_SAMPLE_RATE as usize - later_marker, 2581);
+        println!("48 kHz block: {} frames; 30:01 marker is 2581 frames early", output.len());
+    }
 
     #[test]
     fn test_decode_he_aac_uses_decoded_rate_not_container_rate() {

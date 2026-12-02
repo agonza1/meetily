@@ -438,6 +438,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     #[cfg(target_os = "linux")]
     let start_generation = START_GENERATION.load(Ordering::SeqCst);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    super::diarization::yield_to_transcription();
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
     #[cfg(target_os = "linux")]
     if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
@@ -676,6 +678,8 @@ pub(crate) async fn start_with_devices<R: Runtime>(
 
     #[cfg(target_os = "linux")]
     let start_generation = START_GENERATION.load(Ordering::SeqCst);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    super::diarization::yield_to_transcription();
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
     #[cfg(target_os = "linux")]
     if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
@@ -910,7 +914,7 @@ async fn transcribe_final_recording<R: Runtime>(
     engine: &crate::parakeet_engine::ParakeetEngine,
     selected_model: &str,
     audio: std::path::PathBuf,
-) -> Result<Vec<(String, f64, f64)>> {
+) -> Result<super::final_transcription::Transcript> {
     #[cfg(target_arch = "aarch64")]
     {
         const LIGHTNING: &str = crate::config::DEFAULT_PARAKEET_MODEL;
@@ -1159,8 +1163,13 @@ async fn stop_recording_for_session<R: Runtime>(
             let selected_model = config.as_ref().map_or("", |config| config.model.as_str());
             match transcribe_final_recording(&app, &engine, selected_model, audio.into()).await {
                 Ok(results) => {
+                    let (rows, times): (Vec<_>, Vec<_>) = results.into_iter()
+                        .map(|(text, start, end, words)| ((text, start, end), words)).unzip();
+                    let mut segments = super::common::create_transcript_segments(&rows);
+                    for (segment, words) in segments.iter_mut().zip(times) {
+                        segment.speaker_word_times = Some(super::diarization::TextBoundWordTimes::new(&segment.text, words));
+                    }
                     let state = app.state::<crate::state::AppState>();
-                    let segments = super::common::create_transcript_segments(&results);
                     match MlxFinalizedRecording::persist(state.db_manager.pool(), folder, segments).await {
                         Ok(Some(final_recording)) => {
                             let (receipt, segments) = final_recording.handoff();
@@ -1419,6 +1428,11 @@ async fn stop_recording_for_session<R: Runtime>(
 /// Check if recording is active
 pub async fn is_recording() -> bool {
     IS_RECORDING.load(Ordering::SeqCst)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn recording_or_stopping() -> bool {
+    IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
 }
 
 /// Get recording statistics

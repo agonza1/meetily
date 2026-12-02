@@ -83,7 +83,8 @@ impl MeetingsRepository {
             transaction.commit().await?;
 
             // Convert Transcript to MeetingTranscript
-            let meeting_transcripts = transcripts
+            #[allow(unused_mut)]
+            let mut meeting_transcripts = transcripts
                 .into_iter()
                 .map(|t| MeetingTranscript {
                     id: t.id,
@@ -92,8 +93,14 @@ impl MeetingsRepository {
                     audio_start_time: t.audio_start_time,
                     audio_end_time: t.audio_end_time,
                     duration: t.duration,
+                    speaker_text: None,
                 })
                 .collect::<Vec<_>>();
+
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Err(error) = crate::audio::diarization::decorate(pool, meeting_id, &mut meeting_transcripts).await {
+                log::warn!("Could not load optional speaker labels: {error}");
+            }
 
             Ok(Some(MeetingDetails {
                 id: meeting.id,

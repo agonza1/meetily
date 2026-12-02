@@ -13,7 +13,9 @@ use crate::parakeet_engine::TimestampedResult;
 const RATE: usize = 16_000;
 const CORE: usize = 24 * RATE;
 
-type Transcript = Vec<(String, f64, f64)>;
+use super::diarization::WordTime;
+
+pub(crate) type Transcript = Vec<(String, f64, f64, Vec<WordTime>)>;
 
 struct Decoder(Child);
 
@@ -26,7 +28,7 @@ impl Drop for Decoder {
 
 /// Return text with start and end times in milliseconds. PCM memory stays bounded
 /// regardless of recording length. Output is discarded if any window fails.
-pub fn transcribe_saved_audio(
+pub(crate) fn transcribe_saved_audio(
     path: &Path,
     decode: impl FnMut(Vec<f32>) -> Result<TimestampedResult>,
 ) -> Result<Transcript> {
@@ -68,8 +70,8 @@ pub(crate) fn transcribe_saved_audio_with_context(
         }
 
         let result = decode(samples.clone())?;
-        if let Some((text, first)) = owned_text(result, origin, core_start, core_end)? {
-            output.push((text, milliseconds(first), milliseconds(core_end)));
+        if let Some((text, first, words)) = owned_text(result, origin, core_start, core_end)? {
+            output.push((text, milliseconds(first), milliseconds(core_end), words));
         }
         if samples.len() < limit {
             break;
@@ -92,27 +94,34 @@ fn owned_text(
     origin: usize,
     start: usize,
     end: usize,
-) -> Result<Option<(String, usize)>> {
+) -> Result<Option<(String, usize, Vec<WordTime>)>> {
     ensure!(result.tokens.len() == result.timestamps.len(), "Unmatched Parakeet token times");
     let mut first = None;
     let mut word_is_owned = false;
     let mut text = String::new();
+    let mut words = Vec::new();
     for (index, (token, seconds)) in result.tokens.iter().zip(result.timestamps).enumerate() {
         ensure!(seconds.is_finite() && seconds >= 0.0, "Invalid Parakeet token time");
         if index == 0 || token.starts_with(' ') {
-            let position = origin + (seconds as f64 * RATE as f64).round() as usize;
+            let position = origin.saturating_add((seconds as f64 * RATE as f64).round() as usize);
             // Assign by the start of a word, keeping its punctuation and subword pieces together.
             word_is_owned = (start..end).contains(&position);
             if word_is_owned {
                 first.get_or_insert(position);
+                words.push((text.len(), position));
             }
         }
         if word_is_owned {
             text.push_str(token);
         }
     }
+    let leading = text.len() - text.trim_start().len();
     let text = text.trim().to_owned();
-    Ok(first.filter(|_| !text.is_empty()).map(|sample| (text, sample)))
+    let words = words.into_iter().filter_map(|(byte, sample)| {
+        let byte = byte.saturating_sub(leading);
+        (byte < text.len()).then_some(WordTime { byte, sample })
+    }).collect();
+    Ok(first.filter(|_| !text.is_empty()).map(|sample| (text, sample, words)))
 }
 
 #[cfg(test)]
@@ -131,11 +140,11 @@ mod tests {
     fn overlap_owns_each_word_once_without_splitting_subwords() {
         assert_eq!(
             owned_text(result(), RATE, RATE, RATE * 2).unwrap(),
-            Some(("catchword".into(), RATE * 3 / 2))
+            Some(("catchword".into(), RATE * 3 / 2, vec![WordTime { byte: 0, sample: RATE * 3 / 2 }]))
         );
         assert_eq!(
             owned_text(result(), RATE, RATE * 2, RATE * 3).unwrap(),
-            Some(("nextly.".into(), RATE * 2))
+            Some(("nextly.".into(), RATE * 2, vec![WordTime { byte: 0, sample: RATE * 2 }]))
         );
     }
 }

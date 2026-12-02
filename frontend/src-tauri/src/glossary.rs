@@ -301,6 +301,7 @@ mod tests {
         let make_segments = || vec![TranscriptSegment {
             id: "synthetic-passage".into(), text: "post gres and postgres; POST GRES! $5".into(),
             timestamp: "2026-11-29T00:00:00Z".into(), audio_start_time: Some(1.25), audio_end_time: Some(4.5), duration: Some(3.25),
+            speaker_word_times: None,
         }];
         let earlier = TranscriptsRepository::save_transcript(&pool, "Earlier", &make_segments(), None).await.unwrap();
         write(&pool, "post gres", "Postgres").await.unwrap();

@@ -744,6 +744,16 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_state,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_start,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_cancel,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_rename,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_set_automatic,
             start_recording,
             stop_recording,
             is_recording,

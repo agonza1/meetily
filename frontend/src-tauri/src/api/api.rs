@@ -138,6 +138,8 @@ pub struct MeetingTranscript {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker_text: Option<Vec<crate::audio::diarization::SpeakerText>>,
 }
 
 /// Meeting metadata without transcripts (for pagination)
@@ -189,6 +191,8 @@ pub struct TranscriptSegment {
     pub audio_end_time: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) speaker_word_times: Option<crate::audio::diarization::TextBoundWordTimes>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -895,7 +899,8 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
             );
 
             // Convert Transcript to MeetingTranscript
-            let meeting_transcripts = transcripts
+            #[allow(unused_mut)]
+            let mut meeting_transcripts = transcripts
                 .into_iter()
                 .map(|t| MeetingTranscript {
                     id: t.id,
@@ -904,8 +909,14 @@ pub async fn api_get_meeting_transcripts<R: Runtime>(
                     audio_start_time: t.audio_start_time,
                     audio_end_time: t.audio_end_time,
                     duration: t.duration,
+                    speaker_text: None,
                 })
                 .collect::<Vec<_>>();
+
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if let Err(error) = crate::audio::diarization::decorate(pool, &meeting_id, &mut meeting_transcripts).await {
+                log::warn!("Could not load optional speaker labels: {error}");
+            }
 
             let has_more = (offset + meeting_transcripts.len() as i64) < total_count;
 
@@ -989,7 +1000,7 @@ pub async fn api_update_transcript(
 
 #[tauri::command]
 pub async fn api_save_transcript<R: Runtime>(
-    _app: AppHandle<R>,
+    app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
     meeting_title: String,
     transcripts: Vec<serde_json::Value>,
@@ -1006,6 +1017,12 @@ pub async fn api_save_transcript<R: Runtime>(
     );
 
     let pool = state.db_manager.pool();
+    let folder_mode = folder_transcript_mode.unwrap_or_default();
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let analyze_after_stop = folder_path.is_some()
+        && (mlx_final_receipt.is_some() || matches!(folder_mode, FolderTranscriptMode::PatchLive));
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = app;
     let saved = if let Some(receipt) = mlx_final_receipt {
         // A caller-provided flag or transcript payload cannot bypass glossary processing.
         let finalized = PENDING_MLX_FINAL.take(receipt, folder_path.as_deref())
@@ -1021,11 +1038,13 @@ pub async fn api_save_transcript<R: Runtime>(
                 format!("Invalid transcript data format: {}. Please check the data structure.", e)
             })?;
         TranscriptsRepository::save_finalized_recording(
-            pool, &meeting_title, transcripts_to_save, folder_path, folder_transcript_mode.unwrap_or_default(),
+            pool, &meeting_title, transcripts_to_save, folder_path, folder_mode,
         ).await
     };
     match saved {
         Ok(meeting_id) => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if analyze_after_stop { crate::audio::diarization::after_save(app, meeting_id.clone()); }
             log_info!(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id

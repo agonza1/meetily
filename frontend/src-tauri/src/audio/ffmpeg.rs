@@ -21,7 +21,7 @@ pub fn find_ffmpeg_path() -> Option<PathBuf> {
     FFMPEG_PATH.as_ref().map(|p| p.clone())
 }
 
-fn find_ffmpeg_path_internal() -> Option<PathBuf> {
+pub(super) fn find_local_ffmpeg_path() -> Option<PathBuf> {
     debug!("Starting search for ffmpeg executable");
 
     // ============================================================
@@ -113,6 +113,13 @@ fn find_ffmpeg_path_internal() -> Option<PathBuf> {
         }
     }
 
+    None
+}
+
+fn find_ffmpeg_path_internal() -> Option<PathBuf> {
+    if let Some(path) = find_local_ffmpeg_path() {
+        return Some(path);
+    }
     debug!("ffmpeg not found. installing...");
 
     if let Err(error) = handle_ffmpeg_installation() {

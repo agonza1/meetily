@@ -98,6 +98,11 @@ pub async fn start_retranscription<R: Runtime>(
 ) -> Result<RetranscriptionResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
     let _guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        super::diarization::yield_to_transcription();
+        drop(super::common::acquire_engine_lifecycle_lock().await);
+    }
 
     // Reset cancellation flag
     RETRANSCRIPTION_CANCELLED.store(false, Ordering::SeqCst);
@@ -139,7 +144,7 @@ pub async fn start_retranscription<R: Runtime>(
 
 /// Find audio file in meeting folder
 /// Tries common names first, then scans for any file with an audio extension
-fn find_audio_file(folder: &Path) -> Result<PathBuf> {
+pub(super) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     let candidates = [
         "audio.mp4", "audio.m4a", "audio.wav", "audio.mp3",
         "audio.flac", "audio.ogg", "recording.mp4",
@@ -440,6 +445,9 @@ async fn run_retranscription<R: Runtime>(
         .execute(&mut *tx)
         .await
         .map_err(|e| anyhow!("Failed to delete existing transcripts: {}", e))?;
+
+    sqlx::query("UPDATE meetings SET speaker_audio_clock = 'batch' WHERE id = ?")
+        .bind(&meeting_id).execute(&mut *tx).await?;
 
     for segment in &segments {
         sqlx::query(
