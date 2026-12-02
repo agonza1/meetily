@@ -62,6 +62,8 @@ struct Analysis {
     next_id: u32,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     assignments: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    cleared_assignments: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     passage_assignments: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
@@ -353,8 +355,8 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
         for (id, intervals) in signature(&old.turns) { old_by_signature.entry(intervals).or_default().push(id); }
     }
     let mut next_id = previous.as_ref().map_or(1, |a| a.next_id);
-    let (mut names, assignments, passage_assignments) = previous
-        .map_or_else(Default::default, |a| (a.names, a.assignments, a.passage_assignments));
+    let (mut names, assignments, cleared_assignments, passage_assignments) = previous
+        .map_or_else(Default::default, |a| (a.names, a.assignments, a.cleared_assignments, a.passage_assignments));
     let mut used = BTreeSet::new();
     let mut mapping = BTreeMap::<&str, String>::new();
     let mut turns = Vec::with_capacity(new_turns.len());
@@ -373,7 +375,7 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
         });
         turns.push(Turn { speaker: id.clone(), ..t.clone() });
     }
-    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, passage_assignments, stream: None }
+    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None }
 }
 
 fn speaker_name(name: &str) -> Result<&str> {
@@ -392,20 +394,14 @@ pub(crate) async fn speaker_rename<R: Runtime>(app: AppHandle<R>, state: State<'
 async fn rename(pool: &SqlitePool, meeting_id: &str, speaker_id: &str, name: &str) -> Result<()> {
     let name = speaker_name(name)?;
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let (folder, clock, saved) = meeting(&mut *tx, meeting_id).await?;
-    let mut analysis = read_analysis(saved.as_deref()).context("No saved speakers for this meeting.")?;
+    let json: Option<String> = sqlx::query_scalar("SELECT analysis FROM meeting_speaker_analysis WHERE meeting_id = ?")
+        .bind(meeting_id).fetch_optional(&mut *tx).await?;
+    let mut analysis = read_analysis(json.as_deref()).context("No saved speakers for this meeting.")?;
     ensure!(
         analysis.turns.iter().any(|turn| turn.speaker == speaker_id)
             || assigned_speakers(&analysis).any(|id| id == speaker_id),
         "This speaker is no longer in the current analysis."
     );
-    let legacy = clock.is_none() && legacy_batch(folder.as_deref());
-    if supports_speaker_suggestions(&analysis, clock.as_deref(), legacy) {
-        let audio = audio_path(folder.as_deref()).and_then(|path| identify_file(&path)).ok();
-        ensure!(audio.as_ref() == Some(&analysis.audio), "Saved audio changed. Analyze speakers again.");
-        let timeline = Timeline::from_turns(analysis.turns.clone());
-        confirm_matching_suggestions(&mut tx, meeting_id, speaker_id, &timeline, &mut analysis).await?;
-    }
     analysis.names.insert(speaker_id.into(), name.into());
     sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = ?")
         .bind(serde_json::to_string(&analysis)?).bind(meeting_id).execute(&mut *tx).await?;
@@ -484,9 +480,10 @@ async fn assign(
                 || (groups.len() == 1 && groups[0].kind == SpeakerKind::Unknown),
             "Choose an Unknown passage to assign a speaker."
         );
+        analysis.cleared_assignments.remove(transcript_id);
         analysis.assignments.insert(transcript_id.into(), id);
-    } else {
-        analysis.assignments.remove(transcript_id);
+    } else if analysis.assignments.remove(transcript_id).is_some() {
+        analysis.cleared_assignments.insert(transcript_id.into());
     }
     sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = ?")
         .bind(serde_json::to_string(&analysis)?).bind(meeting_id).execute(&mut *tx).await?;
@@ -646,8 +643,9 @@ async fn confirm_matching_suggestions(
         "SELECT id, audio_start_time, audio_end_time FROM transcripts WHERE meeting_id = ? AND audio_start_time IS NOT NULL AND audio_end_time IS NOT NULL",
     ).bind(meeting_id).fetch_all(db).await?;
     for (row_id, start, end) in rows {
-        // Preserve earlier manual decisions, including assignments within a row.
-        if analysis.passage_assignments.contains_key(&row_id) || analysis.assignments.contains_key(&row_id) { continue; }
+        // Preserve earlier manual decisions, including clearing a row to Automatic.
+        if analysis.passage_assignments.contains_key(&row_id) || analysis.assignments.contains_key(&row_id)
+            || analysis.cleared_assignments.contains(&row_id) { continue; }
         if suggested_speaker(timeline, Some((start, end)), true) == Some(speaker_id) {
             analysis.assignments.insert(row_id, speaker_id.into());
         }
@@ -818,12 +816,31 @@ mod tests {
         let cleared = assign(&pool, "m", "next", None, None, None).await.unwrap();
         assert_eq!(cleared[0].kind, SpeakerKind::Unknown);
         assert_eq!(cleared[0].suggested_speaker_id.as_deref(), Some("speaker-1"));
+        let (_, _, previous) = meeting(&pool, "m").await.unwrap();
+        let mut reanalyzed = stabilize(identify_file(&audio).unwrap(), &turns, read_analysis(previous.as_deref()));
+        reanalyzed.stream = Some(SpeechStream::Unverified);
+        sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = 'm'")
+            .bind(serde_json::to_string(&reanalyzed).unwrap()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES ('new-match', 'm', 'Matching text', 'now', 0.5, 1.5)")
+            .execute(&pool).await.unwrap();
         rename(&pool, "m", "speaker-1", "Raj").await.unwrap();
         decorate(&pool, "m", &mut rows).await.unwrap();
-        for row in &rows[..2] {
-            assert_eq!(row.speaker_text.as_ref().unwrap()[0].label, "Raj");
-        }
+        assert_eq!(rows[0].speaker_text.as_ref().unwrap()[0].label, "Raj");
+        assert_eq!(rows[1].speaker_text.as_ref().unwrap()[0].kind, SpeakerKind::Unknown);
         assert_eq!(rows[4].speaker_text.as_ref().unwrap()[0].label, "Speaker 2");
+        let (_, _, saved) = meeting(&pool, "m").await.unwrap();
+        let saved = read_analysis(saved.as_deref()).unwrap();
+        assert!(saved.cleared_assignments.contains("next"));
+        assert!(!saved.assignments.contains_key("new-match"));
+
+        let new_match = assign(&pool, "m", "new-match", Some("speaker-1".into()), None, Some("Raj")).await.unwrap();
+        assert_eq!(new_match[0].label, "Raj");
+        decorate(&pool, "m", &mut rows).await.unwrap();
+        assert_eq!(rows[1].speaker_text.as_ref().unwrap()[0].kind, SpeakerKind::Unknown);
+        let confirmed = assign(&pool, "m", "next", Some("speaker-1".into()), None, None).await.unwrap();
+        assert_eq!(confirmed[0].label, "Raj");
+        let (_, _, saved) = meeting(&pool, "m").await.unwrap();
+        assert!(!read_analysis(saved.as_deref()).unwrap().cleared_assignments.contains("next"));
     }
 
     #[tokio::test]
