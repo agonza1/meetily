@@ -168,7 +168,7 @@ export default function RecordingCompanionPage() {
               </Button>
             )}
             {active && endOffer && (
-              <CallEndPrompt busy={snapshot.busy} respond={save => send({ type: 'native-end', recordingId: endOffer, save })} />
+              <CallEndPrompt seconds={endOffer.seconds} busy={snapshot.busy} respond={save => send({ type: 'native-end', recordingId: endOffer.recordingId, save })} />
             )}
             {deliveryError && (
               <div role="alert" className="flex items-start gap-1.5 text-xs text-red-700">

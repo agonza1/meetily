@@ -746,10 +746,8 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     // Create new recording manager
     let mut manager = RecordingManager::new();
     if let Some(family) = automatic_call_family {
-        let _ = manager
-            .get_state()
-            .automatic_call_owner
-            .set((family, uuid::Uuid::new_v4()));
+        *manager.get_state().automatic_call_owner.lock().unwrap() =
+            Some((family, uuid::Uuid::new_v4()));
     }
 
     // Always ensure a meeting name is set so incremental saver initializes
@@ -956,24 +954,13 @@ pub(crate) async fn stop_recording_with_id<R: Runtime>(
     args: RecordingArgs,
     recording_id: uuid::Uuid,
 ) -> Result<StopOutcome, String> {
-    let session = RECORDING_MANAGER.lock().unwrap().as_ref().and_then(|manager| {
-        let state = manager.get_state();
-        state
-            .automatic_call_owner
-            .get()
-            .filter(|(_, id)| *id == recording_id)
-            .map(|_| state.clone())
-    });
-    let Some(session) = session else {
-        return Ok(StopOutcome::NotActive);
-    };
-    stop_recording_for_session(app, args, Some(&session)).await
+    stop_recording_for_session(app, args, Some(recording_id)).await
 }
 
 async fn stop_recording_for_session<R: Runtime>(
     app: AppHandle<R>,
     _args: RecordingArgs,
-    expected_session: Option<&Arc<super::RecordingState>>,
+    expected_recording_id: Option<uuid::Uuid>,
 ) -> Result<StopOutcome, String> {
     let (manager_for_cleanup, _stopping_guard) = {
         let mut manager = RECORDING_MANAGER.lock().unwrap();
@@ -981,11 +968,14 @@ async fn stop_recording_for_session<R: Runtime>(
             &mut manager,
             &IS_RECORDING_STOPPING,
             IS_RECORDING.load(Ordering::SeqCst),
-            |m| expected_session.map_or(true, |s| Arc::ptr_eq(m.get_state(), s)),
+            |m| expected_recording_id.map_or(true, |expected| {
+                m.get_state().automatic_call_owner.lock().unwrap()
+                    .is_some_and(|(_, id)| id == expected)
+            }),
         )?;
         // Manual idle Stop still cancels pending Linux startup; stale automatic Stop must not.
         #[cfg(target_os = "linux")]
-        if admission.is_ok() || (expected_session.is_none() && matches!(&admission, Err(StopOutcome::NotActive))) {
+        if admission.is_ok() || (expected_recording_id.is_none() && matches!(&admission, Err(StopOutcome::NotActive))) {
             START_GENERATION.fetch_add(1, Ordering::SeqCst);
             if let Some(cancel) = START_CANCEL.lock().unwrap().as_ref() {
                 cancel.store(true, Ordering::SeqCst);
@@ -1458,6 +1448,8 @@ pub async fn pause_recording<R: Runtime>(app: AppHandle<R>) -> Result<(), String
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
     if let Some(manager) = manager_guard.as_ref() {
         manager.pause_recording().map_err(|e| e.to_string())?;
+        // A manual pause takes over from the detector, even after resuming.
+        *manager.get_state().automatic_call_owner.lock().unwrap() = None;
 
         // Emit pause event to frontend
         app.emit(
@@ -1536,7 +1528,7 @@ pub async fn get_recording_state() -> serde_json::Value {
             "is_active": manager.is_active(),
             "recording_duration": manager.get_recording_duration(),
             "active_duration": manager.get_active_recording_duration(),
-            "automatic_call_owner": manager.get_state().automatic_call_owner.get(),
+            "automatic_call_owner": *manager.get_state().automatic_call_owner.lock().unwrap(),
             "microphone_available": manager.source_open(true),
             "system_available": manager.source_open(false),
             "audio_warning": manager.get_state().get_last_error().map(|error| error.user_message().to_owned()),

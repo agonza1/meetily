@@ -1,4 +1,4 @@
-import type { NativePrefs } from '@/lib/nativeCallDetection';
+import type { CallEndOffer, NativePrefs } from '@/lib/nativeCallDetection';
 
 export const COMPANION_WINDOW = 'recording-panel';
 export const COMPANION_SNAPSHOT = 'recording-companion-snapshot';
@@ -15,7 +15,7 @@ export type CompanionSnapshot = {
   native: NativePrefs;
   nativeStatus: string;
   nativeFamily: number | null;
-  endOffer: string | null;
+  endOffer: CallEndOffer | null;
   message?: string;
   busy: boolean;
 };

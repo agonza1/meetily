@@ -40,7 +40,7 @@ static bool read_processes(Processes& processes) {
 
 static DWORD app_family(const Processes& processes, DWORD pid) {
     const auto original = processes.find(pid);
-    if (original == processes.end()) return 0;
+    if (original == processes.end()) return UINT32_MAX;
     DWORD family = pid;
     const DWORD own = GetCurrentProcessId();
     for (unsigned depth = 0; pid && depth < 64; ++depth) {
@@ -52,7 +52,7 @@ static DWORD app_family(const Processes& processes, DWORD pid) {
         }
         pid = process->second.parent;
     }
-    return family <= INT32_MAX ? family : 0;
+    return family <= INT32_MAX ? family : UINT32_MAX;
 }
 
 static bool read_direction(
@@ -83,16 +83,16 @@ static bool read_direction(
                 FAILED(session->GetState(&state))) return false;
             if (state != AudioSessionStateActive) continue;
 
-            DWORD pid;
+            DWORD pid = 0;
             if (FAILED(session.As(&session_with_pid))) return false;
             const HRESULT identified = session_with_pid->GetProcessId(&pid);
             if (FAILED(identified)) return false;
-            if (identified != S_OK || pid == 0) continue;
+            if (pid == 0 && session_with_pid->IsSystemSoundsSession() == S_OK) continue;
 
-            const DWORD family = app_family(processes, pid);
-            if (!family) continue;
+            const DWORD family = identified == S_OK && pid != 0 ? app_family(processes, pid) : UINT32_MAX;
+            if (!family) continue; // Meetily or one of its helpers
             auto& row = activity[family];
-            row.family = static_cast<std::int32_t>(family);
+            row.family = family == UINT32_MAX ? 0 : static_cast<std::int32_t>(family);
             if (direction == eCapture) row.input = 1;
             else row.output = 1;
         }

@@ -39,7 +39,7 @@ export function NativeCallSettings({ prefs, status, update, openPanel }: {
       <Switch checked={prefs.enabled} onCheckedChange={v => update('enabled', v)} /></label>
     <label className="flex items-center justify-between gap-2">Start after visible countdown
       <Switch disabled={!prefs.enabled} checked={prefs.autoStart} onCheckedChange={v => update('autoStart', v)} /></label>
-    {prefs.autoStart && <p>Meetily asks whether to stop when an automatically recorded call may have ended.</p>}
+    {prefs.autoStart && <p>After 15 seconds without microphone or speaker activity from the call app, Meetily stops and saves the automatic recording unless you choose Keep recording during the countdown.</p>}
     <p role="status">{status}</p>
   </section>;
 }

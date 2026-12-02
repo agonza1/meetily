@@ -1,6 +1,7 @@
 #[repr(C)]
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(crate) struct Activity {
+    // 0 marks active but unattributed streams (not safe as evidence of inactivity).
     pub(crate) family: i32,
     pub(crate) input: u32,
     pub(crate) output: u32,

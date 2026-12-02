@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { NativeCallEnd, NativeSessions, nativeKey, parseNative, type Activity, type NativePrefs } from '@/lib/nativeCallDetection';
+import { MAX_SAMPLE_GAP_MS, NativeCallEnd, NativeSessions, nativeKey, parseNative, type Activity, type CallEndOffer, type NativePrefs } from '@/lib/nativeCallDetection';
 
 import type { AutomaticCallOwner } from '@/services/recordingService';
 
@@ -9,17 +9,19 @@ export function useNativeCalls(
   occupied: boolean,
   owner: AutomaticCallOwner | undefined,
   start: (guard: () => Promise<boolean>, automaticFamily?: number) => void,
+  stop: (recordingId: string) => void,
 ) {
   const tracker = useRef(new NativeSessions());
   const end = useRef(new NativeCallEnd());
-  const [endOffer, setEndOffer] = useState<string | null>(null);
-  const currentEndOffer = useRef<string | null>(null);
-  function showEndOffer(id: string | null) {
-    currentEndOffer.current = id;
-    setEndOffer(id);
+  const [endOffer, setEndOffer] = useState<CallEndOffer | null>(null);
+  const currentEndOffer = useRef<CallEndOffer | null>(null);
+  function showEndOffer(offer: CallEndOffer | null) {
+    if (currentEndOffer.current?.recordingId === offer?.recordingId && currentEndOffer.current?.seconds === offer?.seconds) return;
+    currentEndOffer.current = offer;
+    setEndOffer(offer);
   }
   function dismissEnd(recordingId: string) {
-    if (currentEndOffer.current !== recordingId || latest.current.owner?.[1] !== recordingId) return false;
+    if (!currentConsent().autoStart || currentEndOffer.current?.recordingId !== recordingId || latest.current.owner?.[1] !== recordingId) return false;
     end.current.dismiss(recordingId);
     showEndOffer(null);
     return true;
@@ -27,8 +29,12 @@ export function useNativeCalls(
   const focusEpoch = useRef(0);
   const [offer, setOffer] = useState<ReturnType<NativeSessions['sample']>>(null);
   const [error, setError] = useState('');
-  const latest = useRef({ occupied, start, offer, owner });
-  latest.current = { occupied, start, offer, owner };
+  const latest = useRef({ occupied, start, offer, owner, stop });
+  latest.current = { occupied, start, offer, owner, stop };
+  const currentConsent = () => {
+    try { return parseNative(localStorage.getItem(nativeKey)); }
+    catch { return parseNative(null); }
+  };
   const claim = (family: number, record: boolean, automatic = false) => {
     if (!tracker.current.claim(family)) return;
     setOffer(null);
@@ -54,19 +60,39 @@ export function useNativeCalls(
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     let presented: number | undefined;
+    let endEpoch = 0;
+    const resetEnd = () => {
+      endEpoch++;
+      end.current.unknown();
+      showEndOffer(null);
+    };
     const disarm = () => { focusEpoch.current++; tracker.current.disarm(); };
     window.addEventListener('blur', disarm);
     document.addEventListener('visibilitychange', disarm);
+    window.addEventListener(nativeKey, resetEnd);
     const poll = async () => {
+      const now = performance.now();
+      const sampledOwner = latest.current.owner;
+      const sampledEpoch = endEpoch;
       try {
         const rows = await invoke<Activity[]>('native_call_activity');
         if (!alive) return;
-        const consent = parseNative(localStorage.getItem(nativeKey));
+        const consent = currentConsent();
         const visible = document.hasFocus() && !document.hidden ? latest.current.offer?.family ?? null : null;
-        const now = performance.now();
-        const next = tracker.current.sample(rows, now, consent, latest.current.occupied, visible);
-        if (!consent.enabled) end.current.unknown();
-        showEndOffer(consent.enabled ? end.current.sample(rows, now, latest.current.owner) : null);
+        const next = tracker.current.sample(rows, performance.now(), consent, latest.current.occupied, visible);
+        const owner = latest.current.owner;
+        if (!consent.autoStart || sampledEpoch !== endEpoch || sampledOwner?.[0] !== owner?.[0] ||
+            sampledOwner?.[1] !== owner?.[1] || performance.now() - now > MAX_SAMPLE_GAP_MS) {
+          resetEnd();
+        } else {
+          // Expiry only comes from a new snapshot requested at or after the deadline.
+          const ending = end.current.sample(rows, now, owner);
+          if (ending?.seconds === 0) {
+            end.current.dismiss(ending.recordingId);
+            showEndOffer(null);
+            latest.current.stop(ending.recordingId);
+          } else showEndOffer(ending);
+        }
         setError('');
         setOffer(next);
         if (next && presented !== next.family) {
@@ -77,8 +103,7 @@ export function useNativeCalls(
       } catch (err) {
         if (!alive) return;
         tracker.current.unknown();
-        end.current.unknown();
-        showEndOffer(null);
+        resetEnd();
         setOffer(null);
         setError(String(err));
       }
@@ -89,6 +114,7 @@ export function useNativeCalls(
       alive = false; clearTimeout(timer); disarm();
       window.removeEventListener('blur', disarm);
       document.removeEventListener('visibilitychange', disarm);
+      window.removeEventListener(nativeKey, resetEnd);
     };
   }, [prefs.enabled, prefs.autoStart]);
   const status = !prefs.enabled ? 'Native detection is off.' : error ? `${error} Manual recording remains available.` : offer ?
@@ -96,7 +122,7 @@ export function useNativeCalls(
     occupied ? 'Recording controls own this session.' : 'Waiting for sustained input and output from one external app.';
   return {
     offer: prefs.enabled && !occupied ? offer : null,
-    endOffer: prefs.enabled && endOffer === owner?.[1] ? endOffer : null,
+    endOffer: prefs.autoStart && endOffer?.recordingId === owner?.[1] ? endOffer : null,
     status, claim, dismissEnd,
   };
 }

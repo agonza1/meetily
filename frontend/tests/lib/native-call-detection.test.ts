@@ -61,7 +61,7 @@ test('call end waits for both streams to stop in consecutive snapshots', () => {
   for (let second = 31; second < 46; second++) {
     expect(end.sample([], second * 1000, owner)).toBeNull();
   }
-  expect(end.sample([], 46000, owner)).toBe(owner[1]);
+  expect(end.sample([], 46000, owner)).toEqual({ recordingId: owner[1], seconds: 5 });
   expect(end.sample([mic], 47000, owner)).toBeNull();
 });
 
@@ -76,7 +76,7 @@ test('failed reads and suspended polling reset the call-end grace period', () =>
   for (let second = 57; second < 71; second++) {
     expect(end.sample([], second * 1000, owner)).toBeNull();
   }
-  expect(end.sample([], 71000, owner)).toBe(owner[1]);
+  expect(end.sample([], 71000, owner)).toEqual({ recordingId: owner[1], seconds: 5 });
 });
 
 test('a call that ends during recorder startup still prompts after the grace period', () => {
@@ -84,7 +84,7 @@ test('a call that ends during recorder startup still prompts after the grace per
   for (let second = 0; second < 15; second++) {
     expect(end.sample([], second * 1000, owner)).toBeNull();
   }
-  expect(end.sample([], 15000, owner)).toBe(owner[1]);
+  expect(end.sample([], 15000, owner)).toEqual({ recordingId: owner[1], seconds: 5 });
 });
 
 test('manual recordings do not prompt, and Keep recording only dismisses the current capture', () => {
@@ -92,9 +92,9 @@ test('manual recordings do not prompt, and Keep recording only dismisses the cur
   for (let second = 0; second < 20; second++) expect(end.sample([], second * 1000)).toBeNull();
   end.sample(both, 20000, owner);
   for (let second = 21; second < 36; second++) end.sample([], second * 1000, owner);
-  expect(end.sample([], 36000, owner)).toBe(owner[1]);
+  expect(end.sample([], 36000, owner)).toEqual({ recordingId: owner[1], seconds: 5 });
   end.dismiss('stale-recording');
-  expect(end.sample([], 37000, owner)).toBe(owner[1]);
+  expect(end.sample([], 37000, owner)).toEqual({ recordingId: owner[1], seconds: 4 });
   end.dismiss(owner[1]);
   expect(end.sample(both, 38000, owner)).toBeNull();
   for (let second = 39; second <= 60; second++) expect(end.sample([], second * 1000, owner)).toBeNull();
@@ -102,5 +102,5 @@ test('manual recordings do not prompt, and Keep recording only dismisses the cur
   const next = [10, 'next-automatic-recording'] as const;
   end.sample(both, 62000, next);
   for (let second = 63; second < 78; second++) end.sample([], second * 1000, next);
-  expect(end.sample([], 78000, next)).toBe(next[1]);
+  expect(end.sample([], 78000, next)).toEqual({ recordingId: next[1], seconds: 5 });
 });
