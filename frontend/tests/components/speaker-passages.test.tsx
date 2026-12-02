@@ -25,20 +25,25 @@ test('rendering and export keep renamed speakers and ambiguity groups distinct',
 test('Unknown and manually assigned passages expose a picker without replacing neighboring labels', () => {
   const unknown = { kind: 'unknown', label: 'Unknown', text: 'Sample text' } as const;
   const alex = { kind: 'speaker', speaker_id: 'speaker-1', label: 'Alex', text: 'Sample text', manual: true } as const;
-  const assignment = { names: { 'speaker-1': 'Alex' }, saving: false, assign: () => {} };
+  const names = { 'speaker-1': 'Alex', 'speaker-2': 'Speaker 2' };
+  const assignment = { names: { saved: names, display: names }, saving: false, assign: async () => {}, rename: async () => {} };
   const render = (groups: SpeakerText[]) =>
     renderToStaticMarkup(<SpeakerPassages groups={groups} transcriptId="saved-row" assignment={assignment} />);
 
   expect(render([unknown])).toContain('aria-label="Assign speaker to this transcript row"');
   expect(render([unknown])).toContain('<option value="speaker-1">Alex</option>');
-  expect(render([alex])).toContain('<option value="speaker-1" selected="">Alex</option>');
-  expect(render([alex])).toContain('Automatic');
+  expect(render([unknown])).toContain('>Assign speaker</option>');
+  expect(render([alex])).toContain('aria-label="Rename Alex"');
   const known = { ...alex, manual: false };
   const mixed = render([known, { ...unknown, passage_key: 'range-key' }]);
   expect(mixed.match(/<select /g)).toHaveLength(1);
   expect(mixed).toContain('aria-label="Assign speaker to this passage"');
   expect(mixed).toContain('data-attribution="speaker" data-speaker-id="speaker-1"');
   const saved = render([known, { ...alex, passage_key: 'range-key' }]);
-  expect(saved).toContain('aria-label="Change assigned speaker"');
-  expect(saved).toContain('Automatic');
+  expect(saved.match(/aria-label="Rename Alex"/g)).toHaveLength(2);
+
+  const suggested: SpeakerText = { ...unknown, suggested_speaker_id: 'speaker-2' };
+  expect(render([suggested])).toContain('aria-label="Confirm suggested Speaker 2"');
+  expect(render([suggested])).toContain('data-attribution="unknown"');
+  expect(speakerTranscriptText({ text: suggested.text, speaker_text: [suggested] })).toBe('Unknown: Sample text');
 });

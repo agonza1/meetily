@@ -8,6 +8,7 @@ import { VirtualizedTranscriptView } from '@/components/VirtualizedTranscriptVie
 import { TranscriptButtonGroup } from './TranscriptButtonGroup';
 import { useMemo, useState, useEffect, useRef } from 'react';
 import { SpeakerControls } from './SpeakerControls';
+import type { SpeakerNames } from './SpeakerPassages';
 
 interface TranscriptPanelProps {
   transcripts: Transcript[];
@@ -56,7 +57,7 @@ export function TranscriptPanel({
 }: TranscriptPanelProps) {
   const [editing, setEditing] = useState<TranscriptSegmentData | null>(null);
   const [edits, setEdits] = useState<Record<string, string>>({});
-  const [speakerNames, setSpeakerNames] = useState<Record<string, string>>({});
+  const [speakerNames, setSpeakerNames] = useState<SpeakerNames>();
   const [speakerEdits, setSpeakerEdits] = useState<Record<string, SpeakerText[]>>({});
   const [speakerSaving, setSpeakerSaving] = useState(false);
   const mounted = useRef(true);
@@ -70,14 +71,12 @@ export function TranscriptPanel({
     onTranscriptChange?.();
     await refreshRows();
   }
-  async function assignSpeaker(transcriptId: string, speakerId: string | null, passageKey?: string) {
-    if (!meetingId || speakerSaving) return;
+  async function assignSpeaker(transcriptId: string, speakerId: string | null, passageKey?: string, name?: string) {
+    if (!meetingId || speakerSaving) throw new Error('Another speaker change is still saving.');
     setSpeakerSaving(true);
     try {
-      const groups = await invoke<SpeakerText[]>('speaker_assign', { meetingId, transcriptId, speakerId, passageKey });
+      const groups = await invoke<SpeakerText[]>('speaker_assign', { meetingId, transcriptId, speakerId, passageKey, name });
       if (mounted.current) setSpeakerEdits(current => ({ ...current, [transcriptId]: groups }));
-    } catch (error) {
-      if (mounted.current) toast.error(String(error));
     } finally {
       if (mounted.current) setSpeakerSaving(false);
     }
@@ -130,8 +129,9 @@ export function TranscriptPanel({
       <div className="flex-1 min-h-0 overflow-hidden pb-4">
         <VirtualizedTranscriptView
           segments={convertedSegments}
-          speakerAssignment={meetingId && !isRecording && Object.keys(speakerNames).length ? {
+          speakerAssignment={meetingId && !isRecording && speakerNames && Object.keys(speakerNames.saved).length ? {
             names: speakerNames, saving: speakerSaving, assign: assignSpeaker,
+            rename: (speakerId, name) => invoke('speaker_rename', { meetingId, speakerId, name }),
           } : undefined}
           onEdit={meetingId && !isRecording && !isSummaryGenerating ? setEditing : undefined}
           isRecording={isRecording}

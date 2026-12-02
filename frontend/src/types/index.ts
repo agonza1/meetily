@@ -10,6 +10,7 @@ export interface SpeakerText {
   kind?: 'speaker' | 'overlap' | 'unknown';
   manual?: boolean;
   passage_key?: string;
+  suggested_speaker_id?: string;
   speaker_id?: string;
 }
 
