@@ -815,6 +815,13 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
     let tail_segments = session.automatic_call_owner.get().map(|_| manager.transcript_buffer());
+    // Snapshot recovery fields from this session before publishing the manager.
+    let recovery = session.automatic_call_owner.get().map(|_| {
+        serde_json::json!({
+            "title": manager.get_meeting_name(),
+            "folder_path": manager.get_meeting_folder().map(|path| path.to_string_lossy().into_owned()),
+        })
+    });
 
     // Store the manager globally to keep it alive
     {
@@ -879,6 +886,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     app.emit("recording-started", serde_json::json!({
         "message": "Recording started with custom devices and parallel processing",
         "automatic_call_id": session.automatic_call_owner.get().map(|(_, id)| id),
+        "recovery": recovery,
         "devices": [
             mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
             system_device_name.unwrap_or_else(|| "Default System Audio".to_string())

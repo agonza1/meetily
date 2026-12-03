@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { afterAll, expect, mock, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import type { MeetingMetadata } from '../../src/services/indexedDBService';
+import type { MeetingMetadata, StoredTranscript } from '../../src/services/indexedDBService';
 
 const paths = [
   'next/navigation', '@tauri-apps/api/core', '@tauri-apps/api/event', 'sonner',
@@ -34,6 +34,7 @@ const setCurrentMeeting = () => {};
 const legacyStop = mock(() => {});
 const recover = mock(async (_id: string, _options?: { requireCommit: boolean }) => {});
 const recovery = originals[8][1].indexedDBService as typeof import('../../src/services/indexedDBService').indexedDBService;
+const initializeRecovery = mock(recovery.saveMeetingMetadata.bind(recovery));
 const pinLanguage = mock(async (_id: string) => pinned);
 const detectLanguage = mock(async (_id: string, _texts: string[]) => {});
 const success = mock((_message: string, options: { action: { onClick: () => void } }) => {
@@ -73,10 +74,11 @@ mock.module('../../src/components/Sidebar/SidebarProvider', () => ({ useSidebar:
 mock.module('../../src/hooks/useRecordingStop', () => ({ useRecordingStop: () => ({ handleRecordingStop: legacyStop }) }));
 mock.module('../../src/services/indexedDBService', () => ({ indexedDBService: {
   markMeetingSaved: recover,
-  init: recovery.init.bind(recovery),
-  saveMeetingMetadata: recovery.saveMeetingMetadata.bind(recovery),
+  saveMeetingMetadata: initializeRecovery,
+  saveTranscript: recovery.saveTranscript.bind(recovery),
   getMeetingMetadata: recovery.getMeetingMetadata.bind(recovery),
   updateMeetingFolder: recovery.updateMeetingFolder.bind(recovery),
+  saveNativeStopFolder: recovery.saveNativeStopFolder.bind(recovery),
 } }));
 mock.module('../../src/lib/summary-language-preferences', () => ({ applyPinnedSummaryLanguageToMeeting: pinLanguage, detectAndCacheSummaryLanguage: detectLanguage }));
 mock.module('../../src/hooks/usePaginatedTranscripts', () => ({ usePaginatedTranscripts: () => {
@@ -89,7 +91,7 @@ mock.module('../../src/app/meeting-details/page-content', () => ({
 }));
 
 const { RecordingPostProcessingProvider } = await import('../../src/contexts/RecordingPostProcessingProvider');
-const { TranscriptProvider } = await import('../../src/contexts/TranscriptContext');
+const { TranscriptProvider, useTranscripts } = await import('../../src/contexts/TranscriptContext');
 const { default: MeetingDetails } = await import('../../src/app/meeting-details/page');
 
 for (const scenario of ['on', 'off', 'newer recording'] as const) {
@@ -147,6 +149,7 @@ for (const scenario of ['on', 'off', 'newer recording'] as const) {
 
 function recoveryDatabase(...initial: MeetingMetadata[]) {
   const rows = new Map(initial.map(row => [row.meetingId, structuredClone(row)]));
+  const cachedTranscripts: StoredTranscript[] = [];
   const transactions: (() => void)[] = [];
   let holdNextWrite = false;
   let finishWrite: ((commit: boolean) => void) | undefined;
@@ -162,6 +165,7 @@ function recoveryDatabase(...initial: MeetingMetadata[]) {
     transaction(_stores: string[], mode: IDBTransactionMode) {
       const requests: (() => void)[] = [];
       const staged = new Map<string, MeetingMetadata>();
+      const stagedTranscripts: StoredTranscript[] = [];
       const hold = mode === 'readwrite' && holdNextWrite;
       if (hold) holdNextWrite = false;
       const request = <T,>(operation: () => T) => {
@@ -175,7 +179,13 @@ function recoveryDatabase(...initial: MeetingMetadata[]) {
       const tx = {
         oncomplete: () => {},
         onabort: () => {},
-        objectStore: () => ({
+        objectStore: (name: string) => name === 'transcripts' ? {
+          add: (row: StoredTranscript) => request(() => stagedTranscripts.push(structuredClone(row))),
+          index: () => ({
+            count: (id: string) => request(() => cachedTranscripts.filter(row => row.meetingId === id).length),
+            getAll: (id: string) => request(() => structuredClone(cachedTranscripts.filter(row => row.meetingId === id))),
+          }),
+        } : ({
           get: (id: string) => {
             if (failNextRead) {
               failNextRead = false;
@@ -194,18 +204,25 @@ function recoveryDatabase(...initial: MeetingMetadata[]) {
       // A get success handler can queue a put within its transaction, ahead of
       // other writers. A new transaction would queue behind those writers.
       transactions.push(() => {
-        for (const run of requests) run();
         const finish = (commit: boolean) => {
           if (commit) {
             for (const [id, row] of staged) rows.set(id, row);
+            cachedTranscripts.push(...stagedTranscripts);
             tx.oncomplete();
           } else {
             tx.onabort();
           }
           advance();
         };
-        if (hold) finishWrite = finish;
-        else finish(true);
+        const pump = () => {
+          const run = requests.shift();
+          if (run) {
+            run();
+            queueMicrotask(pump); // Let the service's transcript-write continuation enqueue its next request.
+          } else if (hold) finishWrite = finish;
+          else finish(true);
+        };
+        pump();
       });
       if (transactions.length === 1) queueMicrotask(runNext);
       return tx;
@@ -222,6 +239,89 @@ function recoveryDatabase(...initial: MeetingMetadata[]) {
     },
   };
 }
+
+test('failed native stop preserves its audio link before delayed recovery initialization', async () => {
+  for (const fn of [invoke, success, failure, legacyStop]) fn.mockClear();
+  receipts = [];
+  loseAck = false;
+  const { recordingId } = receipt;
+  const id = `meeting-${recordingId}`;
+  const folder = '/synthetic/authoritative-stop';
+  const database = recoveryDatabase();
+  const previousDB = Reflect.get(recovery, 'db');
+  Reflect.set(recovery, 'db', database.db);
+  recover.mockImplementation(recovery.markMeetingSaved.bind(recovery));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  initializeRecovery.mockImplementation(async metadata => {
+    if (metadata.meetingId === id) await gate;
+    await recovery.saveMeetingMetadata(metadata);
+  });
+  let title: string | undefined;
+  function CurrentTitle() { title = useTranscripts().meetingTitle; return null; }
+  const win = new EventTarget();
+  const globals = Object.getOwnPropertyDescriptors(globalThis);
+  for (const [key, value] of Object.entries({
+    window: win, document: Object.assign(new EventTarget(), { hidden: false }), sessionStorage: { setItem: () => {} },
+  })) Object.defineProperty(globalThis, key, { configurable: true, value });
+  const emit = (event: string, payload: unknown) => listeners.get(event)!({ payload });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(<TranscriptProvider><RecordingPostProcessingProvider><CurrentTitle /></RecordingPostProcessingProvider></TranscriptProvider>);
+    });
+    lookupRecordingName = () => 'Synthetic stopped title';
+    await act(async () => {
+      emit('recording-started', { automatic_call_id: recordingId, recovery: { title: 'Synthetic stopped title', folder_path: '/synthetic/start' } });
+    });
+    const segment = { text: 'Synthetic cached segment', sequence_id: 1, timestamp: '2026-01-01T00:00:00Z', audio_start_time: 0, audio_end_time: 1 };
+    await act(async () => { emit('transcript-update', segment); });
+    expect(await recovery.getTranscripts(id)).toEqual([expect.objectContaining(segment)]);
+    expect(database.rows.has(id)).toBe(false);
+
+    receipts = [{ recordingId, meetingId: null }];
+    await act(async () => {
+      emit('native-call-end-completed', null);
+      emit('recording-stopped', { message: 'Recording stopped', saved_natively: true, automatic_call_id: recordingId,
+        folder_path: folder, meeting_name: 'Synthetic stopped title' });
+    });
+    expect(receipts).toEqual([]);
+    expect(database.rows.get(id)).toMatchObject({ folderPath: folder, savedToSQLite: false, transcriptCount: 1 });
+
+    // The current-manager IPC now describes a newer recording; neither lookup belongs to the old ID.
+    lookupRecordingName = () => 'Synthetic newer title';
+    await act(async () => {
+      emit('recording-started', { automatic_call_id: 'newer', recovery: { title: 'Synthetic newer title', folder_path: '/synthetic/current' } });
+    });
+    const newer = database.rows.get('meeting-newer');
+    expect(newer).toMatchObject({ title: 'Synthetic newer title', folderPath: '/synthetic/current', savedToSQLite: false });
+    await act(async () => { release(); win.dispatchEvent(new Event('focus')); });
+    expect(await recovery.getAllMeetings()).toContainEqual(expect.objectContaining({
+      meetingId: id, title: 'Synthetic stopped title', folderPath: folder, transcriptCount: 1, savedToSQLite: false,
+    }));
+    expect(database.rows.get('meeting-newer')).toEqual(newer);
+    expect(await recovery.getTranscripts('meeting-newer')).toEqual([]);
+    expect(await recovery.getTranscripts(id)).toEqual([expect.objectContaining(segment)]);
+    expect(title).toBe('Synthetic newer title');
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === 'acknowledge_native_call_end')).toEqual([
+      ['acknowledge_native_call_end', { recordingId }],
+    ]);
+    expect(invoke.mock.calls.some(([cmd]) => ['get_recording_meeting_name', 'get_meeting_folder_path'].includes(cmd))).toBe(false);
+    expect(failure).toHaveBeenCalledTimes(1);
+    expect(success).not.toHaveBeenCalled();
+    expect(legacyStop).not.toHaveBeenCalled();
+  } finally {
+    if (renderer) await act(async () => { renderer!.unmount(); });
+    initializeRecovery.mockImplementation(recovery.saveMeetingMetadata.bind(recovery));
+    lookupRecordingName = () => 'Synthetic current recording';
+    recover.mockImplementation(async () => {});
+    Reflect.set(recovery, 'db', previousDB);
+    for (const key of ['window', 'document', 'sessionStorage']) {
+      if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
 
 test('native completion retains the receipt until its recovery marker commits', async () => {
   for (const fn of [invoke, push, refetch, success, failure, pinLanguage, detectLanguage]) fn.mockClear();
@@ -307,7 +407,8 @@ for (const order of ['delayed start', 'completion before start', 'initialized fi
     receipts = [];
     active = false;
     pinned = 'en';
-    loseAck = false;
+    const retryAck = order === 'delayed start';
+    loseAck = retryAck;
     const saved = order !== 'failed save during delayed start';
     const completion = { ...receipt, meetingId: saved ? receipt.meetingId : null };
     const id = `meeting-${receipt.recordingId}`;
@@ -319,9 +420,12 @@ for (const order of ['delayed start', 'completion before start', 'initialized fi
     const previousDB = Reflect.get(recovery, 'db');
     Reflect.set(recovery, 'db', database.db);
     recover.mockImplementation(recovery.markMeetingSaved.bind(recovery));
-    let finishLookup!: (name: string) => void;
-    const name = new Promise<string>(resolve => { finishLookup = resolve; });
-    lookupRecordingName = () => name;
+    let finishInitialization!: () => void;
+    const gate = new Promise<void>(resolve => { finishInitialization = resolve; });
+    initializeRecovery.mockImplementation(async metadata => {
+      if (metadata.meetingId === id) await gate;
+      await recovery.saveMeetingMetadata(metadata);
+    });
     const win = new EventTarget();
     const doc = Object.assign(new EventTarget(), { hidden: true });
     const sessionStorage = { setItem: mock(() => {}) };
@@ -329,7 +433,10 @@ for (const order of ['delayed start', 'completion before start', 'initialized fi
     for (const [key, value] of Object.entries({ window: win, document: doc, sessionStorage })) {
       Object.defineProperty(globalThis, key, { configurable: true, value });
     }
-    const start = () => listeners.get('recording-started')!({ payload: { automatic_call_id: receipt.recordingId } });
+    const start = () => listeners.get('recording-started')!({ payload: {
+      automatic_call_id: receipt.recordingId,
+      recovery: { title: 'Synthetic delayed title', folder_path: saved ? '/synthetic/start' : null },
+    } });
     const acknowledgments = () => invoke.mock.calls.filter(([cmd]) => cmd === 'acknowledge_native_call_end');
     let renderer: ReactTestRenderer | undefined;
     try {
@@ -339,42 +446,56 @@ for (const order of ['delayed start', 'completion before start', 'initialized fi
       if (order !== 'completion before start') {
         await act(async () => { start(); });
         expect(sessionStorage.setItem).toHaveBeenCalledWith('indexeddb_current_meeting_id', id);
-        expect(invoke).toHaveBeenCalledWith('get_recording_meeting_name');
       }
-      if (order === 'initialized first') await act(async () => { finishLookup('Synthetic delayed title'); });
+      if (order === 'initialized first') await act(async () => { finishInitialization(); });
       const initialized = database.rows.get(id);
       if (order === 'initialized first') expect(initialized).toMatchObject({ savedToSQLite: false });
       else expect(initialized).toBeUndefined();
       receipts = [completion];
-      await act(async () => { listeners.get('native-call-end-completed')!(); });
+      await act(async () => {
+        listeners.get('native-call-end-completed')!();
+        if (!saved) listeners.get('recording-stopped')!({ payload: {
+          automatic_call_id: receipt.recordingId, saved_natively: true, folder_path: null,
+        } });
+      });
       expect(acknowledgments()).toEqual([]);
       doc.hidden = false;
       await act(async () => { doc.dispatchEvent(new Event('visibilitychange')); });
-      expect(receipts).toEqual([]);
+      expect(receipts).toEqual(retryAck ? [completion] : []);
       expect(acknowledgments()).toEqual([['acknowledge_native_call_end', { recordingId: receipt.recordingId }]]);
 
+      if (retryAck) {
+        expect(database.rows.get(id)).toMatchObject({ savedToSQLite: true });
+        await act(async () => { listeners.get('recording-stopped')!({ payload: {
+          automatic_call_id: receipt.recordingId, saved_natively: true, folder_path: '/synthetic/stop',
+        } }); });
+      }
+      if (!saved) expect(database.rows.has(id)).toBe(false);
       if (order === 'completion before start') await act(async () => { start(); });
-      if (order !== 'initialized first') await act(async () => { finishLookup('Synthetic delayed title'); });
+      if (order !== 'initialized first') await act(async () => { finishInitialization(); });
       await act(async () => { win.dispatchEvent(new Event('focus')); });
+      expect(receipts).toEqual([]);
       const unsaved = await recovery.getAllMeetings();
       if (saved) {
         expect(unsaved).toEqual([other]);
-        expect(database.rows.get(id)).toMatchObject({ savedToSQLite: true });
+        expect(database.rows.get(id)).toMatchObject({
+          savedToSQLite: true, title: 'Synthetic delayed title', folderPath: retryAck ? '/synthetic/stop' : '/synthetic/start',
+        });
         if (initialized) expect(database.rows.get(id)).toEqual({
           ...initialized, savedToSQLite: true, lastUpdated: expect.any(Number),
         });
       } else {
         expect(unsaved).toEqual([expect.objectContaining({
-          meetingId: id, title: 'Synthetic delayed title', folderPath: '/synthetic/current',
-          transcriptCount: 0, savedToSQLite: false,
+          meetingId: id, title: 'Synthetic delayed title', folderPath: undefined,
+          transcriptCount: 0, savedToSQLite: false, nativeRecording: true,
         }), other]);
       }
-      expect(acknowledgments()).toHaveLength(1);
+      expect(acknowledgments()).toHaveLength(retryAck ? 2 : 1);
       expect(success).toHaveBeenCalledTimes(saved ? 1 : 0);
       expect(failure).toHaveBeenCalledTimes(saved ? 0 : 1);
     } finally {
       if (renderer) await act(async () => { renderer!.unmount(); });
-      lookupRecordingName = () => 'Synthetic current recording';
+      initializeRecovery.mockImplementation(recovery.saveMeetingMetadata.bind(recovery));
       recover.mockImplementation(async () => {});
       Reflect.set(recovery, 'db', previousDB);
       for (const key of ['window', 'document', 'sessionStorage']) {
@@ -406,7 +527,7 @@ test('strict recovery marker rejects init, read and abort failures before commit
     expect(database.rows.size).toBe(0);
     database.holdNextWrite();
     const pending = mark();
-    await Promise.resolve();
+    await act(async () => {});
     expect(database.rows.size).toBe(0);
     database.finishWrite(false);
     await expect(pending).rejects.toThrow('Meeting metadata transaction aborted');
@@ -437,8 +558,8 @@ for (const first of ['stop folder', 'saved marker'] as const) {
     const emit = (event: string, payload: unknown) => listeners.get(event)!({ payload });
     try {
       await act(async () => { renderer = create(<TranscriptProvider>{null}</TranscriptProvider>); });
-      await act(async () => { emit('recording-started', { automatic_call_id: 'current' }); });
-      const other = rows.get('meeting-current')!;
+      await act(async () => { emit('recording-started', {}); });
+      const other = [...rows.values()].find(row => row.meetingId !== stopped.meetingId)!;
       expect(other.folderPath).toBe('/synthetic/current');
 
       const folder = '/synthetic/stopped';
@@ -447,32 +568,59 @@ for (const first of ['stop folder', 'saved marker'] as const) {
       });
       // A native SQLite save failure still records the exact folder for recovery.
       await act(async () => { nativeStop('old-recording', '/synthetic/recoverable'); });
-      expect(await recovery.getAllMeetings()).toContainEqual({ ...stopped, folderPath: '/synthetic/recoverable' });
+      expect(await recovery.getAllMeetings()).toContainEqual({ ...stopped, folderPath: '/synthetic/recoverable',
+        nativeRecording: true, lastUpdated: expect.any(Number) });
       await act(async () => {
         if (first === 'stop folder') nativeStop('old-recording');
-        const marked = recovery.markMeetingSaved(stopped.meetingId);
+        const marked = recovery.markMeetingSaved(stopped.meetingId, { requireCommit: true });
         if (first === 'saved marker') nativeStop('old-recording');
         await marked;
       });
       expect(rows.get(stopped.meetingId)).toEqual({
-        ...stopped, folderPath: folder, savedToSQLite: true, lastUpdated: expect.any(Number),
+        ...stopped, folderPath: folder, nativeRecording: true, savedToSQLite: true, lastUpdated: expect.any(Number),
       });
       expect(await recovery.getAllMeetings()).toEqual([other]);
-      await act(async () => { nativeStop(null); nativeStop('absent'); });
+      await act(async () => { nativeStop(null); nativeStop('absent', ''); });
       await recovery.markMeetingSaved('meeting-absent');
       expect(rows.size).toBe(2);
-      expect(rows.get('meeting-current')).toEqual(other);
+      expect(rows.get(other.meetingId)).toEqual(other);
 
       await act(async () => {
         emit('recording-stopped', { message: 'Recording stopped', saved_natively: false,
           automatic_call_id: null, folder_path: '/synthetic/manual' });
       });
-      expect(rows.get('meeting-current')).toEqual({ ...other, folderPath: '/synthetic/manual' });
+      expect(rows.get(other.meetingId)).toEqual({ ...other, folderPath: '/synthetic/manual' });
     } finally {
       if (renderer) await act(async () => { renderer!.unmount(); });
       Reflect.set(recovery, 'db', previousDB);
       if (session) Object.defineProperty(globalThis, 'sessionStorage', session);
       else Reflect.deleteProperty(globalThis, 'sessionStorage');
     }
+  });
+}
+
+for (const first of ['stop folder', 'saved marker'] as const) {
+  test(`missing recovery row merges both native writes: ${first} first`, async () => {
+    const service = new (recovery.constructor as new () => typeof recovery)();
+    const { db, rows } = recoveryDatabase();
+    Reflect.set(service, 'db', db);
+    const id = 'meeting-missing-native';
+    const folderPath = '/synthetic/stopped';
+    const writes = [
+      () => service.saveNativeStopFolder(id, folderPath),
+      () => service.markMeetingSaved(id, { requireCommit: true }),
+    ];
+    if (first === 'saved marker') writes.reverse();
+    await Promise.all(writes.map(write => write()));
+    expect(rows.get(id)).toMatchObject({ folderPath, savedToSQLite: true });
+    await service.saveMeetingMetadata({
+      meetingId: id, title: 'Synthetic start title', startTime: 1, lastUpdated: 1,
+      transcriptCount: 0, savedToSQLite: false, nativeRecording: true, folderPath: '/synthetic/start',
+    });
+    const initialized = rows.get(id);
+    expect(initialized).toMatchObject({ folderPath, savedToSQLite: true, title: 'Synthetic start title', startTime: 1 });
+    await service.markMeetingSaved(id, { requireCommit: true });
+    expect(rows.get(id)).toEqual(initialized);
+    expect(await service.getAllMeetings()).toEqual([]);
   });
 }

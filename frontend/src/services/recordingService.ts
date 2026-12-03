@@ -24,10 +24,15 @@ export interface RecordingState {
   native_call_stop_completed?: boolean;
 }
 
+interface RecordingStartedPayload {
+  automatic_call_id?: string | null;
+  recovery?: { title: string | null; folder_path: string | null } | null;
+}
+
 export interface RecordingStoppedPayload {
   message: string;
-  folder_path?: string;
-  meeting_name?: string;
+  folder_path?: string | null;
+  meeting_name?: string | null;
   saved_natively?: boolean;
   automatic_call_id?: string | null;
 }
@@ -145,8 +150,8 @@ export class RecordingService {
    * @param callback - Function to call when recording starts
    * @returns Promise that resolves to unlisten function
    */
-  async onRecordingStarted(callback: (automaticCallId?: string) => void): Promise<UnlistenFn> {
-    return listen<{ automatic_call_id?: string }>('recording-started', ({ payload }) => callback(payload.automatic_call_id));
+  async onRecordingStarted(callback: (payload: RecordingStartedPayload) => void): Promise<UnlistenFn> {
+    return listen<RecordingStartedPayload>('recording-started', ({ payload }) => callback(payload));
   }
 
   /**
