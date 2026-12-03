@@ -98,20 +98,13 @@ class IndexedDBService {
   // Meeting operations
 
   /**
-   * Save or update meeting metadata
+   * Initialize recovery metadata without replacing an existing row or saved marker.
    */
   async saveMeetingMetadata(metadata: MeetingMetadata): Promise<void> {
     try {
       if (!this.db) await this.init();
 
-      const transaction = this.db!.transaction(['meetings'], 'readwrite');
-      const store = transaction.objectStore('meetings');
-
-      await new Promise<void>((resolve, reject) => {
-        const request = store.put(metadata);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
+      await this.mutateMeetingMetadata(metadata.meetingId, current => current ? undefined : metadata);
     } catch (error) {
       console.warn('Failed to save meeting metadata to IndexedDB:', error);
       // Fail silently - don't interrupt recording
@@ -169,15 +162,22 @@ class IndexedDBService {
   }
 
   /**
-   * Mark meeting as saved to SQLite. Receipt consumers must also see setup failures.
+   * Mark meeting as saved to SQLite. Native receipts also persist missing markers and see setup failures.
    */
   async markMeetingSaved(meetingId: string, { requireCommit = false } = {}): Promise<void> {
     try {
       if (!this.db) await this.init();
 
       return this.mutateMeetingMetadata(meetingId, meeting => {
-        meeting.savedToSQLite = true;
-        meeting.lastUpdated = Date.now();
+        if (!meeting && !requireCommit) return;
+        if (requireCommit && meeting?.savedToSQLite) return;
+        const now = Date.now();
+        // The recording-started handler may still be waiting for its title.
+        return {
+          ...(meeting ?? { meetingId, title: '', startTime: now, transcriptCount: 0 }),
+          savedToSQLite: true,
+          lastUpdated: now,
+        };
       });
     } catch (error) {
       if (requireCommit) throw error;
@@ -189,15 +189,16 @@ class IndexedDBService {
     try {
       if (!this.db) await this.init();
 
-      await this.mutateMeetingMetadata(meetingId, meeting => {
-        meeting.folderPath = folderPath;
-      });
+      await this.mutateMeetingMetadata(meetingId, meeting => meeting && { ...meeting, folderPath });
     } catch (error) {
       console.warn('Failed to update meeting folder in IndexedDB:', error);
     }
   }
 
-  private mutateMeetingMetadata(meetingId: string, mutate: (meeting: MeetingMetadata) => void): Promise<void> {
+  private mutateMeetingMetadata(
+    meetingId: string,
+    update: (meeting: MeetingMetadata | undefined) => MeetingMetadata | undefined,
+  ): Promise<void> {
     const transaction = this.db!.transaction(['meetings'], 'readwrite');
     const store = transaction.objectStore('meetings');
 
@@ -207,11 +208,8 @@ class IndexedDBService {
       const request = store.get(meetingId);
       request.onsuccess = () => {
         try {
-          const meeting = request.result as MeetingMetadata | undefined;
-          if (meeting) {
-            mutate(meeting);
-            store.put(meeting);
-          }
+          const next = update(request.result);
+          if (next) store.put(next);
         } catch (error) {
           reject(error);
         }

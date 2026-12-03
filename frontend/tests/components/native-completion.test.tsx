@@ -25,6 +25,7 @@ let pinned: string | null;
 let loseAck: boolean;
 let search: URLSearchParams;
 let viewMeeting: () => void;
+let lookupRecordingName: () => string | Promise<string> = () => 'Synthetic current recording';
 const listeners = new Map<string, (event?: { payload: unknown }) => void>();
 const push = mock((_url: string) => {});
 const router = { push };
@@ -47,7 +48,7 @@ const invoke = mock(async (cmd: string, args?: { recordingId: string }) => {
       receipts = receipts.filter(row => row.recordingId !== args?.recordingId);
       return;
     case 'get_recording_state': return { is_recording: active };
-    case 'get_recording_meeting_name': return 'Synthetic current recording';
+    case 'get_recording_meeting_name': return lookupRecordingName();
     case 'get_meeting_folder_path': return '/synthetic/current';
     case 'api_get_meeting': return { transcripts };
     case 'api_get_summary': return { status: 'idle', data: null };
@@ -300,7 +301,91 @@ test('native completion retains the receipt until its recovery marker commits', 
   expect(timers.size).toBe(0);
 });
 
-test('strict recovery marker rejects init and read failures, then commits a missing row as a no-op', async () => {
+for (const order of ['delayed start', 'completion before start', 'initialized first', 'failed save during delayed start'] as const) {
+  test(`native completion with ${order}`, async () => {
+    for (const fn of [invoke, success, failure]) fn.mockClear();
+    receipts = [];
+    active = false;
+    pinned = 'en';
+    loseAck = false;
+    const saved = order !== 'failed save during delayed start';
+    const completion = { ...receipt, meetingId: saved ? receipt.meetingId : null };
+    const id = `meeting-${receipt.recordingId}`;
+    const other: MeetingMetadata = {
+      meetingId: 'meeting-other', title: 'Unrelated recovery',
+      startTime: 1, lastUpdated: 2, transcriptCount: 3, savedToSQLite: false,
+    };
+    const database = recoveryDatabase(other);
+    const previousDB = Reflect.get(recovery, 'db');
+    Reflect.set(recovery, 'db', database.db);
+    recover.mockImplementation(recovery.markMeetingSaved.bind(recovery));
+    let finishLookup!: (name: string) => void;
+    const name = new Promise<string>(resolve => { finishLookup = resolve; });
+    lookupRecordingName = () => name;
+    const win = new EventTarget();
+    const doc = Object.assign(new EventTarget(), { hidden: true });
+    const sessionStorage = { setItem: mock(() => {}) };
+    const globals = Object.getOwnPropertyDescriptors(globalThis);
+    for (const [key, value] of Object.entries({ window: win, document: doc, sessionStorage })) {
+      Object.defineProperty(globalThis, key, { configurable: true, value });
+    }
+    const start = () => listeners.get('recording-started')!({ payload: { automatic_call_id: receipt.recordingId } });
+    const acknowledgments = () => invoke.mock.calls.filter(([cmd]) => cmd === 'acknowledge_native_call_end');
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = create(<TranscriptProvider><RecordingPostProcessingProvider>{null}</RecordingPostProcessingProvider></TranscriptProvider>);
+      });
+      if (order !== 'completion before start') {
+        await act(async () => { start(); });
+        expect(sessionStorage.setItem).toHaveBeenCalledWith('indexeddb_current_meeting_id', id);
+        expect(invoke).toHaveBeenCalledWith('get_recording_meeting_name');
+      }
+      if (order === 'initialized first') await act(async () => { finishLookup('Synthetic delayed title'); });
+      const initialized = database.rows.get(id);
+      if (order === 'initialized first') expect(initialized).toMatchObject({ savedToSQLite: false });
+      else expect(initialized).toBeUndefined();
+      receipts = [completion];
+      await act(async () => { listeners.get('native-call-end-completed')!(); });
+      expect(acknowledgments()).toEqual([]);
+      doc.hidden = false;
+      await act(async () => { doc.dispatchEvent(new Event('visibilitychange')); });
+      expect(receipts).toEqual([]);
+      expect(acknowledgments()).toEqual([['acknowledge_native_call_end', { recordingId: receipt.recordingId }]]);
+
+      if (order === 'completion before start') await act(async () => { start(); });
+      if (order !== 'initialized first') await act(async () => { finishLookup('Synthetic delayed title'); });
+      await act(async () => { win.dispatchEvent(new Event('focus')); });
+      const unsaved = await recovery.getAllMeetings();
+      if (saved) {
+        expect(unsaved).toEqual([other]);
+        expect(database.rows.get(id)).toMatchObject({ savedToSQLite: true });
+        if (initialized) expect(database.rows.get(id)).toEqual({
+          ...initialized, savedToSQLite: true, lastUpdated: expect.any(Number),
+        });
+      } else {
+        expect(unsaved).toEqual([expect.objectContaining({
+          meetingId: id, title: 'Synthetic delayed title', folderPath: '/synthetic/current',
+          transcriptCount: 0, savedToSQLite: false,
+        }), other]);
+      }
+      expect(acknowledgments()).toHaveLength(1);
+      expect(success).toHaveBeenCalledTimes(saved ? 1 : 0);
+      expect(failure).toHaveBeenCalledTimes(saved ? 0 : 1);
+    } finally {
+      if (renderer) await act(async () => { renderer!.unmount(); });
+      lookupRecordingName = () => 'Synthetic current recording';
+      recover.mockImplementation(async () => {});
+      Reflect.set(recovery, 'db', previousDB);
+      for (const key of ['window', 'document', 'sessionStorage']) {
+        if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  });
+}
+
+test('strict recovery marker rejects init, read and abort failures before committing a missing marker', async () => {
   const service = new (recovery.constructor as new () => typeof recovery)();
   const database = recoveryDatabase();
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
@@ -317,8 +402,20 @@ test('strict recovery marker rejects init and read failures, then commits a miss
     failOpen = false;
     database.failNextRead();
     await expect(mark()).rejects.toThrow('Synthetic IndexedDB read failure');
-    await mark();
+    await service.markMeetingSaved('meeting-absent');
     expect(database.rows.size).toBe(0);
+    database.holdNextWrite();
+    const pending = mark();
+    await Promise.resolve();
+    expect(database.rows.size).toBe(0);
+    database.finishWrite(false);
+    await expect(pending).rejects.toThrow('Meeting metadata transaction aborted');
+    expect(database.rows.size).toBe(0);
+    await mark();
+    expect([...database.rows.values()]).toEqual([expect.objectContaining({
+      meetingId: 'meeting-absent', savedToSQLite: true, lastUpdated: expect.any(Number),
+    })]);
+    expect(await service.getAllMeetings()).toEqual([]);
   } finally {
     if (previous) Object.defineProperty(globalThis, 'indexedDB', previous);
     else Reflect.deleteProperty(globalThis, 'indexedDB');
