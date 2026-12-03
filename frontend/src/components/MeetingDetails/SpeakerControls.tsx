@@ -55,18 +55,22 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
   useEffect(() => {
     let disposed = false;
     let revision = 0;
+    let queueRevision = 0;
     const refresh = () => {
       const requestedAt = revision;
       return load().then(value => {
         if (disposed) return;
         setState(value);
-        if (requestedAt === revision) setJob(value.job);
+        // A different meeting's active progress can coexist with this meeting's queued job.
+        const ownQueue = value.job?.meeting_id === meetingId && value.job.stage === 'queued';
+        if (requestedAt === revision || (ownQueue && requestedAt >= queueRevision)) setJob(value.job);
       });
     };
     const subscription = listen<Progress>('speaker-progress', ({ payload }) => {
       if (disposed) return;
       if (payload.stage === 'queued' && payload.meeting_id !== meetingId) return;
       revision++;
+      if (payload.meeting_id === meetingId || !working(payload)) queueRevision = revision;
       if (payload.stage === 'queued' || !working(payload)) {
         if (payload.meeting_id === meetingId && !working(payload)) {
           setCancelling(false);
