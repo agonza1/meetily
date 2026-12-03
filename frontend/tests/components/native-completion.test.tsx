@@ -18,7 +18,7 @@ const meeting = { id: 'saved-meeting', title: 'Synthetic meeting' };
 const transcripts = [{ text: 'Synthetic transcript' }];
 const pagination = { metadata: meeting, transcripts, isLoading: false };
 const receipt = { recordingId: 'old-recording', meetingId: meeting.id };
-let receipts: typeof receipt[];
+let receipts: { recordingId: string; meetingId: string | null }[];
 let autoSummary: boolean;
 let active: boolean;
 let pinned: string | null;
@@ -31,13 +31,14 @@ const router = { push };
 const refetch = mock(async () => {});
 const setCurrentMeeting = () => {};
 const legacyStop = mock(() => {});
-const recover = mock(async (_id: string) => {});
+const recover = mock(async (_id: string, _options?: { requireCommit: boolean }) => {});
 const recovery = originals[8][1].indexedDBService as typeof import('../../src/services/indexedDBService').indexedDBService;
 const pinLanguage = mock(async (_id: string) => pinned);
 const detectLanguage = mock(async (_id: string, _texts: string[]) => {});
 const success = mock((_message: string, options: { action: { onClick: () => void } }) => {
   viewMeeting = options.action.onClick;
 });
+const failure = mock(() => {});
 const invoke = mock(async (cmd: string, args?: { recordingId: string }) => {
   switch (cmd) {
     case 'native_call_end_completions': return [...receipts];
@@ -61,7 +62,7 @@ mock.module('@tauri-apps/api/event', () => ({ ...originals[2][1], listen: async 
   listeners.set(event, callback);
   return () => { listeners.delete(event); };
 } }));
-mock.module('sonner', () => ({ toast: { success } }));
+mock.module('sonner', () => ({ toast: { success, error: failure } }));
 mock.module('../../src/lib/analytics', () => ({ default: { trackPageView: () => {} } }));
 mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({ isAutoSummary: autoSummary }) }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({
@@ -116,7 +117,7 @@ for (const scenario of ['on', 'off', 'newer recording'] as const) {
       await act(async () => { listeners.get('native-call-end-completed')?.(); win.dispatchEvent(new Event('focus')); });
       expect(receipts).toEqual([]);
       expect(success).toHaveBeenCalledTimes(1);
-      expect(recover.mock.calls).toEqual([['meeting-old-recording']]);
+      expect(recover.mock.calls).toEqual([['meeting-old-recording', { requireCommit: true }]]);
       expect(win.sessionStorage.removeItem).not.toHaveBeenCalled();
       expect(legacyStop).not.toHaveBeenCalled();
       expect(pinLanguage.mock.calls).toEqual([[meeting.id]]);
@@ -146,14 +147,22 @@ for (const scenario of ['on', 'off', 'newer recording'] as const) {
 function recoveryDatabase(...initial: MeetingMetadata[]) {
   const rows = new Map(initial.map(row => [row.meetingId, structuredClone(row)]));
   const transactions: (() => void)[] = [];
+  let holdNextWrite = false;
+  let finishWrite: ((commit: boolean) => void) | undefined;
+  let failNextRead = false;
   const runNext = () => {
     transactions[0]();
+  };
+  const advance = () => {
     transactions.shift();
     if (transactions.length) queueMicrotask(runNext);
   };
   const db = {
     transaction(_stores: string[], mode: IDBTransactionMode) {
       const requests: (() => void)[] = [];
+      const staged = new Map<string, MeetingMetadata>();
+      const hold = mode === 'readwrite' && holdNextWrite;
+      if (hold) holdNextWrite = false;
       const request = <T,>(operation: () => T) => {
         const result = { result: undefined as T | undefined, onsuccess: () => {} };
         requests.push(() => {
@@ -164,13 +173,20 @@ function recoveryDatabase(...initial: MeetingMetadata[]) {
       };
       const tx = {
         oncomplete: () => {},
+        onabort: () => {},
         objectStore: () => ({
-          get: (id: string) => request(() => structuredClone(rows.get(id))),
+          get: (id: string) => {
+            if (failNextRead) {
+              failNextRead = false;
+              throw new Error('Synthetic IndexedDB read failure');
+            }
+            return request(() => structuredClone(rows.get(id)));
+          },
           getAll: () => request(() => structuredClone([...rows.values()])),
           put: (row: MeetingMetadata) => {
             if (mode !== 'readwrite') throw new Error('Read-only transaction');
             const snapshot = structuredClone(row);
-            return request(() => rows.set(snapshot.meetingId, snapshot));
+            return request(() => staged.set(snapshot.meetingId, snapshot));
           },
         }),
       };
@@ -178,14 +194,136 @@ function recoveryDatabase(...initial: MeetingMetadata[]) {
       // other writers. A new transaction would queue behind those writers.
       transactions.push(() => {
         for (const run of requests) run();
-        tx.oncomplete();
+        const finish = (commit: boolean) => {
+          if (commit) {
+            for (const [id, row] of staged) rows.set(id, row);
+            tx.oncomplete();
+          } else {
+            tx.onabort();
+          }
+          advance();
+        };
+        if (hold) finishWrite = finish;
+        else finish(true);
       });
       if (transactions.length === 1) queueMicrotask(runNext);
       return tx;
     },
   };
-  return { db, rows };
+  return {
+    db, rows,
+    failNextRead: () => { failNextRead = true; },
+    holdNextWrite: () => { holdNextWrite = true; },
+    finishWrite: (commit: boolean) => {
+      const finish = finishWrite!;
+      finishWrite = undefined;
+      finish(commit);
+    },
+  };
 }
+
+test('native completion retains the receipt until its recovery marker commits', async () => {
+  for (const fn of [invoke, push, refetch, success, failure, pinLanguage, detectLanguage]) fn.mockClear();
+  receipts = [receipt];
+  active = false;
+  pinned = 'en';
+  loseAck = false;
+  const stopped: MeetingMetadata = {
+    meetingId: 'meeting-old-recording', title: 'Synthetic stopped recording',
+    startTime: 1, lastUpdated: 2, transcriptCount: 3, savedToSQLite: false,
+  };
+  const database = recoveryDatabase(stopped);
+  const previousDB = Reflect.get(recovery, 'db');
+  Reflect.set(recovery, 'db', database.db);
+  recover.mockImplementation(recovery.markMeetingSaved.bind(recovery));
+  const timers = new Set<() => void>();
+  const win = Object.assign(new EventTarget(), {
+    setTimeout: (fn: () => void) => { timers.add(fn); return fn; },
+    clearTimeout: (fn: () => void) => { timers.delete(fn); },
+  });
+  const globals = Object.getOwnPropertyDescriptors(globalThis);
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  for (const [key, value] of Object.entries({ window: win, document: doc })) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  let renderer: ReactTestRenderer | undefined;
+  const acknowledgments = () => invoke.mock.calls.filter(([cmd]) => cmd === 'acknowledge_native_call_end');
+  const expectPending = () => {
+    expect(receipts).toEqual([receipt]);
+    expect(acknowledgments()).not.toContainEqual(['acknowledge_native_call_end', { recordingId: receipt.recordingId }]);
+    for (const fn of [success, push, refetch, pinLanguage, detectLanguage]) expect(fn).not.toHaveBeenCalled();
+  };
+  try {
+    database.holdNextWrite();
+    await act(async () => { renderer = create(<RecordingPostProcessingProvider>{null}</RecordingPostProcessingProvider>); });
+    expectPending();
+    await act(async () => { database.finishWrite(false); });
+    expectPending();
+    expect(failure).not.toHaveBeenCalled();
+    expect(await recovery.getAllMeetings()).toEqual([stopped]);
+
+    expect(timers.size).toBe(1);
+    database.holdNextWrite();
+    const failed = { recordingId: 'newer-recording', meetingId: null };
+    receipts.push(failed);
+    await act(async () => { for (const retry of [...timers]) { timers.delete(retry); retry(); } });
+    await act(async () => { database.finishWrite(false); });
+    expect(failure).toHaveBeenCalledTimes(1);
+    expectPending();
+    expect(timers.size).toBe(0);
+
+    database.holdNextWrite();
+    await act(async () => { win.dispatchEvent(new Event('focus')); });
+    expectPending();
+    await act(async () => { database.finishWrite(true); });
+    await act(async () => { win.dispatchEvent(new Event('focus')); });
+    expect(receipts).toEqual([]);
+    expect(acknowledgments()).toEqual([failed, receipt].map(({ recordingId }) => ['acknowledge_native_call_end', { recordingId }]));
+    expect(database.rows.get(stopped.meetingId)).toMatchObject({ savedToSQLite: true });
+    expect(await recovery.getAllMeetings()).toEqual([]);
+    for (const fn of [success, push, refetch, pinLanguage]) expect(fn).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls.some(([cmd]) => ['api_save_transcript', 'api_process_transcript'].includes(cmd))).toBe(false);
+
+    receipts = [{ recordingId: 'pending-at-unmount', meetingId: 'another-saved-meeting' }];
+    database.failNextRead();
+    await act(async () => { listeners.get('native-call-end-completed')?.(); });
+    expect(timers.size).toBe(1);
+  } finally {
+    if (renderer) await act(async () => { renderer!.unmount(); });
+    recover.mockImplementation(async () => {});
+    Reflect.set(recovery, 'db', previousDB);
+    for (const key of ['window', 'document']) {
+      if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+  expect(timers.size).toBe(0);
+});
+
+test('strict recovery marker rejects init and read failures, then commits a missing row as a no-op', async () => {
+  const service = new (recovery.constructor as new () => typeof recovery)();
+  const database = recoveryDatabase();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  let failOpen = true;
+  Object.defineProperty(globalThis, 'indexedDB', { configurable: true, value: { open: () => {
+    if (failOpen) throw new Error('Synthetic IndexedDB init failure');
+    const request = { result: database.db, onsuccess: () => {} };
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  } } });
+  const mark = () => service.markMeetingSaved('meeting-absent', { requireCommit: true });
+  try {
+    await expect(mark()).rejects.toThrow('Synthetic IndexedDB init failure');
+    failOpen = false;
+    database.failNextRead();
+    await expect(mark()).rejects.toThrow('Synthetic IndexedDB read failure');
+    await mark();
+    expect(database.rows.size).toBe(0);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'indexedDB', previous);
+    else Reflect.deleteProperty(globalThis, 'indexedDB');
+  }
+});
 
 for (const first of ['stop folder', 'saved marker'] as const) {
   test(`recovery metadata preserves both updates: ${first} first`, async () => {

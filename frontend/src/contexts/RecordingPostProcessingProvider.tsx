@@ -86,6 +86,8 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
     let unlisten: (() => void) | undefined;
     let draining = false;
     let requested = false;
+    let retryTimer: number | undefined;
+    const retryScheduled = new Set<string>();
     const drain = async () => {
       requested = true;
       if (draining) return;
@@ -99,7 +101,22 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
             if (!awaitingAck.current.has(recordingId)) {
               if (meetingId) {
                 // Only mark this receipt's recovery entry; never clear the current session.
-                await indexedDBService.markMeetingSaved(`meeting-${recordingId}`).catch(console.error);
+                try {
+                  await indexedDBService.markMeetingSaved(`meeting-${recordingId}`, { requireCommit: true });
+                  retryScheduled.delete(recordingId);
+                } catch (error) {
+                  console.error('Could not reconcile native recording recovery marker:', error);
+                  if (!disposed && !retryScheduled.has(recordingId)) {
+                    // One delayed retry per receipt; persistent failures wait for foreground/events.
+                    retryScheduled.add(recordingId);
+                    retryTimer ??= window.setTimeout(() => {
+                      retryTimer = undefined;
+                      void drain();
+                    }, 1000);
+                  }
+                  continue;
+                }
+                if (disposed || document.hidden) return;
                 try {
                   if (!(await applyPinnedSummaryLanguageToMeeting(meetingId))) {
                     const meeting = await storageService.getMeeting(meetingId);
@@ -154,6 +171,7 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
     document.addEventListener('visibilitychange', drain);
     return () => {
       disposed = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
       unlisten?.();
       window.removeEventListener('focus', drain);
       document.removeEventListener('visibilitychange', drain);

@@ -49,7 +49,7 @@ class IndexedDBService {
       return Promise.resolve();
     }
 
-    this.initPromise = new Promise((resolve, reject) => {
+    this.initPromise = new Promise<void>((resolve, reject) => {
       try {
         const request = indexedDB.open(this.DB_NAME, this.DB_VERSION);
 
@@ -87,6 +87,9 @@ class IndexedDBService {
         console.error('Exception during IndexedDB initialization:', error);
         reject(error);
       }
+    }).catch(error => {
+      this.initPromise = null;
+      throw error;
     });
 
     return this.initPromise;
@@ -166,9 +169,9 @@ class IndexedDBService {
   }
 
   /**
-   * Mark meeting as saved to SQLite
+   * Mark meeting as saved to SQLite. Receipt consumers must also see setup failures.
    */
-  async markMeetingSaved(meetingId: string): Promise<void> {
+  async markMeetingSaved(meetingId: string, { requireCommit = false } = {}): Promise<void> {
     try {
       if (!this.db) await this.init();
 
@@ -177,6 +180,7 @@ class IndexedDBService {
         meeting.lastUpdated = Date.now();
       });
     } catch (error) {
+      if (requireCommit) throw error;
       console.warn('Failed to mark meeting as saved:', error);
     }
   }
@@ -202,10 +206,14 @@ class IndexedDBService {
       transaction.onabort = () => reject(transaction.error ?? new Error('Meeting metadata transaction aborted'));
       const request = store.get(meetingId);
       request.onsuccess = () => {
-        const meeting = request.result as MeetingMetadata | undefined;
-        if (meeting) {
-          mutate(meeting);
-          store.put(meeting);
+        try {
+          const meeting = request.result as MeetingMetadata | undefined;
+          if (meeting) {
+            mutate(meeting);
+            store.put(meeting);
+          }
+        } catch (error) {
+          reject(error);
         }
       };
     });
