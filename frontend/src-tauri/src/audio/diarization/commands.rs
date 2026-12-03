@@ -45,6 +45,7 @@ struct AutomaticQueue {
     recent: VecDeque<SavedResult>,
     draining: bool,
     opt_out_epoch: u64,
+    admission_revision: u64,
 }
 
 impl AutomaticQueue {
@@ -58,6 +59,7 @@ impl AutomaticQueue {
         if self.recent.len() == MAX_RECENT { self.recent.pop_front(); }
         self.recent.push_back(saved.clone());
         self.pending.push_back(saved);
+        self.admission_revision = self.admission_revision.wrapping_add(1);
         true
     }
 }
@@ -340,20 +342,36 @@ pub(crate) fn after_save<R: Runtime>(app: AppHandle<R>, meeting_id: String) {
     let epoch = AUTOMATIC_QUEUE.lock().unwrap().opt_out_epoch;
     tauri::async_runtime::spawn(async move {
         let Some(state) = app.try_state::<AppState>() else { return; };
-        let candidate = automatic_candidate(state.db_manager.pool(), &meeting_id, true).await;
-        let saved = match candidate {
-            Ok(Some(saved)) => saved,
-            Ok(None) => return,
-            Err(error) => { log::warn!("Could not check automatic speaker eligibility: {error}"); return; }
-        };
-        let launch = {
-            let mut queue = AUTOMATIC_QUEUE.lock().unwrap();
-            if queue.opt_out_epoch != epoch || !queue.enqueue(saved) { return; }
-            !std::mem::replace(&mut queue.draining, true)
-        };
+        let pool = state.db_manager.pool();
+        let Some(launch) = admit_automatic(epoch, || automatic_candidate(pool, &meeting_id, true)).await else { return; };
         let _ = app.emit("speaker-progress", status(&meeting_id, "queued"));
-        if launch { drain_automatic(&app, state.db_manager.pool()).await; }
+        if launch { drain_automatic(&app, pool).await; }
     });
+}
+
+async fn admit_automatic<F>(
+    epoch: u64, mut lookup: impl FnMut() -> F,
+) -> Option<bool>
+where
+    F: std::future::Future<Output = Result<Option<SavedResult>>>,
+{
+    let mut revision = AUTOMATIC_QUEUE.lock().unwrap().admission_revision;
+    loop {
+        let saved = match lookup().await {
+            Ok(saved) => saved?,
+            Err(error) => { log::warn!("Could not check automatic speaker eligibility: {error}"); return None; }
+        };
+        let mut queue = AUTOMATIC_QUEUE.lock().unwrap();
+        if queue.opt_out_epoch != epoch { return None; }
+        // A lookup may have read an older transcript than a callback that
+        // already enqueued. Read SQLite again before replacing any pending job.
+        if queue.admission_revision != revision {
+            revision = queue.admission_revision;
+            continue;
+        }
+        if !queue.enqueue(saved) { return None; }
+        return Some(!std::mem::replace(&mut queue.draining, true));
+    }
 }
 
 #[tauri::command]
@@ -1031,6 +1049,55 @@ mod tests {
         assert_eq!(seen(&cancelled, "cancelled"), 1);
         assert_eq!(seen(&opted_out, "skipped"), 1);
         for id in [&off, &missing, &empty, &no_audio] { assert_eq!(seen(id, "queued"), 0); }
+
+        // A retranscription can commit and enqueue while the older callback
+        // still holds its lookup result. Keep both callbacks ahead of the drain.
+        let replacement = "replacement-race";
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at, folder_path, speaker_audio_clock) VALUES (?, 'Test', 'now', 'now', ?, 'batch')")
+            .bind(replacement).bind(folder()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES ('race-a', ?, 'Original', 'now')")
+            .bind(replacement).execute(pool).await.unwrap();
+
+        let busy = recording_starting();
+        let epoch = AUTOMATIC_QUEUE.lock().unwrap().opt_out_epoch;
+        let read = tokio::sync::Notify::new();
+        let resume = tokio::sync::Notify::new();
+        let first = std::cell::Cell::new(true);
+        let stale = admit_automatic(epoch, || async {
+            let saved = automatic_candidate(pool, replacement, true).await?;
+            if first.replace(false) {
+                assert_eq!(saved.as_ref().unwrap().row, "race-a");
+                read.notify_one();
+                resume.notified().await;
+            }
+            Ok(saved)
+        });
+        tokio::pin!(stale);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = read.notified() => {},
+                _ = &mut stale => panic!("older lookup did not pause before admission"),
+            }
+        }).await.unwrap();
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM transcripts WHERE meeting_id = ?").bind(replacement).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES ('race-b', ?, 'Replacement', 'now')")
+            .bind(replacement).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let lookup = || automatic_candidate(pool, replacement, true);
+        assert_eq!(admit_automatic(epoch, lookup).await, Some(true));
+        resume.notify_one();
+        assert_eq!(stale.await, None);
+        assert_eq!(AUTOMATIC_QUEUE.lock().unwrap().pending.front().unwrap().row, "race-b");
+        assert_eq!(seen(replacement, "preparing"), 0);
+
+        drop(busy);
+        tokio::time::timeout(Duration::from_secs(10), drain_automatic(handle, pool)).await.unwrap();
+        assert_eq!(seen(replacement, "preparing"), 1);
+        assert_eq!(seen(replacement, "failed"), 1); // The fixture pack fails verification.
+        assert_eq!(seen(replacement, "skipped"), 0);
+        assert_eq!(admit_automatic(epoch, lookup).await, None);
     }
 
     #[tokio::test]
