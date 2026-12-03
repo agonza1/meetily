@@ -16,6 +16,11 @@ pub(crate) async fn acquire_engine_lifecycle_lock() -> OwnedMutexGuard<()> {
     ENGINE_LIFECYCLE_LOCK.clone().lock_owned().await
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn try_acquire_engine_lifecycle_lock() -> Option<OwnedMutexGuard<()>> {
+    ENGINE_LIFECYCLE_LOCK.clone().try_lock_owned().ok()
+}
+
 /// Unload the transcription engine after a batch job (import or retranscription).
 /// Skips unloading if a live recording is currently in progress, since recording
 /// uses the same global engine instances.

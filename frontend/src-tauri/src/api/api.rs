@@ -1043,6 +1043,8 @@ pub async fn api_save_transcript<R: Runtime>(
     };
     match saved {
         Ok(meeting_id) => {
+            // Native hang-up commits here before the stop guard releases. The
+            // speaker queue owns that wait, not the WebView completion receipt.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if analyze_after_stop { crate::audio::diarization::after_save(app, meeting_id.clone()); }
             log_info!(

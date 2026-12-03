@@ -97,7 +97,7 @@ pub enum StopOutcome {
 
 // Only the admitted owner clears the flag, including on error or task cancellation.
 #[derive(Debug)]
-struct StoppingGuard<'a>(&'a AtomicBool);
+pub(super) struct StoppingGuard<'a>(&'a AtomicBool);
 impl Drop for StoppingGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
@@ -123,6 +123,11 @@ fn take_for_stop<'a, T>(
     }
     let manager = manager.take().ok_or("Active recording has no recording manager")?;
     Ok(Ok((manager, guard)))
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(super) fn test_stop_guard() -> StoppingGuard<'static> {
+    take_for_stop(&mut Some(()), &IS_RECORDING_STOPPING, true, |_| true).unwrap().unwrap().1
 }
 
 /// Shared start-path finalize. Both start commands MUST call this so a new
@@ -446,7 +451,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     #[cfg(target_os = "linux")]
     let start_generation = START_GENERATION.load(Ordering::SeqCst);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    super::diarization::yield_to_transcription();
+    let _speaker_priority = super::diarization::recording_starting();
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
     #[cfg(target_os = "linux")]
     if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
@@ -690,7 +695,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     #[cfg(target_os = "linux")]
     let start_generation = START_GENERATION.load(Ordering::SeqCst);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    super::diarization::yield_to_transcription();
+    let _speaker_priority = super::diarization::recording_starting();
     let engine_lifecycle_guard = super::common::acquire_engine_lifecycle_lock().await;
     #[cfg(target_os = "linux")]
     if START_GENERATION.load(Ordering::SeqCst) != start_generation { return Err("Recording startup cancelled".into()); }
@@ -1320,18 +1325,9 @@ async fn stop_recording_for_session<R: Runtime>(
         } else {
             super::recording_saver::live_save_payload(drained_segments.unwrap_or_default())
         };
-        match crate::api::api::api_save_transcript(
-            app.clone(), app.state(), name.clone().unwrap_or_else(|| "New Meeting".into()),
-            transcripts, folder.as_ref().map(|path| path.to_string_lossy().into_owned()),
-            None, Some(crate::database::repositories::transcript::FolderTranscriptMode::PatchLive),
-            mlx_final_receipt,
-        ).await {
-            Ok(result) => result["meeting_id"].as_str().map(str::to_owned),
-            Err(_) => {
-                warn!("Could not save automatically stopped meeting to SQLite");
-                None
-            }
-        }
+        save_detected_stop_transcript(
+            &app, name.clone(), folder.as_deref(), transcripts, mlx_final_receipt,
+        ).await
     } else {
         None
     };
@@ -1586,6 +1582,27 @@ pub async fn is_recording() -> bool {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) fn recording_or_stopping() -> bool {
     IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
+}
+
+pub(super) async fn save_detected_stop_transcript<R: Runtime>(
+    app: &AppHandle<R>,
+    name: Option<String>,
+    folder: Option<&std::path::Path>,
+    transcripts: Vec<serde_json::Value>,
+    mlx_final_receipt: Option<uuid::Uuid>,
+) -> Option<String> {
+    match crate::api::api::api_save_transcript(
+        app.clone(), app.state(), name.unwrap_or_else(|| "New Meeting".into()),
+        transcripts, folder.map(|path| path.to_string_lossy().into_owned()),
+        None, Some(crate::database::repositories::transcript::FolderTranscriptMode::PatchLive),
+        mlx_final_receipt,
+    ).await {
+        Ok(result) => result["meeting_id"].as_str().map(str::to_owned),
+        Err(_) => {
+            warn!("Could not save automatically stopped meeting to SQLite");
+            None
+        }
+    }
 }
 
 /// Get recording statistics

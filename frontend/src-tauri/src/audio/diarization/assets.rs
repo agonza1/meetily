@@ -30,6 +30,14 @@ pub(super) fn looks_installed(dir: &Path) -> bool {
     })
 }
 
+#[cfg(test)]
+pub(super) fn write_size_only_fixture(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for &(name, size, _) in std::iter::once(&HELPER).chain(MODELS) {
+        std::fs::File::create(dir.join(name)).unwrap().set_len(size).unwrap();
+    }
+}
+
 fn matches_hash(hash: Hash, expected: &str) -> bool {
     hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>() == expected
 }

@@ -4,7 +4,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool};
-use std::{collections::{BTreeMap, BTreeSet}, os::unix::fs::MetadataExt, path::{Path, PathBuf}, sync::Mutex, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, os::unix::fs::MetadataExt, path::{Path, PathBuf}, sync::Mutex, time::Duration};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +28,56 @@ struct Job {
 
 static ACTIVE: Mutex<Option<Job>> = Mutex::new(None);
 static LAST: Mutex<Option<Progress>> = Mutex::new(None);
+const MAX_PENDING: usize = 32;
+const MAX_RECENT: usize = 128;
+
+#[derive(Clone, PartialEq, Eq)]
+struct SavedResult {
+    id: String,
+    row: String,
+    audio: AudioIdentity,
+    clock: AudioClock,
+}
+
+#[derive(Default)]
+struct AutomaticQueue {
+    pending: VecDeque<SavedResult>,
+    recent: VecDeque<SavedResult>,
+    draining: bool,
+    opt_out_epoch: u64,
+}
+
+impl AutomaticQueue {
+    fn enqueue(&mut self, saved: SavedResult) -> bool {
+        if self.recent.contains(&saved) { return false; }
+        self.pending.retain(|item| item.id != saved.id);
+        if self.pending.len() == MAX_PENDING {
+            log::warn!("Local speaker queue is full; analysis is still available manually");
+            return false;
+        }
+        if self.recent.len() == MAX_RECENT { self.recent.pop_front(); }
+        self.recent.push_back(saved.clone());
+        self.pending.push_back(saved);
+        true
+    }
+}
+
+static AUTOMATIC_QUEUE: std::sync::LazyLock<Mutex<AutomaticQueue>> =
+    std::sync::LazyLock::new(|| Mutex::new(AutomaticQueue::default()));
+static PREFERENCES_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Count recording starts before they wait for the engine lock. Otherwise a
+// start could yield to speakers just before a pending speaker job takes over.
+static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) struct RecordingStart;
+impl Drop for RecordingStart {
+    fn drop(&mut self) { STARTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); }
+}
+
+pub(crate) fn recording_starting() -> RecordingStart {
+    STARTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    yield_to_transcription();
+    RecordingStart
+}
 struct JobGuard;
 impl Drop for JobGuard {
     fn drop(&mut self) { ACTIVE.lock().unwrap().take(); }
@@ -68,6 +118,19 @@ struct Analysis {
     passage_assignments: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     stream: Option<SpeechStream>,
+    #[serde(default)]
+    clock: Option<AudioClock>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum AudioClock { Live, Mlx, Batch }
+
+impl AudioClock {
+    fn new(clock: Option<&str>, legacy: bool) -> Self {
+        if clock == Some("mlx") { Self::Mlx }
+        else if batch_clock(clock) || legacy { Self::Batch }
+        else { Self::Live }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,8 +216,13 @@ fn audio_path(folder: Option<&str>) -> Result<PathBuf> {
 }
 
 fn pack_path<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = app.try_state::<TestPackPath>() { return Ok(path.0.clone()); }
     Ok(app.path().app_local_data_dir()?.join("speaker-models").join(assets::PACK))
 }
+
+#[cfg(test)]
+struct TestPackPath(PathBuf);
 
 fn legacy_batch(folder: Option<&str>) -> bool {
     // Legacy import and retranscription rows use the decoded file clock. Live
@@ -171,6 +239,27 @@ fn read_analysis(json: Option<&str>) -> Option<Analysis> {
 async fn automatic(pool: &SqlitePool) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT analyze_after_save FROM speaker_preferences WHERE id = 1")
         .fetch_optional(pool).await?.unwrap_or(false))
+}
+
+async fn automatic_candidate(pool: &SqlitePool, id: &str, installed: bool) -> Result<Option<SavedResult>> {
+    if !installed || !automatic(pool).await? { return Ok(None); }
+    let Some((folder, clock, json, row)) = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, String)>(
+        "SELECT m.folder_path, m.speaker_audio_clock, a.analysis, t.id
+         FROM meetings m JOIN transcripts t ON t.meeting_id = m.id
+         LEFT JOIN meeting_speaker_analysis a ON a.meeting_id = m.id
+         WHERE m.id = ? AND trim(t.transcript, char(9,10,11,12,13,32)) <> ''
+         ORDER BY t.rowid LIMIT 1"
+    ).bind(id).fetch_optional(pool).await? else { return Ok(None); };
+    let Ok(audio) = audio_path(folder.as_deref()).and_then(|p| identify_file(&p)) else { return Ok(None); };
+    let legacy = clock.is_none() && legacy_batch(folder.as_deref());
+    let clock_kind = AudioClock::new(clock.as_deref(), legacy);
+    // Turns are keyed to the audio and clock, not the transcript rows. Reuse
+    // them after replacement if they still fit, without upgrading attribution.
+    if read_analysis(json.as_deref()).is_some_and(|a| a.audio == audio && !a.turns.is_empty()
+        && (a.clock == Some(clock_kind) || (a.clock.is_none() && aligned(&a, clock.as_deref(), legacy)))) {
+        return Ok(None);
+    }
+    Ok(Some(SavedResult { id: id.into(), row, audio, clock: clock_kind }))
 }
 
 #[tauri::command]
@@ -200,15 +289,23 @@ pub(crate) async fn speaker_state<R: Runtime>(app: AppHandle<R>, state: State<'_
     Ok(SpeakerState {
         available: audio.is_some(), installed: pack_path(&app).is_ok_and(|p| assets::looks_installed(&p)),
         automatic: automatic(pool).await.map_err(public_error)?, aligned, alignment_notice,
-        speakers, display_names, turns, job: ACTIVE.lock().unwrap().as_ref().map(|j| j.progress.clone())
-            .or_else(|| LAST.lock().unwrap().as_ref().filter(|job| job.meeting_id == meeting_id).cloned()),
+        speakers, display_names, turns, job: current_progress(&meeting_id),
     })
 }
 
 #[tauri::command]
-pub(crate) async fn speaker_set_automatic(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+pub(crate) async fn speaker_set_automatic<R: Runtime>(app: AppHandle<R>, state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    let _preferences_guard = PREFERENCES_WRITE.lock().await;
     sqlx::query("INSERT INTO speaker_preferences (id, analyze_after_save) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET analyze_after_save = excluded.analyze_after_save")
         .bind(enabled).execute(state.db_manager.pool()).await.map_err(|_| "Could not save speaker preferences".to_string())?;
+    if !enabled {
+        let pending = {
+            let mut queue = AUTOMATIC_QUEUE.lock().unwrap();
+            queue.opt_out_epoch = queue.opt_out_epoch.wrapping_add(1);
+            std::mem::take(&mut queue.pending)
+        };
+        for saved in pending { let _ = app.emit("speaker-progress", status(&saved.id, "skipped")); }
+    }
     Ok(())
 }
 
@@ -222,23 +319,56 @@ fn public_error(e: anyhow::Error) -> String {
 
 #[tauri::command]
 pub(crate) async fn speaker_start<R: Runtime>(app: AppHandle<R>, meeting_id: String) -> Result<(), String> {
-    start(app, meeting_id, true).map_err(public_error)
+    let cancel = {
+        let queue = AUTOMATIC_QUEUE.lock().unwrap();
+        let mut active = ACTIVE.lock().unwrap();
+        if active.is_some() || queue.pending.iter().any(|item| item.id == meeting_id) {
+            return Err("Speaker analysis is already running or queued.".into());
+        }
+        activate(&mut active, &meeting_id)
+    };
+    tauri::async_runtime::spawn(async move {
+        let guard = JobGuard;
+        let result = run_manual(&app, &meeting_id, &cancel).await;
+        finish(&app, &meeting_id, result, &cancel, guard);
+    });
+    Ok(())
 }
 
 pub(crate) fn after_save<R: Runtime>(app: AppHandle<R>, meeting_id: String) {
+    if !pack_installed(&app) { return; }
+    let epoch = AUTOMATIC_QUEUE.lock().unwrap().opt_out_epoch;
     tauri::async_runtime::spawn(async move {
         let Some(state) = app.try_state::<AppState>() else { return; };
-        if automatic(state.db_manager.pool()).await.unwrap_or(false)
-            && pack_path(&app).is_ok_and(|p| assets::looks_installed(&p)) {
-            let _ = start(app.clone(), meeting_id, false);
-        }
+        let candidate = automatic_candidate(state.db_manager.pool(), &meeting_id, true).await;
+        let saved = match candidate {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return,
+            Err(error) => { log::warn!("Could not check automatic speaker eligibility: {error}"); return; }
+        };
+        let launch = {
+            let mut queue = AUTOMATIC_QUEUE.lock().unwrap();
+            if queue.opt_out_epoch != epoch || !queue.enqueue(saved) { return; }
+            !std::mem::replace(&mut queue.draining, true)
+        };
+        let _ = app.emit("speaker-progress", status(&meeting_id, "queued"));
+        if launch { drain_automatic(&app, state.db_manager.pool()).await; }
     });
 }
 
 #[tauri::command]
-pub(crate) fn speaker_cancel(meeting_id: String) {
+pub(crate) fn speaker_cancel<R: Runtime>(app: AppHandle<R>, meeting_id: String) {
+    let mut queue = AUTOMATIC_QUEUE.lock().unwrap();
+    let before = queue.pending.len();
+    queue.pending.retain(|item| item.id != meeting_id);
     if let Some(job) = ACTIVE.lock().unwrap().as_ref().filter(|j| j.progress.meeting_id == meeting_id) {
         job.cancel.cancel();
+    }
+    if queue.pending.len() != before {
+        let progress = status(&meeting_id, "cancelled");
+        *LAST.lock().unwrap() = Some(progress.clone());
+        drop(queue);
+        let _ = app.emit("speaker-progress", progress);
     }
 }
 
@@ -252,34 +382,107 @@ fn publish<R: Runtime>(app: &AppHandle<R>, id: &str, stage: &'static str, curren
     let _ = app.emit("speaker-progress", &progress);
 }
 
-fn start<R: Runtime>(app: AppHandle<R>, id: String, allow_download: bool) -> Result<()> {
-    let cancel = CancellationToken::new();
-    {
-        let mut active = ACTIVE.lock().unwrap();
-        ensure!(active.is_none(), "Another speaker analysis is already running.");
-        *active = Some(Job { cancel: cancel.clone(), progress: Progress { meeting_id: id.clone(), stage: "preparing", current: 0, total: None, error: None } });
-    }
-    let guard = JobGuard;
-    tauri::async_runtime::spawn(async move {
-        let result = run(&app, &id, allow_download, &cancel).await;
-        let progress = Progress { meeting_id: id, stage: match &result {
-            Ok(()) => "complete", Err(_) if cancel.is_cancelled() => "cancelled", Err(_) => "failed",
-        }, current: 0, total: None, error: if cancel.is_cancelled() { None } else { result.err().map(public_error) } };
-        *LAST.lock().unwrap() = Some(progress.clone());
-        drop(guard);
-        let _ = app.emit("speaker-progress", &progress);
-    });
-    Ok(())
+fn status(id: &str, stage: &'static str) -> Progress {
+    Progress { meeting_id: id.into(), stage, current: 0, total: None, error: None }
 }
 
-async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, cancel: &CancellationToken) -> Result<()> {
-    use super::super::{common::acquire_engine_lifecycle_lock, import::is_import_in_progress, recording_commands::recording_or_stopping, retranscription::is_retranscription_in_progress};
+fn current_progress(id: &str) -> Option<Progress> {
+    let queue = AUTOMATIC_QUEUE.lock().unwrap();
+    let active = ACTIVE.lock().unwrap();
+    if let Some(job) = active.as_ref().filter(|job| job.progress.meeting_id == id) {
+        return Some(job.progress.clone());
+    }
+    if queue.pending.iter().any(|item| item.id == id) { return Some(status(id, "queued")); }
+    active.as_ref().map(|job| job.progress.clone())
+        .or_else(|| LAST.lock().unwrap().as_ref().filter(|job| job.meeting_id == id).cloned())
+}
+
+fn activate(active: &mut Option<Job>, id: &str) -> CancellationToken {
+    let cancel = CancellationToken::new();
+    *active = Some(Job { cancel: cancel.clone(), progress: status(id, "preparing") });
+    cancel
+}
+
+fn finish<R: Runtime>(app: &AppHandle<R>, id: &str, result: Result<()>, cancel: &CancellationToken, guard: JobGuard) {
+    let mut progress = status(id, match &result {
+        Ok(()) => "complete", Err(_) if cancel.is_cancelled() => "cancelled", Err(_) => "failed",
+    });
+    if !cancel.is_cancelled() { progress.error = result.err().map(public_error); }
+    *LAST.lock().unwrap() = Some(progress.clone());
+    drop(guard);
+    let _ = app.emit("speaker-progress", progress);
+}
+
+fn pack_installed<R: Runtime>(app: &AppHandle<R>) -> bool {
+    pack_path(app).is_ok_and(|p| assets::looks_installed(&p))
+}
+
+fn transcription_busy() -> bool {
+    use super::super::{import::is_import_in_progress, recording_commands::recording_or_stopping, retranscription::is_retranscription_in_progress};
+    STARTING.load(std::sync::atomic::Ordering::SeqCst) != 0
+        || recording_or_stopping() || is_import_in_progress() || is_retranscription_in_progress()
+}
+
+async fn drain_automatic<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool) {
+    loop {
+        let saved = {
+            let mut queue = AUTOMATIC_QUEUE.lock().unwrap();
+            let Some(saved) = queue.pending.front() else { queue.draining = false; return; };
+            saved.clone()
+        };
+        if !try_automatic(app, pool, &saved).await {
+            // Wait only while work is queued, without holding either slot.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+async fn try_automatic<R: Runtime>(app: &AppHandle<R>, pool: &SqlitePool, saved: &SavedResult) -> bool {
+    if transcription_busy() || ACTIVE.lock().unwrap().is_some() { return false; }
+    let Ok(preferences_guard) = PREFERENCES_WRITE.try_lock() else { return false; };
+    let Some(_engine_guard) = super::super::common::try_acquire_engine_lifecycle_lock() else { return false; };
+    let candidate = automatic_candidate(pool, &saved.id, pack_installed(app)).await;
+    let eligible = matches!(&candidate, Ok(Some(current)) if current == saved);
+    let cancel = {
+        let mut queue = AUTOMATIC_QUEUE.lock().unwrap();
+        let mut active = ACTIVE.lock().unwrap();
+        if queue.pending.front() != Some(saved) { return true; }
+        // Recording intent and batch flags are published before yielding to
+        // ACTIVE, so a racing ASR start either wins here or cancels the worker.
+        if transcription_busy() || active.is_some() { return false; }
+        queue.pending.pop_front();
+        eligible.then(|| activate(&mut active, &saved.id))
+    };
+    drop(preferences_guard);
+    if let Some(cancel) = cancel {
+        let guard = JobGuard;
+        publish(app, &saved.id, "preparing", 0, None, None);
+        let result = run(app, &saved.id, false, &cancel).await;
+        finish(app, &saved.id, result, &cancel, guard);
+    } else {
+        let mut progress = status(&saved.id, "skipped");
+        if let Err(error) = candidate {
+            progress.stage = "failed";
+            progress.error = Some(public_error(error));
+            *LAST.lock().unwrap() = Some(progress.clone());
+        }
+        let _ = app.emit("speaker-progress", progress);
+    }
+    true
+}
+
+async fn run_manual<R: Runtime>(app: &AppHandle<R>, id: &str, cancel: &CancellationToken) -> Result<()> {
     let _engine_guard = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(anyhow!("Speaker analysis cancelled")),
-        lock = acquire_engine_lifecycle_lock() => lock,
+        lock = super::super::common::acquire_engine_lifecycle_lock() => lock,
     };
-    ensure!(!recording_or_stopping() && !is_import_in_progress() && !is_retranscription_in_progress(), "Wait for recording or transcription to finish, then retry speaker analysis.");
+    ensure!(!transcription_busy(), "Wait for recording or transcription to finish, then retry speaker analysis.");
+    run(app, id, true, cancel).await
+}
+
+async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, cancel: &CancellationToken) -> Result<()> {
+    ensure!(!cancel.is_cancelled(), "Speaker analysis cancelled");
     let state = app.state::<AppState>();
     let pool = state.db_manager.pool();
     let (folder, clock, _) = meeting(pool, id).await?;
@@ -308,6 +511,7 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     ensure!(current_folder == folder && current_clock == clock && audio_path(current_folder.as_deref()).and_then(|p| identify_file(&p)).ok().as_ref() == Some(&identity), "Saved audio changed. Reopen the meeting and retry.");
     let mut analysis = stabilize(identity, timeline.turns(), read_analysis(prev.as_deref()));
     analysis.stream = Some(stream);
+    analysis.clock = Some(AudioClock::new(clock.as_deref(), legacy));
     sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES (?, ?) ON CONFLICT(meeting_id) DO UPDATE SET analysis = excluded.analysis")
         .bind(id).bind(serde_json::to_string(&analysis)?).execute(&mut *tx).await?;
     ensure!(!cancel.is_cancelled(), "Speaker analysis cancelled");
@@ -375,7 +579,7 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
         });
         turns.push(Turn { speaker: id.clone(), ..t.clone() });
     }
-    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None }
+    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None, clock: None }
 }
 
 fn speaker_name(name: &str) -> Result<&str> {
@@ -710,6 +914,124 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replacement_reuses_only_analysis_for_current_audio_and_clock() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let audio = temp.path().join("audio.wav");
+        std::fs::write(&audio, b"audio identity fixture").unwrap();
+        sqlx::query("INSERT INTO speaker_preferences (id, analyze_after_save) VALUES (1, 1)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at, folder_path, speaker_audio_clock) VALUES ('m', 'Test', 'now', 'now', ?, 'batch')")
+            .bind(temp.path().to_str().unwrap()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES ('replacement', 'm', 'New text', 'now')")
+            .execute(&pool).await.unwrap();
+        let turns = [Turn { start: 0, end: 16000, speaker: "first".into() }];
+        let mut analysis = stabilize(identify_file(&audio).unwrap(), &turns, None);
+        analysis.names.insert("speaker-1".into(), "Alex".into());
+        analysis.stream = Some(SpeechStream::First);
+        analysis.clock = Some(AudioClock::Mlx);
+        sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES ('m', ?)")
+            .bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
+        assert_eq!(automatic_candidate(&pool, "m", true).await.unwrap().unwrap().row, "replacement");
+        analysis.stream = Some(SpeechStream::PcmWave16k);
+        analysis.clock = Some(AudioClock::Batch);
+        sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = 'm'")
+            .bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
+        assert!(automatic_candidate(&pool, "m", true).await.unwrap().is_none());
+        assert_eq!(analysis.names["speaker-1"], "Alex");
+        std::fs::write(&audio, b"changed audio").unwrap();
+        assert!(automatic_candidate(&pool, "m", true).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn committed_stop_saves_wait_for_guard_without_receipt_consumer() {
+        use crate::audio::recording_commands::{save_detected_stop_transcript, test_stop_guard};
+        use crate::database::{manager::DatabaseManager, repositories::transcript::{FolderTranscriptMode, MlxFinalizedRecording, PENDING_MLX_FINAL}};
+        use tauri::Listener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        handle.manage(AppState { db_manager: DatabaseManager::new(
+            temp.path().join("test.sqlite").to_str().unwrap(),
+            temp.path().join("unused.sqlite").to_str().unwrap(),
+        ).await.unwrap() });
+        let state = handle.state::<AppState>();
+        let pool = state.db_manager.pool();
+        let pack = temp.path().join("pack");
+        handle.manage(TestPackPath(pack.clone()));
+        let mut wav = b"RIFF\x24\x7d\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x7d\x00\x00".to_vec();
+        wav.resize(44 + 32000, 0); // One second of mono 16 kHz PCM silence.
+        std::fs::write(temp.path().join("audio.wav"), wav).unwrap();
+        let events = std::sync::Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let received = events.clone();
+        handle.listen("speaker-progress", move |event| received.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap()));
+        let seen = |id: &str, stage: &str| events.lock().unwrap().iter()
+            .filter(|event| event["meeting_id"] == id && event["stage"] == stage).count();
+        async fn wait_for(mut condition: impl FnMut() -> bool) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !condition() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap();
+        }
+        let payload = || vec![serde_json::json!({ "id": "live", "text": "Synthetic transcript", "timestamp": "00:01" })];
+        let folder = || Some(temp.path().to_str().unwrap().to_owned());
+        let guard = test_stop_guard();
+        let off = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
+        assert!(automatic_candidate(pool, &off, true).await.unwrap().is_none());
+        speaker_set_automatic(handle.clone(), handle.state(), true).await.unwrap();
+        let missing = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
+        assert!(automatic_candidate(pool, &missing, false).await.unwrap().is_none());
+        // This fixture passes staging, not verification.
+        assets::write_size_only_fixture(&pack);
+        let live = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
+        after_save(handle.clone(), live.clone());
+        let rows = super::super::super::common::create_transcript_segments(&[("Final text".into(), 0.0, 900.0)]);
+        let final_recording = MlxFinalizedRecording::persist(pool, temp.path(), rows).await.unwrap().unwrap();
+        let receipt = final_recording.handoff().0;
+        PENDING_MLX_FINAL.publish(final_recording);
+        let final_id = save_detected_stop_transcript(handle, None, Some(temp.path()), Vec::new(), Some(receipt)).await.unwrap();
+        assert!(save_detected_stop_transcript(handle, None, Some(temp.path()), Vec::new(), Some(receipt)).await.is_none());
+        let no_audio = crate::api::api::api_save_transcript(handle.clone(), handle.state(), "Transcript only".into(), payload(), None,
+            None, Some(FolderTranscriptMode::PatchLive), None).await.unwrap()["meeting_id"].as_str().unwrap().to_owned();
+        let empty = save_detected_stop_transcript(handle, None, Some(temp.path()), vec![], None).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_save BEFORE INSERT ON transcripts BEGIN SELECT RAISE(FAIL, 'test failure'); END")
+            .execute(pool).await.unwrap();
+        assert!(save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.is_none());
+        sqlx::query("DROP TRIGGER reject_save").execute(pool).await.unwrap();
+
+        wait_for(|| seen(&live, "queued") == 1 && seen(&final_id, "queued") == 1).await;
+        assert_eq!(seen(&live, "preparing"), 0);
+        assert_eq!(seen(&final_id, "preparing"), 0);
+        assert_eq!(automatic_candidate(pool, &live, true).await.unwrap().unwrap().clock, AudioClock::Live);
+        assert_eq!(automatic_candidate(pool, &final_id, true).await.unwrap().unwrap().clock, AudioClock::Mlx);
+        assert!(automatic_candidate(pool, &empty, true).await.unwrap().is_none());
+        assert!(automatic_candidate(pool, &no_audio, true).await.unwrap().is_none());
+        drop(guard);
+        wait_for(|| seen(&live, "failed") == 1 && seen(&final_id, "failed") == 1).await;
+        assert_eq!(seen(&live, "preparing"), 1);
+        assert_eq!(seen(&final_id, "preparing"), 1);
+
+        // Manual Stop uses the same API after the guard, with no native receipt.
+        let busy = recording_starting();
+        let manual_save = || crate::api::api::api_save_transcript(handle.clone(), handle.state(), "Manual stop".into(), payload(), folder(),
+            None, Some(FolderTranscriptMode::PatchLive), None);
+        let cancelled = manual_save().await.unwrap()["meeting_id"].as_str().unwrap().to_owned();
+        let opted_out = manual_save().await.unwrap()["meeting_id"].as_str().unwrap().to_owned();
+        wait_for(|| seen(&cancelled, "queued") == 1 && seen(&opted_out, "queued") == 1).await;
+        speaker_cancel(handle.clone(), cancelled.clone());
+        after_save(handle.clone(), cancelled.clone());
+        speaker_set_automatic(handle.clone(), handle.state(), false).await.unwrap();
+        speaker_set_automatic(handle.clone(), handle.state(), true).await.unwrap();
+        drop(busy);
+        wait_for(|| !AUTOMATIC_QUEUE.lock().unwrap().draining).await;
+        assert_eq!(seen(&cancelled, "preparing"), 0);
+        assert_eq!(seen(&opted_out, "preparing"), 0);
+        assert_eq!(seen(&cancelled, "cancelled"), 1);
+        assert_eq!(seen(&opted_out, "skipped"), 1);
+        for id in [&off, &missing, &empty, &no_audio] { assert_eq!(seen(id, "queued"), 0); }
+    }
 
     #[tokio::test]
     async fn manual_speaker_assignment_survives_reload_on_unaligned_audio() {

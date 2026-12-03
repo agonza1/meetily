@@ -1,6 +1,10 @@
 # Local speaker labels on Apple Silicon
 
-Open a saved meeting's Transcript tab and choose **Download & identify speakers**. The first run downloads about 36 MB of public model and helper files. After setup, **Identify speakers** uses the local cache, and **Analyze after saving new recordings and imports** opts in to background analysis after the transcript is saved. Starting another recording or transcription job takes priority. Cancel, timeout, and download or analysis failures do not change the transcript, recording, or previous labels. No package is downloaded by default, and there is no cloud diarization or accelerator fallback.
+On an Apple Silicon Mac, open a saved meeting with audio and expand **Local speakers** in the **Transcript** tab. Choose **Download & identify speakers** once to install about 36 MB of public model and helper files. Then enable **Analyze after transcription finishes** to opt in. Nothing is downloaded automatically.
+
+Background analysis runs after a successful final save with audio and text: a manual stop, a detected hang-up (even with the window closed to the menu bar), an audio import, or a retranscription that needs fresh analysis. If Lightning's final MLX pass fails but Meetily saves the live transcript, that save also qualifies. A valid analysis for the same audio and clock is reused after retranscription. Recording and transcription take priority; queued analysis waits until the app is idle. You can read the transcript and use summaries while speakers are analyzed.
+
+Open **Local speakers** to check progress, cancel, or run analysis manually. Switching off automatic analysis clears waiting jobs. Cancellation, timeout, and analysis failures leave the transcript, recording, summary, and previous labels intact. Speaker analysis is local; there is no cloud diarization or accelerator fallback.
 
 Speaker names belong only to the current meeting. Choose a speaker chip to rename it; the same name appears in the transcript, copy, text export, and future summary requests. An existing summary is not rewritten. Summary generation still uses your configured provider; speaker analysis itself does not send speech or text to that provider.
 
