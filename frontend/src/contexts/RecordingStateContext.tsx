@@ -107,6 +107,8 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         microphoneAvailable: backendState.microphone_available,
         systemAvailable: backendState.system_available,
         audioWarning: backendState.audio_warning,
+        ...(backendState.native_call_stop_completed && (prev.isRecording || prev.status === RecordingStatus.STOPPING)
+          ? { status: RecordingStatus.IDLE, statusMessage: undefined } : {}),
       }));
 
       console.log('[RecordingStateContext] Synced with backend:', backendState);
@@ -187,7 +189,11 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         unsubscribers.push(unlistenShutdown);
 
         // Recording stopped
-        const unlistenStopped = await recordingService.onRecordingStopped(() => {
+        const unlistenStopped = await recordingService.onRecordingStopped(payload => {
+          if (payload?.saved_natively) {
+            void syncWithBackend().then(active => { if (active === false) stopPolling(); });
+            return;
+          }
           console.log('[RecordingStateContext] Recording stopped event');
           setState(prev => {
             // Set status to STOPPING if not already in stop flow
@@ -245,10 +251,15 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     };
 
     setupListeners();
+    const resync = () => { if (!document.hidden) void syncWithBackend(); };
+    if (typeof window !== 'undefined') window.addEventListener('focus', resync);
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', resync);
 
     return () => {
       console.log('[RecordingStateContext] Cleaning up event listeners');
       unsubscribers.forEach(unsub => unsub());
+      if (typeof window !== 'undefined') window.removeEventListener('focus', resync);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', resync);
       stopPolling();
     };
   }, []);

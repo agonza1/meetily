@@ -14,15 +14,20 @@ export function NativeCallPreferences() {
       try { setPrefs(parseNative(localStorage.getItem(nativeKey))); } catch { /* Storage unavailable. */ }
     };
     refresh();
+    const onStorage = (event: StorageEvent) => { if (event.key === nativeKey) refresh(); };
     window.addEventListener(nativeKey, refresh);
-    return () => window.removeEventListener(nativeKey, refresh);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(nativeKey, refresh);
+      window.removeEventListener('storage', onStorage);
+    };
   }, []);
   if (!prefs) return null;
 
   return <NativeCallSettings prefs={prefs} status={status} openPanel={() => {
     void invoke('open_recording_companion').catch(() => toast.error('Could not open the recording panel'));
   }} update={(key, value) => {
-    try { saveNative(key, value); } catch { toast.error('Could not save call preferences'); }
+    void saveNative(key, value).catch(() => toast.error('Could not save call preferences'));
   }} />;
 }
 
@@ -39,7 +44,7 @@ export function NativeCallSettings({ prefs, status, update, openPanel }: {
       <Switch checked={prefs.enabled} onCheckedChange={v => update('enabled', v)} /></label>
     <label className="flex items-center justify-between gap-2">Start after visible countdown
       <Switch disabled={!prefs.enabled} checked={prefs.autoStart} onCheckedChange={v => update('autoStart', v)} /></label>
-    {prefs.autoStart && <p>Meetily asks whether to stop when an automatically recorded call may have ended.</p>}
+    {prefs.autoStart && <p>After 15 seconds without microphone or speaker activity from the call app, Meetily stops and saves the automatic recording unless you choose Keep recording during the countdown.</p>}
     <p role="status">{status}</p>
   </section>;
 }

@@ -16,6 +16,7 @@
                 "width": 1100,
                 "height": 700,
                 "preventOverflow": true,
+                "backgroundThrottling": "disabled",
                 "resizable": true,
                 "fullscreen": false,
                 "theme": "Light",

@@ -126,7 +126,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       let folderPath = metadata.folderPath;
 
 
-      if (!folderPath) {
+      if (!folderPath && !metadata.nativeRecording) {
         // Try to get from backend (might exist if only app crashed, not system)
         try {
           folderPath = await invoke<string>('get_meeting_folder_path');

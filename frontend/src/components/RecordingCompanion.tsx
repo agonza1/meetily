@@ -12,8 +12,9 @@ import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateCon
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { recordingService } from '@/services/recordingService';
-import { nativeKey, parseNative, publishNativeStatus, saveNative } from '@/lib/nativeCallDetection';
+import { nativeKey, parseNative, publishNativeStatus } from '@/lib/nativeCallDetection';
 import { useNativeCalls } from '@/hooks/useNativeCalls';
+import { respondToNativeCallEnd, useNativeCallEnd } from '@/hooks/useNativeCallEnd';
 import {
   COMPANION_ACTION, COMPANION_REQUEST, COMPANION_SNAPSHOT, COMPANION_WINDOW,
   isCompanionAction, type CompanionSnapshot,
@@ -44,30 +45,26 @@ function DesktopRecordingControls() {
 
   useEffect(() => {
     const refresh = () => setNative(parseNative(read(nativeKey)));
+    const onStorage = (event: StorageEvent) => { if (event.key === nativeKey) refresh(); };
+    void invoke('set_native_call_end_enabled', { enabled: parseNative(read(nativeKey)).autoStart }).catch(console.error);
     window.addEventListener(nativeKey, refresh);
-    return () => window.removeEventListener(nativeKey, refresh);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(nativeKey, refresh);
+      window.removeEventListener('storage', onStorage);
+    };
   }, []);
 
   const finalizing = state.isStopping || state.isProcessing || state.isSaving || pending === 'stop';
   const statusError = state.status === RecordingStatus.ERROR ? state.statusMessage : undefined;
   const busy = finalizing || state.isStartingRecording || state.status === RecordingStatus.COMPLETED || pending !== null;
-  const callOwner = state.isRecording && !finalizing ? state.automaticCallOwner ?? undefined : undefined;
-  const nativeCall = useNativeCalls(native, state.isRecording || busy, callOwner,
-    (guard, automaticFamily) => void run('start', undefined, guard, automaticFamily));
+  const nativeCall = useNativeCalls(native, state.isRecording || busy,
+    (guard, automaticFamily) => void run('start', guard, automaticFamily));
+  const endOffer = useNativeCallEnd();
   const nativeStatus = nativeCall.offer ? nativeCall.status : statusError ?? controlError ?? nativeCall.status;
   const nativeFamily = nativeCall.offer?.family ?? null;
   useEffect(() => publishNativeStatus(nativeStatus), [nativeStatus]);
-  const endOffer = nativeCall.endOffer;
-  useEffect(() => {
-    if (endOffer) void invoke('open_recording_companion').catch(console.error);
-  }, [endOffer]);
-
-  function respondToEnd(recordingId: string, save: boolean) {
-    if (recordingId !== endOffer || busy || inFlight.current || !nativeCall.dismissEnd(recordingId)) return;
-    if (save) void run('stop', recordingId);
-  }
-
-  async function run(action: 'start' | 'stop' | 'pause', recordingId?: string, guard?: () => Promise<boolean>, automaticFamily?: number) {
+  async function run(action: 'start' | 'stop' | 'pause', guard?: () => Promise<boolean>, automaticFamily?: number) {
     if (inFlight.current) return;
     inFlight.current = true;
     setControlError(null);
@@ -76,7 +73,7 @@ function DesktopRecordingControls() {
       if (action === 'start') {
         await handleRecordingStart(automaticFamily, guard);
       } else if (action === 'stop') {
-        if (await recordingService.stopRecording('', recordingId) === 'stopped') await emit('recording-stop-complete', true);
+        if (await recordingService.stopRecording('') === 'stopped') await emit('recording-stop-complete', true);
       } else if (action === 'pause') {
         if (state.isPaused) await recordingService.resumeRecording();
         else await recordingService.pauseRecording();
@@ -105,20 +102,16 @@ function DesktopRecordingControls() {
   const companionMessage = controlError ?? statusError ?? state.audioWarning ?? undefined;
   const snapshot = useMemo<CompanionSnapshot>(() => ({
     phase, elapsedSeconds: active, microphone, systemAudio, microphoneAvailable, systemAvailable,
-    endOffer, message: companionMessage, busy,
+    message: companionMessage, busy,
     native, nativeFamily, nativeStatus,
   }), [phase, active, microphone, systemAudio, microphoneAvailable, systemAvailable,
-    endOffer, companionMessage, busy, native, nativeFamily, nativeStatus]);
+    companionMessage, busy, native, nativeFamily, nativeStatus]);
 
   useEffect(() => {
     companion.current = {
       snapshot,
       handle(action) {
         if (!isCompanionAction(action)) return;
-        if (action.type === 'native-preference') {
-          try { saveNative(action.key, action.value); } catch { setControlError('Could not save call preferences.'); }
-          return;
-        }
         if (action.type === 'native-offer') {
           if (nativeFamily === action.family && !busy) nativeCall.claim(action.family, action.record);
           return;
@@ -127,10 +120,6 @@ function DesktopRecordingControls() {
           void invoke('open_recording_companion_settings')
             .then(() => router.push('/settings?tab=recording'))
             .catch(console.error);
-          return;
-        }
-        if (action.type === 'native-end') {
-          respondToEnd(action.recordingId, action.save);
           return;
         }
         if (busy || inFlight.current) return;
@@ -203,7 +192,9 @@ function DesktopRecordingControls() {
           <Button size="sm" variant="outline" disabled={busy} onClick={() => void run('pause')}>{state.isPaused ? 'Resume' : 'Pause'}</Button>
           {!endOffer && <Button size="sm" variant="destructive" disabled={busy} onClick={() => void run('stop')}>Stop</Button>}
         </div>
-        {endOffer && <CallEndPrompt busy={busy} respond={save => respondToEnd(endOffer, save)} />}
+        {endOffer && <CallEndPrompt seconds={endOffer.seconds} busy={finalizing} respond={save => {
+          void respondToNativeCallEnd(endOffer.recordingId, save).catch(() => toast.error('Could not update recording'));
+        }} />}
       </>}
       {controlError && <p role="alert" className="text-destructive">{controlError}</p>}
       {statusError && <p role="alert" className="text-destructive">{statusError}</p>}

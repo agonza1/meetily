@@ -13,6 +13,7 @@ export interface MeetingMetadata {
   transcriptCount: number;    // Number of transcript segments
   savedToSQLite: boolean;     // Flag: saved to backend DB
   folderPath?: string;        // Path to recording folder
+  nativeRecording?: boolean;  // Folder must come from this recording's own events
 }
 
 export interface StoredTranscript {
@@ -49,7 +50,7 @@ class IndexedDBService {
       return Promise.resolve();
     }
 
-    this.initPromise = new Promise((resolve, reject) => {
+    this.initPromise = new Promise<void>((resolve, reject) => {
       try {
         const request = indexedDB.open(this.DB_NAME, this.DB_VERSION);
 
@@ -87,6 +88,9 @@ class IndexedDBService {
         console.error('Exception during IndexedDB initialization:', error);
         reject(error);
       }
+    }).catch(error => {
+      this.initPromise = null;
+      throw error;
     });
 
     return this.initPromise;
@@ -95,20 +99,24 @@ class IndexedDBService {
   // Meeting operations
 
   /**
-   * Save or update meeting metadata
+   * Initialize recovery metadata without replacing an existing folder or saved marker.
    */
   async saveMeetingMetadata(metadata: MeetingMetadata): Promise<void> {
     try {
       if (!this.db) await this.init();
 
-      const transaction = this.db!.transaction(['meetings'], 'readwrite');
-      const store = transaction.objectStore('meetings');
-
-      await new Promise<void>((resolve, reject) => {
-        const request = store.put(metadata);
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
+      await this.mutateMeetingMetadata(metadata.meetingId, current => {
+        if (!current) return metadata;
+        if (!metadata.nativeRecording) return;
+        // Stop/receipt may already have seeded the row; start only enriches it.
+        return {
+          ...current,
+          title: current.title || metadata.title,
+          startTime: metadata.startTime,
+          folderPath: current.folderPath || metadata.folderPath,
+          nativeRecording: true,
+        };
+      }, { countCachedOnInsert: metadata.nativeRecording });
     } catch (error) {
       console.warn('Failed to save meeting metadata to IndexedDB:', error);
       // Fail silently - don't interrupt recording
@@ -166,34 +174,92 @@ class IndexedDBService {
   }
 
   /**
-   * Mark meeting as saved to SQLite
+   * Mark meeting as saved to SQLite. Native receipts also persist missing markers and see setup failures.
    */
-  async markMeetingSaved(meetingId: string): Promise<void> {
+  async markMeetingSaved(meetingId: string, { requireCommit = false } = {}): Promise<void> {
     try {
       if (!this.db) await this.init();
 
-      const transaction = this.db!.transaction(['meetings'], 'readwrite');
-      const store = transaction.objectStore('meetings');
-
-      return new Promise((resolve, reject) => {
-        const getRequest = store.get(meetingId);
-        getRequest.onsuccess = () => {
-          const meeting = getRequest.result;
-          if (meeting) {
-            meeting.savedToSQLite = true;
-            meeting.lastUpdated = Date.now();
-            const putRequest = store.put(meeting);
-            putRequest.onsuccess = () => resolve();
-            putRequest.onerror = () => reject(putRequest.error);
-          } else {
-            resolve();
-          }
+      return this.mutateMeetingMetadata(meetingId, meeting => {
+        if (!meeting && !requireCommit) return;
+        if (requireCommit && meeting?.savedToSQLite) return;
+        const now = Date.now();
+        // The start handler may not have written its metadata yet.
+        return {
+          ...(meeting ?? { meetingId, title: '', startTime: now, transcriptCount: 0, nativeRecording: true }),
+          savedToSQLite: true,
+          lastUpdated: now,
         };
-        getRequest.onerror = () => reject(getRequest.error);
-      });
+      }, { countCachedOnInsert: requireCommit });
     } catch (error) {
+      if (requireCommit) throw error;
       console.warn('Failed to mark meeting as saved:', error);
     }
+  }
+
+  async updateMeetingFolder(meetingId: string, folderPath: string): Promise<void> {
+    try {
+      if (!this.db) await this.init();
+
+      await this.mutateMeetingMetadata(meetingId, meeting => meeting && { ...meeting, folderPath });
+    } catch (error) {
+      console.warn('Failed to update meeting folder in IndexedDB:', error);
+    }
+  }
+
+  async saveNativeStopFolder(meetingId: string, folderPath: string, title?: string | null): Promise<void> {
+    if (!folderPath) return;
+    try {
+      if (!this.db) await this.init();
+      await this.mutateMeetingMetadata(meetingId, meeting => {
+        const now = Date.now();
+        return {
+          ...(meeting ?? { meetingId, title: title || '', startTime: now, transcriptCount: 0, savedToSQLite: false }),
+          folderPath,
+          nativeRecording: true,
+          lastUpdated: now,
+        };
+      }, { countCachedOnInsert: true });
+    } catch (error) {
+      console.warn('Failed to save native stop folder in IndexedDB:', error);
+    }
+  }
+
+  private mutateMeetingMetadata(
+    meetingId: string,
+    update: (meeting: MeetingMetadata | undefined) => MeetingMetadata | undefined,
+    { countCachedOnInsert = false } = {},
+  ): Promise<void> {
+    const transaction = this.db!.transaction(countCachedOnInsert ? ['meetings', 'transcripts'] : ['meetings'], 'readwrite');
+    const store = transaction.objectStore('meetings');
+
+    return new Promise((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error ?? new Error('Meeting metadata transaction aborted'));
+      const request = store.get(meetingId);
+      request.onsuccess = () => {
+        try {
+          const current = request.result;
+          const next = update(current);
+          if (!next) return;
+          if (current || !countCachedOnInsert) {
+            store.put(next);
+            return;
+          }
+          // Cached segments can arrive before any metadata; count them in the same transaction.
+          const count = transaction.objectStore('transcripts').index('meetingId').count(meetingId);
+          count.onsuccess = () => {
+            try {
+              store.put({ ...next, transcriptCount: count.result });
+            } catch (error) {
+              reject(error);
+            }
+          };
+        } catch (error) {
+          reject(error);
+        }
+      };
+    });
   }
 
   /**

@@ -90,7 +90,9 @@ export function useRecordingStop(
           meeting_name?: string;
           final_transcript?: Transcript[] | null;
           mlx_final_receipt?: string | null;
+          saved_natively?: boolean;
         }>('recording-stopped', async (event) => {
+          if (event.payload.saved_natively) return;
           // Create promise that resolves when sessionStorage is set (prevents race condition)
           recordingStoppedDataRef.current = (async () => {
             const { folder_path, meeting_name, final_transcript, mlx_final_receipt } = event.payload;

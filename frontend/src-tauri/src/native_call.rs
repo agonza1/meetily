@@ -1,13 +1,25 @@
 #[repr(C)]
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(crate) struct Activity {
+    // 0 marks active but unattributed streams (not safe as evidence of inactivity).
     pub(crate) family: i32,
     pub(crate) input: u32,
     pub(crate) output: u32,
 }
 
+pub(crate) fn confirms_inactive(rows: &[Activity], family: i32) -> bool {
+    rows.iter().all(|row| row.family > 0 &&
+        (row.family != family || (row.input == 0 && row.output == 0)))
+}
+
 #[tauri::command]
 pub(crate) async fn native_call_activity() -> Result<Vec<Activity>, String> {
+    tauri::async_runtime::spawn_blocking(read_activity)
+        .await
+        .map_err(|_| "Could not read audio process activity.".to_string())?
+}
+
+fn read_activity() -> Result<Vec<Activity>, String> {
     #[cfg(target_os = "macos")]
     {
         extern "C" {
@@ -27,19 +39,53 @@ pub(crate) async fn native_call_activity() -> Result<Vec<Activity>, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        return tauri::async_runtime::spawn_blocking(crate::audio::capture::pulse_enumerator::call_activity)
-            .await
-            .map_err(|_| "Could not read audio process activity.".to_string())?
+        return crate::audio::capture::pulse_enumerator::call_activity()
             .map_err(|_| "Could not read PulseAudio or PipeWire activity.".to_string());
     }
     #[cfg(target_os = "windows")]
     {
-        return tauri::async_runtime::spawn_blocking(windows_activity)
-            .await
-            .map_err(|_| "Could not read Windows audio sessions.".to_string())?;
+        return windows_activity();
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     Err("Call detection is unavailable on this platform.".into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EndOffer {
+    pub recording_id: uuid::Uuid,
+    pub seconds: u64,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EndCompletion {
+    recording_id: uuid::Uuid,
+    meeting_id: Option<String>,
+}
+
+static COMPLETIONS: std::sync::Mutex<Vec<EndCompletion>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn publish_completion<R: tauri::Runtime>(app: &tauri::AppHandle<R>, recording_id: uuid::Uuid, meeting_id: Option<String>) {
+    use tauri::Emitter;
+    {
+        let mut completions = COMPLETIONS.lock().unwrap();
+        if completions.iter().any(|result| result.recording_id == recording_id) {
+            return;
+        }
+        completions.push(EndCompletion { recording_id, meeting_id });
+    }
+    let _ = app.emit("native-call-end-completed", ());
+}
+
+#[tauri::command]
+pub(crate) async fn native_call_end_completions() -> Vec<EndCompletion> {
+    COMPLETIONS.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub(crate) async fn acknowledge_native_call_end(recording_id: uuid::Uuid) {
+    COMPLETIONS.lock().unwrap().retain(|result| result.recording_id != recording_id);
 }
 
 #[cfg(target_os = "windows")]
@@ -55,4 +101,19 @@ fn windows_activity() -> Result<Vec<Activity>, String> {
     }
     rows.truncate(count as usize);
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn either_owned_direction_or_unattributed_activity_blocks_expiry() {
+        let row = |family, input, output| Activity { family, input, output };
+        assert!(confirms_inactive(&[], 1));
+        assert!(confirms_inactive(&[row(2, 1, 1)], 1));
+        assert!(!confirms_inactive(&[row(1, 1, 0)], 1));
+        assert!(!confirms_inactive(&[row(1, 0, 1)], 1));
+        assert!(!confirms_inactive(&[row(0, 1, 0)], 1));
+    }
 }

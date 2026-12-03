@@ -6,7 +6,7 @@
 
 // Only merge helpers inside the same outer app bundle and parent chain.
 static int bundle(pid_t pid, char *path) {
-    if (proc_pidpath(pid, path, PROC_PIDPATHINFO_MAXSIZE) <= 0) return 0;
+    if (proc_pidpath(pid, path, PROC_PIDPATHINFO_MAXSIZE) <= 0) return -1;
     char *end = strstr(path, ".app/");
     if (!end) return 0;
     end[4] = 0;
@@ -27,16 +27,19 @@ static int is_krisp_bridge(const char *outer_app) {
 
 static pid_t family(pid_t pid, const char *own) {
     char app[PROC_PIDPATHINFO_MAXSIZE], parent[PROC_PIDPATHINFO_MAXSIZE];
-    if (!bundle(pid, app) || !strcmp(app, own) || is_krisp_bridge(app)) return 0;
+    if (pid <= 1 || pid == getpid()) return 0;
+    int bundled = bundle(pid, app);
+    if (bundled < 0) return -1;
+    if (!bundled || !strcmp(app, own) || is_krisp_bridge(app)) return 0;
     pid_t root = pid;
     for (unsigned depth = 0; pid > 1 && depth < 64; depth++) {
         if (pid == getpid()) return 0;
         struct proc_bsdinfo info;
-        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return 0;
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return -1;
         pid = info.pbi_ppid;
-        if (bundle(pid, parent) && !strcmp(app, parent)) root = pid;
+        if (pid > 1 && bundle(pid, parent) > 0 && !strcmp(app, parent)) root = pid;
     }
-    return pid <= 1 ? root : 0;
+    return pid <= 1 ? root : -1;
 }
 
 static int scalar(AudioObjectID obj, UInt32 selector, UInt32 *out) {
@@ -68,7 +71,8 @@ int meetily_process_activity(struct activity *rows, unsigned capacity) {
             !scalar(ids[i], kAudioProcessPropertyIsRunningOutput, &output)) return -2;
         if (!(input || output)) continue;
         if (count >= capacity) return -2;
-        rows[count++] = (struct activity){root, input, output};
+        // Unattributed active streams are not evidence of a hang-up.
+        rows[count++] = (struct activity){root < 0 ? 0 : root, input, output};
     }
     return (int)count;
 }

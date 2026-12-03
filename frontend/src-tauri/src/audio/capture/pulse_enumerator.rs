@@ -15,7 +15,7 @@
 // TECH-02.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
@@ -393,7 +393,7 @@ fn call_activity_impl(mainloop: &mut Mainloop, context: &Context) -> Result<Vec<
     let source_cb = sources.clone();
     let sources_op = introspector.get_source_info_list(move |result| {
         collect_list_result(result, &mut source_cb.borrow_mut(), |info| {
-            info.monitor_of_sink.is_none().then_some(info.index)
+            Some((info.index, info.monitor_of_sink.is_some()))
         });
     });
     let capture = Rc::new(RefCell::new(Ok(Vec::new())));
@@ -415,14 +415,20 @@ fn call_activity_impl(mainloop: &mut Mainloop, context: &Context) -> Result<Vec<
     run_operation_to_completion(mainloop, &sources_op)?;
     run_operation_to_completion(mainloop, &capture_op)?;
     run_operation_to_completion(mainloop, &playback_op)?;
-    let microphones: HashSet<_> = sources.replace(Ok(Vec::new()))?.into_iter().collect();
+    let monitors: HashMap<_, _> = sources.replace(Ok(Vec::new()))?.into_iter().collect();
     let inputs = capture.replace(Ok(Vec::new()))?.into_iter()
-        .filter_map(|(pid, source)| microphones.contains(&source).then_some((pid, true)));
+        .filter_map(|(pid, source)| match monitors.get(&source) {
+            Some(true) => None,
+            Some(false) => Some((pid, true)),
+            None => Some((0, true)),
+        });
     let outputs = playback.replace(Ok(Vec::new()))?.into_iter().map(|pid| (pid, false));
     let mut families = HashMap::new();
     let mut activity = Vec::new();
     for (pid, input) in inputs.chain(outputs) {
-        let family = *families.entry(pid).or_insert_with(|| linux_call_family(pid));
+        let family = *families.entry(pid).or_insert_with(|| {
+            if pid == 0 { Some(0) } else { linux_call_family(pid).unwrap_or(Some(0)) }
+        });
         if let Some(family) = family {
             activity.push(Activity { family, input: u32::from(input), output: u32::from(!input) });
         }
@@ -434,13 +440,15 @@ fn stream_pid(proplist: &Proplist, corked: bool) -> Option<i32> {
     if corked {
         return None;
     }
-    let pid: i32 = proplist.get_str(properties::APPLICATION_PROCESS_ID)?.parse().ok()?;
-    (pid > 1 && pid as u32 != std::process::id()).then_some(pid)
+    let pid = proplist.get_str(properties::APPLICATION_PROCESS_ID)
+        .and_then(|pid| pid.parse::<i32>().ok()).filter(|&pid| pid > 1).unwrap_or(0);
+    (pid as u32 != std::process::id()).then_some(pid)
 }
 
 // Audio input and output can run in separate browser helpers. Only group
 // helpers with an ancestor from the same executable.
-fn linux_call_family(mut pid: i32) -> Option<i32> {
+// Outer None means unknown; inner None means an intentionally excluded helper.
+fn linux_call_family(mut pid: i32) -> Option<Option<i32>> {
     let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let mut family = pid;
     for _ in 0..64 {
@@ -448,10 +456,10 @@ fn linux_call_family(mut pid: i32) -> Option<i32> {
         let (_, fields) = stat.rsplit_once(')')?;
         let parent: i32 = fields.split_whitespace().nth(1)?.parse().ok()?;
         if parent as u32 == std::process::id() {
-            return None;
+            return Some(None);
         }
         if parent <= 1 {
-            return Some(family);
+            return Some(Some(family));
         }
         if std::fs::read_link(format!("/proc/{parent}/exe")).is_ok_and(|path| path == executable) {
             family = parent;

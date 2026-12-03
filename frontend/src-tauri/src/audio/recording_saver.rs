@@ -24,6 +24,24 @@ pub struct TranscriptSegment {
     pub sequence_id: u64,
 }
 
+pub(super) fn upsert_transcript_segment(buffer: &Mutex<Vec<TranscriptSegment>>, segment: TranscriptSegment) {
+    let mut segments = buffer.lock().unwrap();
+    if let Some(existing) = segments.iter_mut().find(|row| row.sequence_id == segment.sequence_id) {
+        *existing = segment;
+    } else {
+        segments.push(segment);
+    }
+}
+
+pub(super) fn live_save_payload(mut segments: Vec<TranscriptSegment>) -> Vec<serde_json::Value> {
+    segments.sort_unstable_by_key(|row| row.sequence_id);
+    segments.into_iter().map(|row| serde_json::json!({
+        "id": row.id, "text": row.text, "timestamp": row.display_time,
+        "audio_start_time": row.audio_start_time, "audio_end_time": row.audio_end_time,
+        "duration": row.duration, "sequence_id": row.sequence_id,
+    })).collect()
+}
+
 /// Meeting metadata structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeetingMetadata {
@@ -92,21 +110,7 @@ impl RecordingSaver {
     /// Add or update a structured transcript segment (upserts based on sequence_id)
     /// Also saves incrementally to disk
     pub fn add_transcript_segment(&self, segment: TranscriptSegment) {
-        if let Ok(mut segments) = self.transcript_segments.lock() {
-            // Check if segment with same sequence_id exists (update it)
-            if let Some(existing) = segments.iter_mut().find(|s| s.sequence_id == segment.sequence_id) {
-                *existing = segment.clone();
-                info!("Updated transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
-            } else {
-                // New segment, add it
-                segments.push(segment.clone());
-                info!("Added new transcript segment {} (seq: {}) - total segments: {}",
-                      segment.id, segment.sequence_id, segments.len());
-            }
-        } else {
-            error!("Failed to lock transcript segments for adding segment {}", segment.id);
-        }
+        upsert_transcript_segment(&self.transcript_segments, segment);
 
         // NEW: Save incrementally to disk
         if let Some(folder) = &self.meeting_folder {
@@ -114,6 +118,10 @@ impl RecordingSaver {
                 warn!("Failed to write incremental transcript update");
             }
         }
+    }
+
+    pub(super) fn transcript_buffer(&self) -> Arc<Mutex<Vec<TranscriptSegment>>> {
+        self.transcript_segments.clone()
     }
 
     /// Legacy method for backward compatibility - converts text to basic segment
@@ -343,6 +351,14 @@ impl RecordingSaver {
         }
     }
 
+    fn flush_transcript_only(&self) -> Result<()> {
+        if let Some(folder) = &self.meeting_folder {
+            // The stop drain can append rows directly to the shared buffer.
+            self.write_transcripts_json(folder)?;
+        }
+        Ok(())
+    }
+
     /// Stop and save using incremental saving approach
     ///
     /// # Arguments
@@ -368,7 +384,7 @@ impl RecordingSaver {
 
         if !should_save_audio {
             info!("⚠️  No audio saver initialized (auto-save was disabled) - skipping audio finalization");
-            info!("✅ Transcripts and metadata already saved incrementally");
+            self.flush_transcript_only().map_err(|e| format!("Failed to save transcripts: {e}"))?;
             return Ok(None);
         }
 
@@ -474,5 +490,43 @@ impl RecordingSaver {
 impl Default for RecordingSaver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::repositories::transcript::{FolderTranscriptMode, TranscriptsRepository};
+
+    #[tokio::test]
+    async fn call_end_transcript_only_preserves_drained_tail_in_folder_and_sqlite() {
+        let folder = tempfile::tempdir().unwrap();
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let saver = RecordingSaver { meeting_folder: Some(folder.path().to_owned()), ..RecordingSaver::new() };
+        let segment = |sequence_id, text: &str| TranscriptSegment {
+            id: format!("seg_{sequence_id}"), text: text.into(), audio_start_time: 0.0,
+            audio_end_time: 1.0, duration: 1.0, display_time: "00:00".into(),
+            confidence: 1.0, sequence_id,
+        };
+        saver.add_transcript_segment(segment(1, "synthetic start"));
+        let path = folder.path().join("transcripts.json");
+        let before_drain = std::fs::read_to_string(&path).unwrap();
+        upsert_transcript_segment(&saver.transcript_buffer(), segment(2, "synthetic tail"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_drain);
+
+        let input = live_save_payload(saver.get_transcript_segments()).into_iter()
+            .map(|row| serde_json::from_value(row).unwrap()).collect();
+        saver.flush_transcript_only().unwrap();
+        let id = TranscriptsRepository::save_finalized_recording(
+            &pool, "Synthetic call", input, Some(folder.path().to_str().unwrap().into()), FolderTranscriptMode::PatchLive,
+        ).await.unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["total_segments"], 2);
+        assert_eq!(saved["segments"][1]["text"], "synthetic tail");
+        let rows: Vec<String> = sqlx::query_scalar("SELECT transcript FROM transcripts WHERE meeting_id=? ORDER BY rowid")
+            .bind(id).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows, ["synthetic start", "synthetic tail"]);
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
     }
 }
