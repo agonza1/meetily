@@ -97,7 +97,7 @@ pub async fn start_retranscription<R: Runtime>(
     provider: Option<String>,
 ) -> Result<RetranscriptionResult> {
     // Acquire guard - ensures flag is cleared even on panic/early return
-    let _guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
+    let guard = RetranscriptionGuard::acquire().map_err(|e| anyhow!(e))?;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         super::diarization::yield_to_transcription();
@@ -113,11 +113,12 @@ pub async fn start_retranscription<R: Runtime>(
     // Unload the engine after the batch job (success, failure, or cancellation)
     super::common::unload_engine_after_batch(use_parakeet).await;
 
-    // Guard will automatically clear flag on drop
-    // No need for manual: RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
+    drop(guard);
 
     match &result {
         Ok(res) => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            super::diarization::after_save(app.clone(), res.meeting_id.clone());
             let _ = app.emit(
                 "retranscription-complete",
                 serde_json::json!({
@@ -466,6 +467,9 @@ async fn run_retranscription<R: Runtime>(
         .map_err(|e| anyhow!("Failed to insert transcript: {}", e))?;
     }
 
+    if RETRANSCRIPTION_CANCELLED.load(Ordering::SeqCst) {
+        return Err(anyhow!("Retranscription cancelled"));
+    }
     tx.commit().await
         .map_err(|e| anyhow!("Failed to commit transaction: {}", e))?;
 

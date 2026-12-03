@@ -10,7 +10,7 @@ import type { PaginatedTranscriptsResponse, Transcript } from '@/types';
 
 type Progress = {
   meeting_id: string;
-  stage: 'preparing' | 'downloading' | 'decoding' | 'analyzing' | 'complete' | 'failed' | 'cancelled';
+  stage: 'queued' | 'preparing' | 'downloading' | 'decoding' | 'analyzing' | 'complete' | 'failed' | 'cancelled' | 'skipped';
   current: number;
   total?: number;
   error?: string;
@@ -27,7 +27,7 @@ type SpeakerState = {
   job?: Progress;
 };
 
-const working = (job?: Progress) => !!job && !['complete', 'failed', 'cancelled'].includes(job.stage);
+const working = (job?: Progress) => !!job && !['complete', 'failed', 'cancelled', 'skipped'].includes(job.stage);
 const button = 'rounded border border-gray-300 bg-white px-2.5 py-1.5 font-medium hover:bg-gray-100 disabled:opacity-50';
 function clock(sample: number) {
   const seconds = Math.floor(sample / 16000);
@@ -54,17 +54,34 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
 
   useEffect(() => {
     let disposed = false;
-    let receivedEvent = false;
+    let revision = 0;
+    let queueRevision = 0;
+    const refresh = () => {
+      const requestedAt = revision;
+      return load().then(value => {
+        if (disposed) return;
+        setState(value);
+        // A different meeting's active progress can coexist with this meeting's queued job.
+        const ownQueue = value.job?.meeting_id === meetingId && value.job.stage === 'queued';
+        if (requestedAt === revision || (ownQueue && requestedAt >= queueRevision)) setJob(value.job);
+      });
+    };
     const subscription = listen<Progress>('speaker-progress', ({ payload }) => {
       if (disposed) return;
-      receivedEvent = true;
-      setJob(payload);
-      if (!working(payload)) {
-        setCancelling(false);
-        void load().then(value => { if (!disposed) setState(value); }).catch(() => {});
+      if (payload.stage === 'queued' && payload.meeting_id !== meetingId) return;
+      revision++;
+      if (payload.meeting_id === meetingId || !working(payload)) queueRevision = revision;
+      if (payload.stage === 'queued' || !working(payload)) {
+        if (payload.meeting_id === meetingId && !working(payload)) {
+          setCancelling(false);
+          setJob(payload);
+        }
+        void refresh().catch(() => {});
         if (payload.meeting_id === meetingId && payload.stage === 'complete') {
           void refreshRows.current?.().catch(() => { if (!disposed) setError('Labels saved. Reopen the meeting to refresh the transcript.'); });
         }
+      } else {
+        setJob(previous => working(previous) && previous?.meeting_id === meetingId && payload.meeting_id !== meetingId ? previous : payload);
       }
     });
     const labels = listen<string>('speaker-labels-changed', ({ payload }) => {
@@ -73,12 +90,7 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
       void Promise.all([refreshNames, refreshRows.current?.()])
         .catch(() => { if (!disposed) setError('Name saved. Reopen the meeting to refresh the transcript.'); });
     });
-    void Promise.all([subscription, labels]).then(load).then(value => {
-      if (!disposed) {
-        setState(value);
-        if (!receivedEvent) setJob(value.job);
-      }
-    }).catch(() => {}); // Older builds and other platforms do not expose this command.
+    void Promise.all([subscription, labels]).then(refresh).catch(() => {}); // Older builds and other platforms do not expose this command.
     return () => {
       disposed = true;
       for (const pending of [subscription, labels]) void pending.then(unlisten => unlisten()).catch(() => {});
@@ -122,6 +134,7 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
   const names = Object.entries(state.speakers);
   const status = ownJob?.stage === 'downloading'
     ? `Downloading local speaker pack (${Math.floor(100 * ownJob.current / (ownJob.total || 1))}%)`
+    : ownJob?.stage === 'queued' ? 'Waiting for recording or analysis to finish.'
     : ownJob?.stage === 'decoding' ? `Preparing saved audio (${ownJob.current}s)`
     : ownJob?.stage === 'analyzing' ? `Analyzing on this Mac (${ownJob.current}s elapsed)`
     : ownJob?.stage === 'preparing' ? 'Preparing local speaker analysis'
@@ -155,7 +168,7 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
         <input type="checkbox" checked={state.automatic} disabled={saving} onChange={event => {
           const enabled = event.target.checked;
           void perform(async () => { await invoke('speaker_set_automatic', { enabled }); setState(await load()); });
-        }} /> Analyze after saving new recordings and imports
+        }} /> Analyze after transcription finishes
       </label>}
       {(status || (busy && !ownJob)) && <p role="status" className="mt-1 text-xs">{status || 'A different meeting is being analyzed.'}</p>}
       {error && <p role="alert" className="mt-1 text-xs text-red-700">{error}</p>}
