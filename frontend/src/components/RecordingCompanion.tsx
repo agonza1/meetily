@@ -14,6 +14,7 @@ import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { recordingService } from '@/services/recordingService';
 import { nativeKey, parseNative, publishNativeStatus } from '@/lib/nativeCallDetection';
 import { useNativeCalls } from '@/hooks/useNativeCalls';
+import { usePlatform } from '@/hooks/usePlatform';
 import { respondToNativeCallEnd, useNativeCallEnd } from '@/hooks/useNativeCallEnd';
 import {
   COMPANION_ACTION, COMPANION_REQUEST, COMPANION_SNAPSHOT, COMPANION_WINDOW,
@@ -58,8 +59,9 @@ function DesktopRecordingControls() {
   const finalizing = state.isStopping || state.isProcessing || state.isSaving || pending === 'stop';
   const statusError = state.status === RecordingStatus.ERROR ? state.statusMessage : undefined;
   const busy = finalizing || state.isStartingRecording || state.status === RecordingStatus.COMPLETED || pending !== null;
-  const nativeCall = useNativeCalls(native, state.isRecording || busy,
-    (guard, automaticFamily) => void run('start', guard, automaticFamily));
+  const usePanel = usePlatform() === 'macos';
+  const nativeCall = useNativeCalls(native, state.isRecording || busy, usePanel,
+    (guard, automaticFamily) => run('start', guard, automaticFamily));
   const endOffer = useNativeCallEnd();
   const nativeStatus = nativeCall.offer ? nativeCall.status : statusError ?? controlError ?? nativeCall.status;
   const nativeFamily = nativeCall.offer?.family ?? null;
@@ -113,7 +115,10 @@ function DesktopRecordingControls() {
       handle(action) {
         if (!isCompanionAction(action)) return;
         if (action.type === 'native-offer') {
-          if (nativeFamily === action.family && !busy) nativeCall.claim(action.family, action.record);
+          // The panel may have sent Cancel just as the countdown expired.
+          if ((usePanel && !action.record) || (nativeFamily === action.family && !busy)) {
+            nativeCall.claim(action.family, action.record);
+          }
           return;
         }
         if (action.type === 'settings') {

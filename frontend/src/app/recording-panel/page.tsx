@@ -14,6 +14,7 @@ import {
   COMPANION_ACTION,
   COMPANION_REQUEST,
   COMPANION_SNAPSHOT,
+  COMPANION_VISIBLE_CALL,
   COMPANION_WINDOW,
   type CompanionAction,
   type CompanionSnapshot,
@@ -39,6 +40,10 @@ function formatElapsed(seconds: number) {
 
 function hidePanel() {
   void getCurrentWindow().hide().catch(console.error);
+}
+
+function reportVisibleCall(family: number | null) {
+  void emitTo('main', COMPANION_VISIBLE_CALL, family).catch(console.error);
 }
 
 function AudioSource({ kind, device, available }: {
@@ -107,6 +112,24 @@ export default function RecordingCompanionPage() {
       window.removeEventListener('keydown', onKeyDown);
     };
   }, []);
+
+  useEffect(() => {
+    const family = snapshot?.native.autoStart ? snapshot.nativeFamily : null;
+    const report = () => {
+      if (document.hidden || !document.hasFocus()) reportVisibleCall(null);
+      else if (family !== null) reportVisibleCall(family);
+    };
+    const blur = () => reportVisibleCall(null);
+    report();
+    window.addEventListener('focus', report);
+    window.addEventListener('blur', blur);
+    document.addEventListener('visibilitychange', report);
+    return () => {
+      window.removeEventListener('focus', report);
+      window.removeEventListener('blur', blur);
+      document.removeEventListener('visibilitychange', report);
+    };
+  }, [snapshot?.native.autoStart, snapshot?.nativeFamily]);
 
   function send(action: CompanionAction) {
     setDeliveryError(false);

@@ -4,6 +4,7 @@ export const COMPANION_WINDOW = 'recording-panel';
 export const COMPANION_SNAPSHOT = 'recording-companion-snapshot';
 export const COMPANION_REQUEST = 'recording-companion-request';
 export const COMPANION_ACTION = 'recording-companion-action';
+export const COMPANION_VISIBLE_CALL = 'recording-companion-visible-call';
 
 export type CompanionSnapshot = {
   phase: 'idle' | 'starting' | 'recording' | 'paused' | 'saving' | 'error';
