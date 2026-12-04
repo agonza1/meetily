@@ -762,6 +762,27 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     #[cfg(target_os = "macos")]
     let mic_device = resolve_mic_or_default(&app, mic_device_name.as_deref());
 
+    if let Some(family) = automatic_call_family {
+        // Model and device preparation can take several seconds after countdown expiry.
+        let activity = crate::native_call::native_call_activity().await?;
+        let still_enabled = {
+            let control = CALL_END.lock().unwrap();
+            control.enabled && Some(control.generation) == end_generation
+        };
+        #[cfg(target_os = "macos")]
+        let offer_focused = app
+            .get_webview_window("recording-panel")
+            .is_some_and(|panel| matches!(panel.is_visible(), Ok(true)) && matches!(panel.is_focused(), Ok(true)));
+        #[cfg(not(target_os = "macos"))]
+        let offer_focused = app
+            .get_webview_window("main")
+            .is_some_and(|main| matches!(main.is_visible(), Ok(true)) && matches!(main.is_focused(), Ok(true)));
+        if !still_enabled || !offer_focused || !crate::native_call::confirms_duplex(&activity, family) {
+            info!("Automatic recording cancelled before capture because call activity or consent changed");
+            return Err("Call activity or consent changed before capture. Start manually if needed.".into());
+        }
+    }
+
     // Async-first approach for custom devices - no more blocking operations!
     info!("🚀 Starting async recording initialization with custom devices");
 
@@ -1024,7 +1045,7 @@ async fn monitor_call_end<R: Runtime>(app: AppHandle<R>, family: i32, id: uuid::
                 // Opening the panel is best effort; never make sampling wait for a window.
                 tauri::async_runtime::spawn(async move {
                     if native_call_end_offer().await.is_some_and(|offer| offer.recording_id == id) {
-                        let _ = crate::tray::open_recording_companion(app).await;
+                        let _ = crate::tray::open_recording_companion(app, None).await;
                     }
                 });
             }

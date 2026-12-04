@@ -493,10 +493,11 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     automatic_call_family: Option<i32>,
 ) -> Result<(), String> {
     log_info!(
-        "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
+        "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}, automatic={}",
         mic_device_name.is_some(),
         system_device_name.is_some(),
-        meeting_name.is_some()
+        meeting_name.is_some(),
+        automatic_call_family.is_some()
     );
     let meeting_name_for_notification = meeting_name.clone();
     let recording_result = if let Some(family) = automatic_call_family {

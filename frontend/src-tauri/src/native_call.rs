@@ -7,6 +7,12 @@ pub(crate) struct Activity {
     pub(crate) output: u32,
 }
 
+pub(crate) fn confirms_duplex(rows: &[Activity], family: i32) -> bool {
+    family > 0
+        && rows.iter().any(|row| row.family == family && row.input != 0)
+        && rows.iter().any(|row| row.family == family && row.output != 0)
+}
+
 pub(crate) fn confirms_inactive(rows: &[Activity], family: i32) -> bool {
     rows.iter().all(|row| row.family > 0 &&
         (row.family != family || (row.input == 0 && row.output == 0)))
@@ -106,6 +112,16 @@ fn windows_activity() -> Result<Vec<Activity>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_start_requires_fresh_duplex_from_the_same_family() {
+        let row = |family, input, output| Activity { family, input, output };
+        assert!(confirms_duplex(&[row(1, 1, 0), row(1, 0, 1)], 1));
+        assert!(!confirms_duplex(&[row(1, 1, 0), row(2, 0, 1)], 1));
+        assert!(!confirms_duplex(&[row(1, 0, 1)], 1));
+        assert!(!confirms_duplex(&[], 1));
+        assert!(!confirms_duplex(&[row(0, 1, 1)], 0));
+    }
 
     #[test]
     fn either_owned_direction_or_unattributed_activity_blocks_expiry() {

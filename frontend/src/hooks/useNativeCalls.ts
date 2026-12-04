@@ -94,7 +94,8 @@ export function useNativeCalls(
         setOffer(next);
         if (next && presented !== next.family) {
           panelFamily.current = null;
-          await invoke(usePanel ? 'open_recording_companion' : 'open_recording_companion_settings');
+          if (usePanel) await invoke('open_recording_companion', { focus: false });
+          else await invoke('open_recording_companion_settings');
         } else if (next?.seconds === 0) claim(next.family, true, true);
         presented = next?.family;
       } catch (err) {

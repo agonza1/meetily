@@ -71,7 +71,7 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 fn toggle_recording_panel<R: Runtime>(app: &AppHandle<R>, rect: Rect) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window(RECORDING_PANEL) {
         if window.is_visible()? {
-            return window.hide();
+            return if window.is_focused()? { window.hide() } else { window.set_focus() };
         }
     }
 
@@ -85,17 +85,18 @@ fn toggle_recording_panel<R: Runtime>(app: &AppHandle<R>, rect: Rect) -> tauri::
         }
         _ => None,
     };
-    show_recording_panel(app, Some(rect), clicked_monitor.or(primary))
+    show_recording_panel(app, Some(rect), clicked_monitor.or(primary), true)
 }
 
 fn show_recording_panel<R: Runtime>(
     app: &AppHandle<R>,
     rect: Option<Rect>,
     monitor: Option<Monitor>,
+    focus: bool,
 ) -> tauri::Result<()> {
     let window = if let Some(window) = app.get_webview_window(RECORDING_PANEL) {
         if window.is_visible()? {
-            return window.set_focus();
+            return if focus { window.set_focus() } else { Ok(()) };
         }
         window
     } else {
@@ -163,12 +164,29 @@ fn show_recording_panel<R: Runtime>(
     } else {
         window.center()?;
     }
+    #[cfg(target_os = "macos")]
+    if !focus {
+        // Tauri's show() makes the window key on macOS. A detector offer must
+        // leave the meeting app focused until the user interacts with the panel.
+        let ns_window = window.ns_window()?.cast::<objc::runtime::Object>();
+        // Both callers run on the main thread, and the webview owns this window.
+        #[allow(unexpected_cfgs)]
+        unsafe {
+            use objc::{msg_send, sel, sel_impl};
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
+        return Ok(());
+    }
+
     window.show()?;
-    window.set_focus()
+    if focus { window.set_focus() } else { Ok(()) }
 }
 
 #[tauri::command]
-pub(crate) async fn open_recording_companion<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+pub(crate) async fn open_recording_companion<R: Runtime>(
+    app: AppHandle<R>,
+    focus: Option<bool>,
+) -> Result<(), String> {
     let (send, receive) = tokio::sync::oneshot::channel();
     let panel_app = app.clone();
     app.run_on_main_thread(move || {
@@ -185,7 +203,7 @@ pub(crate) async fn open_recording_companion<R: Runtime>(app: AppHandle<R>) -> R
                 Some(main) => main.current_monitor()?.or(primary),
                 None => primary,
             };
-            show_recording_panel(&panel_app, rect, monitor)
+            show_recording_panel(&panel_app, rect, monitor, focus.unwrap_or(true))
         })());
     })
     .map_err(|error| error.to_string())?;

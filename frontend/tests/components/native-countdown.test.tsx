@@ -158,7 +158,9 @@ for (const scenario of ['automatic', 'cancel', 'detect-only', 'disabled', 'hidde
         return;
       }
       expect(delivered!).toMatchObject({ nativeFamily: 11 });
-      expect(calls.filter(call => call.cmd === 'open_recording_companion')).toHaveLength(1);
+      expect(calls.filter(call => call.cmd === 'open_recording_companion')).toEqual([
+        { cmd: 'open_recording_companion', args: { focus: false } },
+      ]);
       expect(calls.some(call => call.cmd === 'open_recording_companion_settings')).toBe(false);
       if (scenario === 'detect-only') {
         expect(delivered!).toMatchObject({ nativeStatus: expect.stringContaining('Start recording') });
