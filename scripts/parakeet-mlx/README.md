@@ -1,6 +1,6 @@
-# Apple Silicon final transcription
+# Apple Silicon transcription
 
-Build the optional Parakeet MLX helper on an Apple Silicon Mac. Use a separate Python 3.12 environment and run these commands from the repository root.
+To package the Parakeet MLX helper locally, build it on an Apple Silicon Mac. Use a separate Python 3.12 environment and run these commands from the repository root.
 
 ```sh
 uv venv --python 3.12 /path/to/mlx-build-env
@@ -11,8 +11,8 @@ cd frontend
 pnpm tauri build --target aarch64-apple-darwin --config src-tauri/tauri.parakeet-mlx.conf.json
 ```
 
-For a signed build, set `APPLE_SIGNING_IDENTITY` when freezing the helper. The helper ships with its own runtime. Download and select **Lightning (MLX)** in **Settings → Transcription**.
+The Apple Silicon Mac build includes the helper. Setup defaults to **Lightning (MLX)** when the helper is bundled, and downloads only the selected transcription model. Existing selections are kept. You can switch in **Settings → Transcription**.
 
-With **Lightning (MLX)** selected, Meetily uses Lightning for live captions and the downloaded MLX model for the final transcript after recording stops. It processes 24-second audio regions using three seconds of context on both sides. The CPU final pass is used if the helper or model is unavailable or the MLX run fails. This requires saved recording audio.
+With **Lightning (MLX)** selected, Meetily uses the same local MLX model for live captions and the final transcript. Live captions show a draft during speech and settle at a pause or after a bounded window. After recording stops, Meetily processes saved audio in 24-second regions with three seconds of context on both sides. If the final pass fails, Meetily keeps the settled live transcript.
 
 The helper uses the [Parakeet MLX implementation](https://github.com/senstella/parakeet-mlx) and the [Parakeet v3 MLX model](https://huggingface.co/mlx-community/parakeet-tdt-0.6b-v3). FFmpeg decodes audio in Meetily. The helper reads only local model files and receives audio through its input pipe.

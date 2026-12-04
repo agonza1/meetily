@@ -1,7 +1,5 @@
 import { useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { DEFAULT_PARAKEET_MODEL } from '@/constants/modelDefaults';
-import { PARAKEET_MLX_MODEL } from '@/lib/parakeet';
 
 export interface RawModelInfo {
   name: string;
@@ -23,11 +21,7 @@ interface TranscriptModelConfig {
 
 export function getDefaultTranscriptionModel(models: ModelOption[], config?: TranscriptModelConfig) {
   const provider = config?.provider === 'localWhisper' ? 'whisper' : config?.provider;
-  // The MLX option only runs after recording. Offline audio tools use Lightning.
-  const name = provider === 'parakeet' && config?.model === PARAKEET_MLX_MODEL
-    ? DEFAULT_PARAKEET_MODEL
-    : config?.model;
-  return models.find(model => model.provider === provider && model.name === name) ?? models[0];
+  return models.find(model => model.provider === provider && model.name === config?.model) ?? models[0];
 }
 
 /**
