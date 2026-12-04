@@ -1,3 +1,5 @@
+import { DEFAULT_PARAKEET_MODEL } from '../constants/modelDefaults';
+
 // Types for Parakeet (NVIDIA NeMo) integration
 export interface ParakeetModelInfo {
   name: string;
@@ -53,6 +55,13 @@ export interface ModelDisplayInfo {
 
 export const PARAKEET_MLX_MODEL = 'parakeet-tdt-0.6b-v3-mlx';
 
+export function preferredParakeetModel(models: readonly { name: string }[], savedModel?: string): string {
+  if (savedModel && models.some(model => model.name === savedModel)) return savedModel;
+  return models.some(model => model.name === PARAKEET_MLX_MODEL)
+    ? PARAKEET_MLX_MODEL
+    : DEFAULT_PARAKEET_MODEL;
+}
+
 export const MODEL_DISPLAY_CONFIG: Record<string, ModelDisplayInfo> = {
   'parakeet-tdt-0.6b-v3-int8': {
     friendlyName: 'Lightning',
@@ -64,7 +73,7 @@ export const MODEL_DISPLAY_CONFIG: Record<string, ModelDisplayInfo> = {
   [PARAKEET_MLX_MODEL]: {
     friendlyName: 'Lightning (MLX)',
     icon: '⚡',
-    tagline: 'MLX final transcript after Stop · Live captions use Lightning',
+    tagline: 'Apple Silicon GPU · Live captions and final transcript',
     tier: 'fastest'
   },
   'parakeet-tdt-0.6b-v2-int8': {

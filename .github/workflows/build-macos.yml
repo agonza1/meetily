@@ -155,6 +155,11 @@ jobs:
           path: frontend/src-tauri/binaries/ffmpeg-*
           key: ${{ runner.os }}-ffmpeg-${{ hashFiles('frontend/src-tauri/build.rs', 'frontend/src-tauri/build/ffmpeg.rs') }}
 
+      - name: Package Parakeet MLX
+        uses: ./.github/actions/build-parakeet-mlx
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ github.event.inputs.sign-build == 'true' && env.CERT_ID || '' }}
+
       - name: Build Tauri app (with code signing)
         if: ${{ github.event.inputs.sign-build == 'true' }}
         uses: tauri-apps/tauri-action@v0
@@ -179,7 +184,7 @@ jobs:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
-          args: --target aarch64-apple-darwin ${{ steps.build-profile.outputs.args }}
+          args: --target aarch64-apple-darwin --config src-tauri/tauri.parakeet-mlx.conf.json ${{ steps.build-profile.outputs.args }}
 
       - name: Build Tauri app (unsigned)
         if: ${{ github.event.inputs.sign-build != 'true' }}
@@ -197,7 +202,7 @@ jobs:
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         with:
           projectPath: frontend
-          args: --target aarch64-apple-darwin ${{ steps.build-profile.outputs.args }}
+          args: --target aarch64-apple-darwin --config src-tauri/tauri.parakeet-mlx.conf.json ${{ steps.build-profile.outputs.args }}
 
       - name: Verify build artifacts
         run: |

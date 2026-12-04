@@ -28,13 +28,6 @@ impl Drop for Decoder {
 
 /// Return text with start and end times in milliseconds. PCM memory stays bounded
 /// regardless of recording length. Output is discarded if any window fails.
-pub(crate) fn transcribe_saved_audio(
-    path: &Path,
-    decode: impl FnMut(Vec<f32>) -> Result<TimestampedResult>,
-) -> Result<Transcript> {
-    transcribe_saved_audio_with_context(path, 1, decode)
-}
-
 pub(crate) fn transcribe_saved_audio_with_context(
     path: &Path,
     edge_seconds: usize,
@@ -89,7 +82,7 @@ fn milliseconds(sample: usize) -> f64 {
     sample as f64 * 1000.0 / RATE as f64
 }
 
-fn owned_text(
+pub(super) fn owned_text(
     result: TimestampedResult,
     origin: usize,
     start: usize,
