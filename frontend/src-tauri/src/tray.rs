@@ -71,7 +71,7 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 fn toggle_recording_panel<R: Runtime>(app: &AppHandle<R>, rect: Rect) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window(RECORDING_PANEL) {
         if window.is_visible()? {
-            return if window.is_focused()? { window.hide() } else { window.set_focus() };
+            return if window.is_focused()? { hide_recording_panel(&window) } else { window.set_focus() };
         }
     }
 
@@ -118,7 +118,7 @@ fn show_recording_panel<R: Runtime>(
         window.on_window_event(move |event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = panel.hide();
+                let _ = hide_recording_panel(&panel);
             }
             WindowEvent::Focused(false) => {
                 // Allow a status item click to finish toggling before hiding on blur.
@@ -126,7 +126,7 @@ fn show_recording_panel<R: Runtime>(
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     if matches!(panel.is_focused(), Ok(false)) {
-                        let _ = panel.hide();
+                        let _ = hide_recording_panel(&panel);
                     }
                 });
             }
@@ -213,10 +213,23 @@ pub(crate) async fn open_recording_companion<R: Runtime>(
         .map_err(|error| error.to_string())
 }
 
+fn hide_recording_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
+    crate::native_call::clear_native_call_start();
+    panel.hide()
+}
+
+#[tauri::command]
+pub(crate) fn hide_recording_companion<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    if let Some(panel) = app.get_webview_window(RECORDING_PANEL) {
+        hide_recording_panel(&panel).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn open_recording_companion_settings<R: Runtime>(app: AppHandle<R>) {
     if let Some(panel) = app.get_webview_window(RECORDING_PANEL) {
-        let _ = panel.hide();
+        let _ = hide_recording_panel(&panel);
     }
     focus_main_window(&app);
 }

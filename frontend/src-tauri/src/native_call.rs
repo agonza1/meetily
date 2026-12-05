@@ -7,6 +7,51 @@ pub(crate) struct Activity {
     pub(crate) output: u32,
 }
 
+// The countdown grants one start. Closing the panel or cancelling can revoke
+// that exact grant while model and device preparation is still in progress.
+struct StartPermit(std::sync::Mutex<Option<uuid::Uuid>>);
+
+impl StartPermit {
+    fn issue(&self) -> uuid::Uuid {
+        let permit = uuid::Uuid::new_v4();
+        *self.0.lock().unwrap() = Some(permit);
+        permit
+    }
+
+    fn take(&self, permit: uuid::Uuid) -> bool {
+        let mut pending = self.0.lock().unwrap();
+        if *pending != Some(permit) {
+            return false;
+        }
+        pending.take();
+        true
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().take();
+    }
+}
+
+static START_PERMIT: StartPermit = StartPermit(std::sync::Mutex::new(None));
+
+#[tauri::command]
+pub(crate) fn prepare_native_call_start() -> uuid::Uuid {
+    START_PERMIT.issue()
+}
+
+#[tauri::command]
+pub(crate) fn cancel_native_call_start(permit: uuid::Uuid) {
+    START_PERMIT.take(permit);
+}
+
+pub(crate) fn take_native_call_start(permit: uuid::Uuid) -> bool {
+    START_PERMIT.take(permit)
+}
+
+pub(crate) fn clear_native_call_start() {
+    START_PERMIT.clear();
+}
+
 pub(crate) fn confirms_duplex(rows: &[Activity], family: i32) -> bool {
     family > 0
         && rows.iter().any(|row| row.family == family && row.input != 0)
@@ -112,6 +157,21 @@ fn windows_activity() -> Result<Vec<Activity>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cancelled_or_hidden_countdown_cannot_start_after_native_preparation() {
+        let permits = StartPermit(std::sync::Mutex::new(None));
+        let cancelled = permits.issue();
+        assert!(permits.take(cancelled));
+        assert!(!permits.take(cancelled));
+
+        let hidden = permits.issue();
+        permits.clear();
+        let reopened = permits.issue();
+        assert!(!permits.take(hidden));
+        assert!(permits.take(reopened));
+        assert!(!permits.take(reopened));
+    }
 
     #[test]
     fn auto_start_requires_fresh_duplex_from_the_same_family() {

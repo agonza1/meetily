@@ -9,19 +9,27 @@ const mainVisible = () => document.hasFocus() && !document.hidden;
 
 async function panelVisible() {
   const panel = await Window.getByLabel(COMPANION_WINDOW);
-  return !!panel && await panel.isVisible() && await panel.isFocused();
+  return !!panel && await panel.isVisible();
+}
+
+type PendingStart = { family: number; canceled: boolean; permit: Promise<string> };
+
+function cancelStart(attempt: PendingStart) {
+  if (attempt.canceled) return;
+  attempt.canceled = true;
+  void attempt.permit.then(permit => invoke('cancel_native_call_start', { permit })).catch(console.error);
 }
 
 export function useNativeCalls(
   prefs: NativePrefs,
   occupied: boolean,
   usePanel: boolean,
-  start: (guard: () => Promise<boolean>, automaticFamily?: number) => Promise<void>,
+  start: (guard: () => Promise<boolean>, automaticFamily?: number, permit?: string) => Promise<void>,
 ) {
   const tracker = useRef(new NativeSessions());
-  const focusEpoch = useRef(0);
+  const presentationEpoch = useRef(0);
   const panelFamily = useRef<number | null>(null);
-  const pendingAuto = useRef<{ family: number; canceled: boolean } | null>(null);
+  const pendingAuto = useRef<PendingStart | null>(null);
   const [offer, setOffer] = useState<ReturnType<NativeSessions['sample']>>(null);
   const [error, setError] = useState('');
   const latest = useRef({ occupied, start, offer });
@@ -32,30 +40,41 @@ export function useNativeCalls(
   };
   const claim = (family: number, record: boolean, automatic = false) => {
     if (!record && pendingAuto.current?.family === family) {
-      pendingAuto.current.canceled = true;
+      cancelStart(pendingAuto.current);
       return;
     }
     if (!tracker.current.claim(family)) return;
     setOffer(null);
     if (!record || latest.current.occupied) return;
-    // Bind automatic consent to the uninterrupted focus interval at expiry,
+    // Bind the start to the same presentation that completed the countdown,
     // not the interval in which model preflight or the HAL read finishes.
-    const epoch = focusEpoch.current;
-    const attempt = automatic && usePanel ? { family, canceled: false } : null;
+    const epoch = presentationEpoch.current;
+    const attempt = automatic && usePanel
+      ? { family, canceled: false, permit: invoke<string>('prepare_native_call_start') }
+      : null;
     if (attempt) pendingAuto.current = attempt;
     const stillAuthorized = async () => !automatic ||
       ((usePanel ? panelFamily.current === family && await panelVisible() : mainVisible()) &&
-        epoch === focusEpoch.current);
-    void latest.current.start(async () => {
+        epoch === presentationEpoch.current);
+    const guard = async () => {
       if (!await stillAuthorized() || attempt?.canceled) return false;
       const rows = await invoke<Activity[]>('native_call_activity');
       if (!await stillAuthorized() || attempt?.canceled) return false;
       const consent = currentConsent();
       const same = rows.filter(row => row.family === family);
       return consent.enabled && (!automatic || consent.autoStart) && same.some(row => row.input) && same.some(row => row.output);
-    }, automatic ? family : undefined).finally(() => {
-      if (pendingAuto.current === attempt) pendingAuto.current = null;
-    });
+    };
+    void (async () => {
+      try {
+        const permit = attempt ? await attempt.permit : undefined;
+        if (!attempt?.canceled) await latest.current.start(guard, automatic ? family : undefined, permit);
+      } catch (err) {
+        setError(String(err));
+      } finally {
+        if (pendingAuto.current === attempt) pendingAuto.current = null;
+        if (attempt) cancelStart(attempt);
+      }
+    })();
   };
   useEffect(() => {
     setOffer(null);
@@ -64,13 +83,16 @@ export function useNativeCalls(
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     let presented: number | undefined;
-    const disarm = () => { focusEpoch.current++; tracker.current.disarm(); };
+    const disarm = () => { presentationEpoch.current++; tracker.current.disarm(); };
     panelFamily.current = null;
     let unlisten: (() => void) | undefined;
     if (usePanel) {
       void listen<number | null>(COMPANION_VISIBLE_CALL, ({ payload }) => {
         if (!alive || (payload !== null && payload !== latest.current.offer?.family)) return;
-        if (payload !== panelFamily.current) disarm();
+        if (payload !== panelFamily.current) {
+          disarm();
+          if (pendingAuto.current) cancelStart(pendingAuto.current);
+        }
         panelFamily.current = payload;
       }, { target: 'main' }).then(remove => {
         if (alive) unlisten = remove;
@@ -115,7 +137,7 @@ export function useNativeCalls(
     };
   }, [prefs.enabled, prefs.autoStart, usePanel]);
   const status = !prefs.enabled ? 'Native detection is off.' : error ? `${error} Manual recording remains available.` : offer ?
-    !prefs.autoStart ? 'Possible call detected. Start recording?' : offer.seconds === null ? (usePanel ? 'Focus the recording panel to begin the countdown.' : 'Focus Meetily to begin the countdown.') : `Recording starts in ${offer.seconds}s.` :
+    !prefs.autoStart ? 'Possible call detected. Start recording?' : offer.seconds === null ? (usePanel ? 'Waiting for the recording panel…' : 'Focus Meetily to begin the countdown.') : `Recording starts in ${offer.seconds}s.` :
     occupied ? 'Recording controls own this session.' : 'Waiting for sustained input and output from one external app.';
   return {
     offer: prefs.enabled && !occupied ? offer : null,

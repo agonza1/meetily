@@ -481,7 +481,7 @@ async fn start_recording_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None).await
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None, None).await
 }
 
 #[tauri::command]
@@ -491,6 +491,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
     automatic_call_family: Option<i32>,
+    automatic_call_permit: Option<uuid::Uuid>,
 ) -> Result<(), String> {
     log_info!(
         "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}, automatic={}",
@@ -506,7 +507,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
             mic_device_name,
             system_device_name,
             meeting_name,
-            Some(family),
+            Some((family, automatic_call_permit)),
         )
         .await
     } else if mic_device_name.is_none() && system_device_name.is_none() {
@@ -842,12 +843,15 @@ pub fn run() {
             audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
             native_call::native_call_activity,
+            native_call::prepare_native_call_start,
+            native_call::cancel_native_call_start,
             native_call::native_call_end_completions,
             native_call::acknowledge_native_call_end,
             audio::recording_commands::native_call_end_offer,
             audio::recording_commands::keep_native_call_recording,
             audio::recording_commands::set_native_call_end_enabled,
             tray::open_recording_companion,
+            tray::hide_recording_companion,
             tray::open_recording_companion_settings,
             audio::recording_commands::get_meeting_folder_path,
             // Reload sync commands (retrieve transcript history and meeting name)

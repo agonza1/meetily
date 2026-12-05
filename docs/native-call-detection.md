@@ -1,12 +1,12 @@
 # Call detection
 
-Enable **Detect possible calls** in Recordings settings or the recording panel. The optional **Start after visible countdown** setting allows Meetily to start recording automatically. Focus changes reset the countdown. Always get participants’ consent before recording.
+Enable **Detect possible calls** in Recordings settings or the recording panel. The optional **Start after visible countdown** setting allows Meetily to start recording automatically. On macOS, this countdown can run in the floating panel while you stay in the meeting app. Close the panel or choose **Cancel** to interrupt it. On Windows and Linux, focus changes reset the countdown. Always get participants’ consent before recording.
 
 After an automatic start, Meetily checks audio activity for the same app. When both the microphone and playback streams have been inactive for 15 seconds, the recording panel shows a five-second countdown. If the call stays inactive, Meetily stops and saves even if the recording is paused, the panel is closed, or Meetily is not focused. Choose **Stop and save** to finish right away, or **Keep recording** to turn off automatic stopping for that recording.
 
 The end check and save run in the desktop process; they do not depend on a window's timers. Turning off detection or automatic start disarms automatic stopping for the current recording. When Meetily returns to the foreground, it can show the saved meeting without saving it again.
 
-Meetily uses audio-session metadata from Core Audio on macOS, WASAPI on Windows, and PulseAudio or PipeWire’s PulseAudio compatibility service on Linux. Detection requires four seconds of concurrent input and playback from one application family. The app never reads audio samples for detection.
+Meetily uses audio-session metadata from Core Audio on macOS, WASAPI on Windows, and PulseAudio or PipeWire’s PulseAudio compatibility service on Linux. Detection requires four seconds of concurrent input and playback from one application family. A meeting lobby that opens both streams can trigger detection. The app never reads audio samples for detection.
 
 Some apps hold a stream open after hang-up or briefly release streams during a call. Browser tabs can share audio processes, and some apps do not expose enough metadata to attribute both streams. A remaining stream from the call app, unattributed activity, a missing snapshot, or a break in polling resets the countdown. Manual recording controls remain available. Previous Chrome integration settings do not enable call detection.
 

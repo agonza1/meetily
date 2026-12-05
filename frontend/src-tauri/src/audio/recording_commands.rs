@@ -682,7 +682,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
     meeting_name: Option<String>,
-    automatic_call_family: Option<i32>,
+    automatic_call: Option<(i32, Option<uuid::Uuid>)>,
 ) -> Result<(), String> {
     let end_generation = {
         let control = CALL_END.lock().unwrap();
@@ -762,25 +762,33 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     #[cfg(target_os = "macos")]
     let mic_device = resolve_mic_or_default(&app, mic_device_name.as_deref());
 
-    if let Some(family) = automatic_call_family {
+    if let Some((family, permit)) = automatic_call {
         // Model and device preparation can take several seconds after countdown expiry.
         let activity = crate::native_call::native_call_activity().await?;
-        let still_enabled = {
-            let control = CALL_END.lock().unwrap();
-            control.enabled && Some(control.generation) == end_generation
-        };
         #[cfg(target_os = "macos")]
-        let offer_focused = app
+        let offer_visible = app
             .get_webview_window("recording-panel")
-            .is_some_and(|panel| matches!(panel.is_visible(), Ok(true)) && matches!(panel.is_focused(), Ok(true)));
+            .is_some_and(|panel| matches!(panel.is_visible(), Ok(true)));
         #[cfg(not(target_os = "macos"))]
-        let offer_focused = app
+        let offer_visible = app
             .get_webview_window("main")
             .is_some_and(|main| matches!(main.is_visible(), Ok(true)) && matches!(main.is_focused(), Ok(true)));
-        if !still_enabled || !offer_focused || !crate::native_call::confirms_duplex(&activity, family) {
+        if !offer_visible || !crate::native_call::confirms_duplex(&activity, family) {
             info!("Automatic recording cancelled before capture because call activity or consent changed");
             return Err("Call activity or consent changed before capture. Start manually if needed.".into());
         }
+        // Agree on a single admission point with the settings command. If it
+        // disables automation first, this start cannot consume its permit.
+        let control = CALL_END.lock().unwrap();
+        if !control.enabled || Some(control.generation) != end_generation {
+            return Err("Automatic recording was cancelled.".into());
+        }
+        #[cfg(target_os = "macos")]
+        if !permit.is_some_and(crate::native_call::take_native_call_start) {
+            return Err("Automatic recording was cancelled.".into());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = permit;
     }
 
     // Async-first approach for custom devices - no more blocking operations!
@@ -788,7 +796,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
 
     // Create new recording manager
     let mut manager = RecordingManager::new();
-    if let Some(family) = automatic_call_family {
+    if let Some((family, _)) = automatic_call {
         let _ = manager
             .get_state()
             .automatic_call_owner
@@ -970,7 +978,11 @@ async fn save_stopped_recording<R: Runtime>(
 pub(crate) async fn set_native_call_end_enabled<R: Runtime>(app: AppHandle<R>, enabled: bool) {
     {
         let _manager = RECORDING_MANAGER.lock().unwrap();
-        CALL_END.lock().unwrap().set_enabled(enabled);
+        let mut control = CALL_END.lock().unwrap();
+        control.set_enabled(enabled);
+        if !enabled {
+            crate::native_call::clear_native_call_start();
+        }
     }
     if !enabled {
         let _ = app.emit("native-call-end-changed", ());

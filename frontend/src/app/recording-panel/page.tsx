@@ -3,7 +3,6 @@
 import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AudioLines, CircleAlert, LoaderCircle, Mic, Pause, Play, Settings, Square, Volume2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { CallEndPrompt } from '@/components/CallEndPrompt';
@@ -39,7 +38,8 @@ function formatElapsed(seconds: number) {
 }
 
 function hidePanel() {
-  void getCurrentWindow().hide().catch(console.error);
+  reportVisibleCall(null);
+  void invoke('hide_recording_companion').catch(console.error);
 }
 
 function reportVisibleCall(family: number | null) {
@@ -116,19 +116,12 @@ export default function RecordingCompanionPage() {
   useEffect(() => {
     const family = snapshot?.native.autoStart ? snapshot.nativeFamily : null;
     const report = () => {
-      if (document.hidden || !document.hasFocus()) reportVisibleCall(null);
+      if (document.hidden) reportVisibleCall(null);
       else if (family !== null) reportVisibleCall(family);
     };
-    const blur = () => reportVisibleCall(null);
     report();
-    window.addEventListener('focus', report);
-    window.addEventListener('blur', blur);
     document.addEventListener('visibilitychange', report);
-    return () => {
-      window.removeEventListener('focus', report);
-      window.removeEventListener('blur', blur);
-      document.removeEventListener('visibilitychange', report);
-    };
+    return () => document.removeEventListener('visibilitychange', report);
   }, [snapshot?.native.autoStart, snapshot?.nativeFamily]);
 
   function send(action: CompanionAction) {

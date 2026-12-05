@@ -61,19 +61,19 @@ function DesktopRecordingControls() {
   const busy = finalizing || state.isStartingRecording || state.status === RecordingStatus.COMPLETED || pending !== null;
   const usePanel = usePlatform() === 'macos';
   const nativeCall = useNativeCalls(native, state.isRecording || busy, usePanel,
-    (guard, automaticFamily) => run('start', guard, automaticFamily));
+    (guard, automaticFamily, permit) => run('start', guard, automaticFamily, permit));
   const endOffer = useNativeCallEnd();
   const nativeStatus = nativeCall.offer ? nativeCall.status : statusError ?? controlError ?? nativeCall.status;
   const nativeFamily = nativeCall.offer?.family ?? null;
   useEffect(() => publishNativeStatus(nativeStatus), [nativeStatus]);
-  async function run(action: 'start' | 'stop' | 'pause', guard?: () => Promise<boolean>, automaticFamily?: number) {
+  async function run(action: 'start' | 'stop' | 'pause', guard?: () => Promise<boolean>, automaticFamily?: number, permit?: string) {
     if (inFlight.current) return;
     inFlight.current = true;
     setControlError(null);
     setPending(action);
     try {
       if (action === 'start') {
-        await handleRecordingStart(automaticFamily, guard);
+        await handleRecordingStart(automaticFamily, guard, permit);
       } else if (action === 'stop') {
         if (await recordingService.stopRecording('') === 'stopped') await emit('recording-stop-complete', true);
       } else if (action === 'pause') {
