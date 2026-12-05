@@ -106,13 +106,15 @@ export class RecordingService {
     micDeviceName: string | null,
     systemDeviceName: string | null,
     meetingName: string,
-    automaticCallFamily?: number
+    automaticCallFamily?: number,
+    automaticCallPermit?: string,
   ): Promise<void> {
     return withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,
       meetingName,
       automaticCallFamily,
+      automaticCallPermit,
     }));
   }
 

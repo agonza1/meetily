@@ -1,19 +1,24 @@
 import React from 'react';
 import { afterAll, expect, mock, spyOn, test } from 'bun:test';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import type { CompanionSnapshot } from '../../src/lib/recordingCompanion';
+import { COMPANION_ACTION, COMPANION_SNAPSHOT, COMPANION_VISIBLE_CALL, type CompanionSnapshot } from '../../src/lib/recordingCompanion';
 import { RecordingStatus } from '../../src/contexts/RecordingStateContext';
 import { nativeKey } from '../../src/lib/nativeCallDetection';
 
-const paths = ['next/navigation', '@tauri-apps/api/core', '@tauri-apps/api/event',
+const paths = ['next/navigation', '@tauri-apps/api/core', '@tauri-apps/api/event', '@tauri-apps/api/window', '../../src/hooks/usePlatform',
   '../../src/contexts/RecordingStateContext', '../../src/contexts/ConfigContext', '../../src/hooks/useRecordingStart'];
 const originals = await Promise.all(paths.map(async path => [path, { ...await import(path) }] as const));
 afterAll(() => { for (const [path, exports] of originals) mock.module(path, () => exports); });
 
-const activity = [{ family: 11, input: 1, output: 1 }];
+const activity = [{ family: 11, input: 1, output: 0 }, { family: 11, input: 0, output: 1 }];
+let platform = 'linux';
+let panelShown = false;
+let starts = 0;
 let finalSnapshot: Promise<typeof activity> | undefined;
 let decision: Promise<boolean> | undefined;
 let automaticFamily: number | undefined;
+let automaticPermit: string | undefined;
+let nativeStartup: Promise<void> | undefined;
 let delivered: CompanionSnapshot | undefined;
 const stale = 'Previous recording failed';
 let activeRecording: string | undefined;
@@ -22,6 +27,10 @@ const listeners = new Map<string, (event: { payload: unknown }) => void>();
 const calls: { cmd: string; args: unknown }[] = [];
 
 mock.module('next/navigation', () => ({ useRouter: () => ({}) }));
+mock.module('../../src/hooks/usePlatform', () => ({ usePlatform: () => platform }));
+mock.module('@tauri-apps/api/window', () => ({ Window: { getByLabel: async () => ({
+  isVisible: async () => panelShown, isFocused: async () => false,
+}) } }));
 mock.module('@tauri-apps/api/core', () => ({
   isTauri: () => true,
   invoke: async (cmd: string, args: unknown) => {
@@ -29,6 +38,7 @@ mock.module('@tauri-apps/api/core', () => ({
       return finalSnapshot ?? activity;
     }
     calls.push({ cmd, args });
+    if (cmd === 'prepare_native_call_start') return 'test-permit';
     if (cmd === 'native_call_end_offer') return nativeOffer;
     return cmd === 'stop_recording' ? 'stopped' : null;
   },
@@ -39,7 +49,10 @@ mock.module('@tauri-apps/api/event', () => ({
     return () => { listeners.delete(event); };
   },
   emit: async (event: string, args: unknown) => { calls.push({ cmd: event, args }); },
-  emitTo: async (_window: string, _event: string, snapshot: CompanionSnapshot) => { delivered = snapshot; },
+  emitTo: async (_window: string, event: string, payload: unknown) => {
+    if (event === COMPANION_SNAPSHOT) delivered = payload as CompanionSnapshot;
+    else calls.push({ cmd: event, args: payload });
+  },
 }));
 mock.module('../../src/contexts/RecordingStateContext', () => ({
   useRecordingState: () => activeRecording
@@ -49,14 +62,17 @@ mock.module('../../src/contexts/RecordingStateContext', () => ({
 mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({}) }));
 let finishSnapshot: () => void;
 mock.module('../../src/hooks/useRecordingStart', () => ({ useRecordingStart: () => ({
-  handleRecordingStart: async (family: number | undefined, guard: () => Promise<boolean>) => {
+  handleRecordingStart: async (family: number | undefined, guard: () => Promise<boolean>, permit?: string) => {
+    starts++;
     automaticFamily = family;
+    automaticPermit = permit;
     finalSnapshot = new Promise(resolve => { finishSnapshot = () => resolve(activity); });
     decision = guard();
-    await decision;
+    if (await decision) await nativeStartup;
   },
 }) }));
 const { RecordingCompanion } = await import('../../src/components/RecordingCompanion');
+const { default: RecordingCompanionPage } = await import('../../src/app/recording-panel/page');
 
 for (const scenario of ['focused', 'blur', 'blur-refocus', 'hide-show', 'manual'] as const) {
   test(`native countdown with stale error and deferred HAL: ${scenario}`, async () => {
@@ -115,6 +131,138 @@ for (const scenario of ['focused', 'blur', 'blur-refocus', 'hide-show', 'manual'
   });
 }
 
+for (const scenario of ['automatic', 'cancel', 'detect-only', 'disabled', 'hidden-during-preflight', 'late-cancel', 'cancel-during-native-preparation'] as const) {
+  test(`background macOS companion: ${scenario}`, async () => {
+    platform = 'macos';
+    panelShown = false;
+    const globals = Object.getOwnPropertyDescriptors(globalThis);
+    for (const [key, value] of Object.entries({
+      window: new EventTarget(),
+      document: Object.assign(new EventTarget(), { hidden: true, hasFocus: () => false }),
+      localStorage: { getItem: () => JSON.stringify({ enabled: scenario !== 'disabled', autoStart: scenario !== 'detect-only' }) },
+    })) Object.defineProperty(globalThis, key, { configurable: true, value });
+    let now = 0;
+    let poll: (() => Promise<void>) | undefined;
+    const clock = spyOn(performance, 'now').mockImplementation(() => now);
+    const timeout = globalThis.setTimeout;
+    const schedule = spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => Promise<void>, delay: number) => {
+      if (delay !== 1000) return timeout(fn, delay);
+      poll = fn;
+      return 0;
+    }) as typeof setTimeout);
+    finalSnapshot = decision = delivered = undefined;
+    calls.length = starts = 0;
+    let renderer: ReactTestRenderer | undefined;
+    const tick = async (n: number) => { for (let i = 0; i < n; i++) { now += 1000; await act(async () => poll?.()); } };
+    const report = (payload: number | null) => act(async () => listeners.get(COMPANION_VISIBLE_CALL)?.({ payload }));
+    const cancel = () => act(async () => listeners.get(COMPANION_ACTION)?.({ payload: { type: 'native-offer', family: 11, record: false } }));
+    try {
+      await act(async () => { renderer = create(<RecordingCompanion />); });
+      await tick(5);
+      if (scenario === 'disabled') {
+        expect(delivered!).toMatchObject({ nativeFamily: null });
+        expect(starts).toBe(0);
+        expect(calls.some(call => call.cmd === 'open_recording_companion')).toBe(false);
+        return;
+      }
+      expect(delivered!).toMatchObject({ nativeFamily: 11 });
+      expect(calls.filter(call => call.cmd === 'open_recording_companion')).toEqual([
+        { cmd: 'open_recording_companion', args: { focus: false } },
+      ]);
+      expect(calls.some(call => call.cmd === 'open_recording_companion_settings')).toBe(false);
+      if (scenario === 'detect-only') {
+        expect(delivered!).toMatchObject({ nativeStatus: expect.stringContaining('Start recording') });
+        await tick(10);
+        expect(starts).toBe(0);
+        return;
+      }
+      panelShown = true;
+      await tick(10); // A native window alone does not prove the offer rendered.
+      expect(starts).toBe(0);
+      await report(11);
+      await tick(1);
+      expect(delivered!).toMatchObject({ nativeStatus: 'Recording starts in 8s.' });
+      if (scenario === 'cancel') {
+        await cancel();
+        await tick(10);
+        expect(starts).toBe(0);
+        expect(delivered!).toMatchObject({ nativeFamily: null });
+        return;
+      }
+      await tick(4);
+      await report(null);
+      await report(11);
+      await tick(1);
+      expect(delivered!).toMatchObject({ nativeStatus: 'Recording starts in 8s.' });
+      await tick(7);
+      expect(starts).toBe(0);
+      let finishNativeStartup: (() => void) | undefined;
+      if (scenario === 'cancel-during-native-preparation') {
+        nativeStartup = new Promise(resolve => { finishNativeStartup = resolve; });
+      }
+      await tick(1);
+      expect(starts).toBe(1);
+      expect(automaticFamily).toBe(11);
+      expect(automaticPermit).toBe('test-permit');
+      if (scenario === 'hidden-during-preflight') panelShown = false;
+      if (scenario === 'late-cancel') await cancel();
+      await act(async () => {
+        finishSnapshot();
+        expect(await decision).toBe(scenario === 'automatic' || scenario === 'cancel-during-native-preparation');
+      });
+      const completeNativeStartup = finishNativeStartup;
+      if (completeNativeStartup) {
+        await cancel();
+        expect(calls).toContainEqual({ cmd: 'cancel_native_call_start', args: { permit: 'test-permit' } });
+        await act(async () => completeNativeStartup());
+      }
+      await tick(10);
+      expect(starts).toBe(1);
+    } finally {
+      if (renderer) await act(async () => renderer!.unmount());
+      platform = 'linux';
+      finalSnapshot = nativeStartup = undefined;
+      schedule.mockRestore(); clock.mockRestore();
+      for (const key of ['window', 'document', 'localStorage'] as const) {
+        if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+    }
+  });
+}
+
+test('the recording panel acknowledges a rendered offer while another app is focused', async () => {
+  const win = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  const doc = Object.assign(new EventTarget(), { hidden: false, hasFocus: () => false });
+  const globals = Object.getOwnPropertyDescriptors(globalThis);
+  for (const [key, value] of Object.entries({ window: win, document: doc })) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  calls.length = 0;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(<RecordingCompanionPage />); });
+    const snapshot: CompanionSnapshot = {
+      phase: 'idle', elapsedSeconds: 0, microphone: 'Default', systemAudio: 'Default',
+      native: { enabled: true, autoStart: true }, nativeFamily: 11,
+      nativeStatus: 'Recording starts in 8s.', busy: false,
+    };
+    await act(async () => listeners.get(COMPANION_SNAPSHOT)?.({ payload: snapshot }));
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Recording starts in 8s.');
+    expect(calls.filter(call => call.cmd === COMPANION_VISIBLE_CALL)).toEqual([
+      { cmd: COMPANION_VISIBLE_CALL, args: 11 },
+    ]);
+    await act(async () => { doc.hidden = true; doc.dispatchEvent(new Event('visibilitychange')); });
+    expect(calls.filter(call => call.cmd === COMPANION_VISIBLE_CALL).at(-1)?.args).toBeNull();
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    for (const key of ['window', 'document'] as const) {
+      if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
 test('a paused companion renders native offers and forwards only explicit actions by recording ID', async () => {
   const globals = Object.getOwnPropertyDescriptors(globalThis);
   for (const [key, value] of Object.entries({
@@ -135,7 +283,7 @@ test('a paused companion renders native offers and forwards only explicit action
     expect(calls).toContainEqual({ cmd: 'keep_native_call_recording', args: { recordingId: 'original' } });
 
     nativeOffer = null;
-    await act(async () => window.dispatchEvent(new Event('focus')));
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('Keep recording');
     nativeOffer = { recordingId: 'replacement', seconds: 1 };
     await act(async () => listeners.get('native-call-end-changed')?.({ payload: null }));

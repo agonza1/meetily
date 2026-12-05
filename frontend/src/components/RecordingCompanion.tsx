@@ -14,6 +14,7 @@ import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { recordingService } from '@/services/recordingService';
 import { nativeKey, parseNative, publishNativeStatus } from '@/lib/nativeCallDetection';
 import { useNativeCalls } from '@/hooks/useNativeCalls';
+import { usePlatform } from '@/hooks/usePlatform';
 import { respondToNativeCallEnd, useNativeCallEnd } from '@/hooks/useNativeCallEnd';
 import {
   COMPANION_ACTION, COMPANION_REQUEST, COMPANION_SNAPSHOT, COMPANION_WINDOW,
@@ -58,20 +59,21 @@ function DesktopRecordingControls() {
   const finalizing = state.isStopping || state.isProcessing || state.isSaving || pending === 'stop';
   const statusError = state.status === RecordingStatus.ERROR ? state.statusMessage : undefined;
   const busy = finalizing || state.isStartingRecording || state.status === RecordingStatus.COMPLETED || pending !== null;
-  const nativeCall = useNativeCalls(native, state.isRecording || busy,
-    (guard, automaticFamily) => void run('start', guard, automaticFamily));
+  const usePanel = usePlatform() === 'macos';
+  const nativeCall = useNativeCalls(native, state.isRecording || busy, usePanel,
+    (guard, automaticFamily, permit) => run('start', guard, automaticFamily, permit));
   const endOffer = useNativeCallEnd();
   const nativeStatus = nativeCall.offer ? nativeCall.status : statusError ?? controlError ?? nativeCall.status;
   const nativeFamily = nativeCall.offer?.family ?? null;
   useEffect(() => publishNativeStatus(nativeStatus), [nativeStatus]);
-  async function run(action: 'start' | 'stop' | 'pause', guard?: () => Promise<boolean>, automaticFamily?: number) {
+  async function run(action: 'start' | 'stop' | 'pause', guard?: () => Promise<boolean>, automaticFamily?: number, permit?: string) {
     if (inFlight.current) return;
     inFlight.current = true;
     setControlError(null);
     setPending(action);
     try {
       if (action === 'start') {
-        await handleRecordingStart(automaticFamily, guard);
+        await handleRecordingStart(automaticFamily, guard, permit);
       } else if (action === 'stop') {
         if (await recordingService.stopRecording('') === 'stopped') await emit('recording-stop-complete', true);
       } else if (action === 'pause') {
@@ -113,7 +115,10 @@ function DesktopRecordingControls() {
       handle(action) {
         if (!isCompanionAction(action)) return;
         if (action.type === 'native-offer') {
-          if (nativeFamily === action.family && !busy) nativeCall.claim(action.family, action.record);
+          // The panel may have sent Cancel just as the countdown expired.
+          if ((usePanel && !action.record) || (nativeFamily === action.family && !busy)) {
+            nativeCall.claim(action.family, action.record);
+          }
           return;
         }
         if (action.type === 'settings') {

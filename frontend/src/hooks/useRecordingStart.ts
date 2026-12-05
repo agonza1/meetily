@@ -21,7 +21,7 @@ const isTranscriptionRuntimeStartError = (error: unknown) =>
   String(error) === TRANSCRIPTION_RUNTIME_START_ERROR_CODE;
 
 interface UseRecordingStartReturn {
-  handleRecordingStart: (automaticCallFamily?: number, beforeCapture?: () => Promise<boolean>) => Promise<void>;
+  handleRecordingStart: (automaticCallFamily?: number, beforeCapture?: () => Promise<boolean>, automaticCallPermit?: string) => Promise<void>;
   isAutoStarting: boolean;
 }
 
@@ -117,7 +117,7 @@ export function useRecordingStart(
   const checkModelReady = checkTranscriptionModelReady;
 
   // Handle manual recording start (from button click)
-  const handleRecordingStart = useCallback(async (automaticCallFamily?: number, beforeCapture?: () => Promise<boolean>) => {
+  const handleRecordingStart = useCallback(async (automaticCallFamily?: number, beforeCapture?: () => Promise<boolean>, automaticCallPermit?: string) => {
     if (isStartingRef.current) {
       console.log('handleRecordingStart ignored - start already in progress');
       return;
@@ -165,6 +165,7 @@ export function useRecordingStart(
         selectedDevices?.systemDevice || null,
         randomTitle,
         automaticCallFamily,
+        automaticCallPermit,
       );
       console.log('Backend recording started successfully');
 

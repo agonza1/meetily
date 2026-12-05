@@ -71,7 +71,7 @@ pub fn create_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 fn toggle_recording_panel<R: Runtime>(app: &AppHandle<R>, rect: Rect) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window(RECORDING_PANEL) {
         if window.is_visible()? {
-            return window.hide();
+            return if window.is_focused()? { hide_recording_panel(&window) } else { window.set_focus() };
         }
     }
 
@@ -85,17 +85,18 @@ fn toggle_recording_panel<R: Runtime>(app: &AppHandle<R>, rect: Rect) -> tauri::
         }
         _ => None,
     };
-    show_recording_panel(app, Some(rect), clicked_monitor.or(primary))
+    show_recording_panel(app, Some(rect), clicked_monitor.or(primary), true)
 }
 
 fn show_recording_panel<R: Runtime>(
     app: &AppHandle<R>,
     rect: Option<Rect>,
     monitor: Option<Monitor>,
+    focus: bool,
 ) -> tauri::Result<()> {
     let window = if let Some(window) = app.get_webview_window(RECORDING_PANEL) {
         if window.is_visible()? {
-            return window.set_focus();
+            return if focus { window.set_focus() } else { Ok(()) };
         }
         window
     } else {
@@ -117,7 +118,7 @@ fn show_recording_panel<R: Runtime>(
         window.on_window_event(move |event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = panel.hide();
+                let _ = hide_recording_panel(&panel);
             }
             WindowEvent::Focused(false) => {
                 // Allow a status item click to finish toggling before hiding on blur.
@@ -125,7 +126,7 @@ fn show_recording_panel<R: Runtime>(
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     if matches!(panel.is_focused(), Ok(false)) {
-                        let _ = panel.hide();
+                        let _ = hide_recording_panel(&panel);
                     }
                 });
             }
@@ -163,12 +164,29 @@ fn show_recording_panel<R: Runtime>(
     } else {
         window.center()?;
     }
+    #[cfg(target_os = "macos")]
+    if !focus {
+        // Tauri's show() makes the window key on macOS. A detector offer must
+        // leave the meeting app focused until the user interacts with the panel.
+        let ns_window = window.ns_window()?.cast::<objc::runtime::Object>();
+        // Both callers run on the main thread, and the webview owns this window.
+        #[allow(unexpected_cfgs)]
+        unsafe {
+            use objc::{msg_send, sel, sel_impl};
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
+        return Ok(());
+    }
+
     window.show()?;
-    window.set_focus()
+    if focus { window.set_focus() } else { Ok(()) }
 }
 
 #[tauri::command]
-pub(crate) async fn open_recording_companion<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+pub(crate) async fn open_recording_companion<R: Runtime>(
+    app: AppHandle<R>,
+    focus: Option<bool>,
+) -> Result<(), String> {
     let (send, receive) = tokio::sync::oneshot::channel();
     let panel_app = app.clone();
     app.run_on_main_thread(move || {
@@ -185,7 +203,7 @@ pub(crate) async fn open_recording_companion<R: Runtime>(app: AppHandle<R>) -> R
                 Some(main) => main.current_monitor()?.or(primary),
                 None => primary,
             };
-            show_recording_panel(&panel_app, rect, monitor)
+            show_recording_panel(&panel_app, rect, monitor, focus.unwrap_or(true))
         })());
     })
     .map_err(|error| error.to_string())?;
@@ -195,10 +213,23 @@ pub(crate) async fn open_recording_companion<R: Runtime>(app: AppHandle<R>) -> R
         .map_err(|error| error.to_string())
 }
 
+fn hide_recording_panel<R: Runtime>(panel: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
+    crate::native_call::clear_native_call_start();
+    panel.hide()
+}
+
+#[tauri::command]
+pub(crate) fn hide_recording_companion<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    if let Some(panel) = app.get_webview_window(RECORDING_PANEL) {
+        hide_recording_panel(&panel).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) fn open_recording_companion_settings<R: Runtime>(app: AppHandle<R>) {
     if let Some(panel) = app.get_webview_window(RECORDING_PANEL) {
-        let _ = panel.hide();
+        let _ = hide_recording_panel(&panel);
     }
     focus_main_window(&app);
 }
