@@ -1099,6 +1099,7 @@ impl AudioPipeline {
                         self.emit_log_summary(false);
                     }
 
+                    self.state.observe_capture_level(&chunk);
                     #[cfg(target_os = "linux")]
                     self.ring_buffer.add_samples_at(chunk.device_type, chunk.data,
                         (chunk.timestamp * self.sample_rate as f64).round().max(0.0) as u64);

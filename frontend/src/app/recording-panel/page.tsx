@@ -46,13 +46,61 @@ function reportVisibleCall(family: number | null) {
   void emitTo('main', COMPANION_VISIBLE_CALL, family).catch(console.error);
 }
 
-function AudioSource({ kind, device, available }: {
+function useRecordingLevels(recording: boolean): [number, number] {
+  const [levels, setLevels] = useState<[number, number]>([0, 0]);
+  useEffect(() => {
+    if (!recording) {
+      setLevels([0, 0]);
+      return;
+    }
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        if (!document.hidden) {
+          const next = await invoke<[number, number]>('get_recording_audio_levels');
+          if (!stopped) setLevels(next);
+        }
+      } catch {
+        if (!stopped) setLevels([0, 0]);
+      }
+      if (!stopped) timer = window.setTimeout(poll, 150);
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [recording]);
+
+  return recording ? levels : [0, 0];
+}
+
+function CaptureMeter({ label, rms, color }: { label: string; rms: number; color: string }) {
+  const percent = Math.round(100 * Math.log10(1 + 9 * Math.min(1, Math.max(0, rms))));
+  return (
+    <div className="flex items-center gap-1.5">
+      <span className="w-8 text-right text-[10px] font-medium leading-none text-slate-600">{label}</span>
+      <div role="meter" aria-label={label === 'Mic' ? 'Microphone level' : 'System audio level'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}
+        className="h-1.5 w-9 overflow-hidden rounded-full bg-slate-200">
+        <div aria-hidden className={color + ' h-full rounded-full motion-safe:transition-[width] motion-safe:duration-150'} style={{ width: percent + '%' }} />
+      </div>
+    </div>
+  );
+}
+
+function AudioSource({ kind, device, available, receiving, paused }: {
   kind: 'microphone' | 'system';
   device: string;
   available?: boolean;
+  receiving: boolean;
+  paused: boolean;
 }) {
   const Icon = kind === 'microphone' ? Mic : Volume2;
   const label = kind === 'microphone' ? 'Microphone' : 'System audio';
+  const status = paused ? 'Paused' : !available ? 'Unavailable' : receiving ? 'Receiving audio' : 'Quiet';
+  const statusColor = paused || (available && !receiving) ? 'text-slate-500' : !available ? 'text-red-700' :
+    kind === 'microphone' ? 'text-blue-700' : 'text-emerald-700';
   return (
     <div className="flex min-w-0 items-center gap-2.5 py-1.5">
       <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-slate-100 text-slate-600">
@@ -63,9 +111,7 @@ function AudioSource({ kind, device, available }: {
         <div className="truncate text-sm text-slate-900" title={device}>{device || 'Default'}</div>
       </div>
       {available !== undefined && (
-        <span className={`shrink-0 text-[11px] font-medium ${available ? 'text-emerald-700' : 'text-red-700'}`}>
-          {available ? 'Stream open' : 'Unavailable'}
-        </span>
+        <span className={'shrink-0 text-[11px] font-medium ' + statusColor}>{status}</span>
       )}
     </div>
   );
@@ -133,6 +179,11 @@ export default function RecordingCompanionPage() {
   const active = snapshot?.phase === 'recording' || snapshot?.phase === 'paused';
   const transitioning = snapshot?.phase === 'starting' || snapshot?.phase === 'saving';
   const endOffer = useNativeCallEnd();
+  const [micLevel, systemLevel] = useRecordingLevels(snapshot?.phase === 'recording');
+  const paused = snapshot?.phase === 'paused';
+  // Ignore the near-silent floor while keeping speech and quiet playback visible.
+  const micSignal = micLevel >= 0.003 ? micLevel : 0;
+  const systemSignal = systemLevel >= 0.003 ? systemLevel : 0;
 
   return (
     <main className="h-screen overflow-y-auto bg-slate-50 text-slate-950">
@@ -141,6 +192,12 @@ export default function RecordingCompanionPage() {
           <AudioLines className="size-[17px]" />
         </div>
         <h1 className="flex-1 text-base font-semibold tracking-tight">Meetily</h1>
+        {active && (
+          <div className="space-y-1.5">
+            <CaptureMeter label="Mic" rms={micSignal} color="bg-blue-600" />
+            <CaptureMeter label="System" rms={systemSignal} color="bg-emerald-600" />
+          </div>
+        )}
         <Button type="button" size="sm" variant="ghost" disabled={!snapshot} onClick={() => send({ type: 'settings' })}>
           <Settings aria-hidden className="size-4" /> Settings
         </Button>
@@ -193,8 +250,8 @@ export default function RecordingCompanionPage() {
           </section>
 
           <section aria-label="Audio sources" className="divide-y divide-slate-100 rounded-xl border border-slate-200 bg-white px-3 py-0.5">
-            <AudioSource kind="microphone" device={snapshot.microphone} available={active ? snapshot.microphoneAvailable : undefined} />
-            <AudioSource kind="system" device={snapshot.systemAudio} available={active ? snapshot.systemAvailable : undefined} />
+            <AudioSource kind="microphone" device={snapshot.microphone} available={active ? snapshot.microphoneAvailable : undefined} receiving={micSignal > 0} paused={paused} />
+            <AudioSource kind="system" device={snapshot.systemAudio} available={active ? snapshot.systemAvailable : undefined} receiving={systemSignal > 0} paused={paused} />
           </section>
 
           <NativeCallSettings prefs={snapshot.native} status={snapshot.nativeStatus} update={(key, value) => {

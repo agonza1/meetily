@@ -286,54 +286,59 @@ pub async fn recover_audio_from_checkpoints(
 
     info!("Found {} checkpoint files, estimated duration: {:.2}s", chunk_count, estimated_duration);
 
-    // Create FFmpeg concat file
-    let concat_file_path = checkpoints_dir.join("concat_list.txt");
+    let output_path = folder_path.join("audio.mp4");
+    let output_path_str = output_path.to_str().ok_or("Invalid output path")?.to_string();
+    let ffmpeg_path = find_ffmpeg_path()
+        .ok_or_else(|| "FFmpeg not found. Please install FFmpeg to recover audio.".to_string())?;
+
+    // The concat list lives alongside the chunks. Relative names keep the
+    // meeting folder's path out of FFmpeg's concat syntax.
+    let recovery_id = uuid::Uuid::new_v4();
+    let concat_file_path = checkpoints_dir.join(format!("recover-{recovery_id}.txt"));
     let mut concat_content = String::new();
-
     for entry in &checkpoint_files {
-        let path = entry.path().canonicalize()
-            .map_err(|e| format!("Failed to canonicalize path: {}", e))?;
-        concat_content.push_str(&format!("file '{}'\n", path.display()));
+        let name = entry.file_name().into_string().map_err(|_| "Invalid checkpoint name")?;
+        if name.contains(['\n', '\r']) {
+            return Err("Invalid checkpoint name".to_string());
+        }
+        concat_content.push_str(&format!("file '{}'\n", name.replace('\'', "'\\''")));
     }
-
     std::fs::write(&concat_file_path, concat_content)
         .map_err(|e| format!("Failed to write concat file: {}", e))?;
 
-    // Run FFmpeg to merge chunks
-    let output_path = folder_path.join("audio.mp4");
-    let output_path_str = output_path.to_str()
-        .ok_or("Invalid output path")?
-        .to_string();
-
-    let ffmpeg_path = find_ffmpeg_path()
-        .ok_or_else(|| "FFmpeg not found. Please install FFmpeg to recover audio.".to_string())?;
-    info!("FFmpeg selected for recovery");
-
-    let mut command = std::process::Command::new(ffmpeg_path);
-
-    command.args(&[
-        "-f", "concat",
-        "-safe", "0",
-        "-i", concat_file_path.to_str().unwrap(),
-        "-c", "copy",
-        "-y", // Overwrite if exists
-        &output_path_str
-    ]);
-
+    let temporary_audio = folder_path.join(format!(".recover-{recovery_id}.mp4"));
+    let mut command = tokio::process::Command::new(ffmpeg_path);
+    command.kill_on_drop(true)
+        .args(["-v", "error", "-nostdin", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&concat_file_path)
+        .args(["-c", "copy"])
+        .arg(&temporary_audio);
     // Hide console window on Windows
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let ffmpeg_result = command.output();
+    let ffmpeg_result = command.output().await
+        .map_err(|error| format!("Failed to run FFmpeg: {error}"))
+        .and_then(|output| {
+            // A damaged later chunk can silently truncate a concat operation
+            // with exit code zero. At error verbosity, warnings are suppressed.
+            if output.status.success() && output.stderr.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("FFmpeg failed: {}", String::from_utf8_lossy(&output.stderr)))
+            }
+        });
+    let _ = std::fs::remove_file(concat_file_path);
 
     match ffmpeg_result {
-        Ok(output) if output.status.success() => {
-            // Clean up concat file
-            let _ = std::fs::remove_file(concat_file_path);
+        Ok(()) => {
+            if let Err(error) = std::fs::rename(&temporary_audio, &output_path) {
+                let _ = std::fs::remove_file(temporary_audio);
+                return Err(format!("Failed to place recovered audio: {error}"));
+            }
 
             info!("Successfully recovered audio from {} checkpoints", chunk_count);
 
@@ -345,25 +350,15 @@ pub async fn recover_audio_from_checkpoints(
                 message: format!("Successfully recovered {} audio chunks", chunk_count),
             })
         }
-        Ok(output) => {
-            let error = String::from_utf8_lossy(&output.stderr);
+        Err(message) => {
+            let _ = std::fs::remove_file(temporary_audio);
             error!("FFmpeg recovery failed");
             Ok(AudioRecoveryStatus {
                 status: "failed".to_string(),
                 chunk_count,
                 estimated_duration_seconds: estimated_duration,
                 audio_file_path: None,
-                message: format!("FFmpeg failed: {}", error),
-            })
-        }
-        Err(e) => {
-            error!("Failed to run FFmpeg");
-            Ok(AudioRecoveryStatus {
-                status: "failed".to_string(),
-                chunk_count,
-                estimated_duration_seconds: estimated_duration,
-                audio_file_path: None,
-                message: format!("Failed to run FFmpeg: {}", e),
+                message,
             })
         }
     }
@@ -452,6 +447,37 @@ mod tests {
 
         // Verify checkpoints directory deleted
         assert!(!meeting_folder.join(".checkpoints").exists());
+    }
+
+    #[tokio::test]
+    async fn interrupted_audio_recovery_merges_checkpoints_and_preserves_audio_on_failure() {
+        let temp_dir = tempdir().unwrap();
+        let folder = temp_dir.path().join("Interrupted meeting's audio");
+        let checkpoints = folder.join(".checkpoints");
+        std::fs::create_dir_all(&checkpoints).unwrap();
+        let first = checkpoints.join("audio_chunk_000.mp4");
+        let second = checkpoints.join("audio_chunk_001's.mp4");
+        let samples = vec![0.2f32; 24_000];
+        for chunk in [&first, &second] {
+            encode_single_audio(bytemuck::cast_slice(&samples), 48_000, 1, chunk).unwrap();
+        }
+        let recover = || recover_audio_from_checkpoints(folder.to_str().unwrap().to_string(), 48_000);
+        let recovered = recover().await.unwrap();
+        assert_eq!(recovered.status, "success", "{}", recovered.message);
+        assert_eq!(recovered.chunk_count, 2);
+        let audio_path = folder.join("audio.mp4");
+        let audio = std::fs::read(&audio_path).unwrap();
+        let decoded = tokio::process::Command::new(find_ffmpeg_path().unwrap())
+            .args(["-v", "error", "-i"]).arg(&audio_path)
+            .args(["-f", "f32le", "-"]).output().await.unwrap();
+        assert!(decoded.status.success());
+        assert!(decoded.stdout.len() >= 48_000 * std::mem::size_of::<f32>());
+
+        std::fs::write(&second, b"damaged test checkpoint").unwrap();
+        assert_eq!(recover().await.unwrap().status, "failed");
+        assert_eq!(std::fs::read(&audio_path).unwrap(), audio);
+        assert_eq!(std::fs::read_dir(&checkpoints).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
     }
 
     #[tokio::test]

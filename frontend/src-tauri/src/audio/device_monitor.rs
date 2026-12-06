@@ -9,7 +9,25 @@ use log::{debug, info, warn, error};
 #[cfg(target_os = "macos")]
 use cidre::{core_audio as ca, os};
 
-use super::devices::{AudioDevice, list_audio_devices};
+use super::devices::AudioDevice;
+#[cfg(not(target_os = "macos"))]
+use super::devices::list_audio_devices;
+
+#[cfg(target_os = "macos")]
+async fn macos_device_names() -> Result<Vec<String>> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    // A stalled Core Audio property call can outlive its recording. Keep at
+    // most one inventory request in flight across consecutive recordings.
+    static INVENTORY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = INVENTORY.try_acquire()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        // Presence only needs a device name. input_devices() also opens audio
+        // units to probe capabilities and can hang during capture.
+        let devices = cpal::default_host().devices()?;
+        Ok(devices.filter_map(|device| device.name().ok()).collect())
+    }).await?
+}
 
 /// Device monitoring events
 #[derive(Debug, Clone)]
@@ -270,6 +288,15 @@ impl AudioDeviceMonitor {
         self.stop_signal.notify_one();
 
         if let Some(handle) = self.monitor_handle.take() {
+            #[cfg(target_os = "macos")]
+            {
+                let mut handle = handle;
+                if tokio::time::timeout(Duration::from_millis(500), &mut handle).await.is_err() {
+                    warn!("Core Audio device monitor is busy; continuing recording shutdown");
+                    handle.abort();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             let _ = handle.await;
         }
 
@@ -306,8 +333,15 @@ impl AudioDeviceMonitor {
                 }
             }
 
-            // Get current device list
-            let current_devices = match list_audio_devices().await {
+            #[cfg(target_os = "macos")]
+            let devices = tokio::select! {
+                biased;
+                _ = stop_signal.notified() => break,
+                devices = macos_device_names() => devices,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let devices = list_audio_devices().await;
+            let current_devices = match devices {
                 Ok(devices) => devices,
                 Err(e) => {
                     error!("Failed to list audio devices: {}", e);
@@ -369,8 +403,10 @@ impl AudioDeviceMonitor {
                         DeviceMonitorType::Microphone => super::devices::DeviceType::Input,
                         DeviceMonitorType::SystemAudio => super::devices::DeviceType::Output,
                     } }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(target_os = "windows")]
                     { d.name == monitored.name }
+                    #[cfg(target_os = "macos")]
+                    { d == &monitored.name }
                 });
 
                 if device_found {
@@ -459,6 +495,16 @@ mod tests {
         );
         assert!(!builtin.is_bluetooth);
         assert_eq!(builtin.disconnect_threshold(), 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stopped_recording_does_not_wait_forever_for_its_device_monitor() {
+        let (mut monitor, _) = AudioDeviceMonitor::new();
+        monitor.monitor_handle = Some(tokio::spawn(std::future::pending()));
+        tokio::time::timeout(Duration::from_secs(2), monitor.stop_monitoring())
+            .await.expect("a stalled monitor must not block recording shutdown");
+        assert!(monitor.monitor_handle.is_none());
     }
 
     #[tokio::test]

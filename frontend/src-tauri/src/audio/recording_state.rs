@@ -97,6 +97,22 @@ pub struct RecordingStats {
     pub last_activity: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct CaptureLevel {
+    rms: f32,
+    observed: Option<Instant>,
+}
+
+impl CaptureLevel {
+    fn current(self, now: Instant) -> f32 {
+        if self.observed.is_some_and(|observed| now.saturating_duration_since(observed).as_millis() < 350) {
+            self.rms
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Unified state management for audio recording
 pub struct RecordingState {
     // (Call, unique start): the same call token alone cannot authorize a stale stop.
@@ -106,6 +122,7 @@ pub struct RecordingState {
     // Core recording state
     is_recording: AtomicBool,
     is_paused: AtomicBool,
+    capture_levels: Mutex<[CaptureLevel; 2]>,
 
     // Audio devices
     microphone_device: Mutex<Option<Arc<AudioDevice>>>,
@@ -141,6 +158,7 @@ impl RecordingState {
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            capture_levels: Mutex::new([CaptureLevel::default(); 2]),
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
@@ -190,6 +208,7 @@ impl RecordingState {
         }
 
         self.is_paused.store(true, Ordering::SeqCst);
+        *self.capture_levels.lock().unwrap() = [CaptureLevel::default(); 2];
         *self.pause_start.lock().unwrap() = Some(Instant::now());
         log::info!("Recording paused");
         Ok(())
@@ -220,6 +239,37 @@ impl RecordingState {
 
     pub fn is_paused(&self) -> bool {
         self.is_paused.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn observe_capture_level(&self, chunk: &AudioChunk) {
+        if chunk.data.is_empty() || !self.is_active() {
+            return;
+        }
+        let source = match chunk.device_type {
+            DeviceType::Microphone => 0,
+            DeviceType::System => 1,
+        };
+        let samples = chunk.data.iter().step_by(4);
+        let rms = (samples.clone().map(|sample| sample * sample).sum::<f32>()
+            / samples.len() as f32).sqrt();
+        let now = Instant::now();
+        let mut levels = self.capture_levels.lock().unwrap();
+        if self.is_active() {
+            // Hold short peaks across meter polls, then decay at the input rate.
+            levels[source] = CaptureLevel {
+                rms: (0.9 * levels[source].current(now)).max(rms).min(1.0),
+                observed: Some(now),
+            };
+        }
+    }
+
+    pub(crate) fn capture_levels(&self) -> [f32; 2] {
+        let levels = self.capture_levels.lock().unwrap();
+        if !self.is_active() {
+            return [0.0; 2];
+        }
+        let now = Instant::now();
+        levels.map(|level| level.current(now))
     }
 
     pub fn is_active(&self) -> bool {
@@ -418,6 +468,7 @@ impl Default for RecordingState {
             capture_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
+            capture_levels: Mutex::new([CaptureLevel::default(); 2]),
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
@@ -442,6 +493,39 @@ impl Clone for RecordingStats {
             total_duration: self.total_duration,
             last_activity: self.last_activity,
         }
+    }
+}
+
+#[cfg(test)]
+mod capture_level_tests {
+    use super::*;
+
+    #[test]
+    fn capture_levels_distinguish_sources_and_clear_on_pause() {
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let mut chunk = AudioChunk {
+            data: vec![0.25; 64],
+            sample_rate: 48_000,
+            timestamp: 1.0,
+            chunk_id: 1,
+            device_type: DeviceType::Microphone,
+        };
+        state.observe_capture_level(&chunk);
+        assert_eq!(state.capture_levels(), [0.25, 0.0]);
+        chunk.device_type = DeviceType::System;
+        chunk.data = vec![0.5; 64];
+        state.observe_capture_level(&chunk);
+        assert_eq!(state.capture_levels(), [0.25, 0.5]);
+
+        state.pause_recording().unwrap();
+        state.observe_capture_level(&chunk);
+        state.resume_recording().unwrap();
+        assert_eq!(state.capture_levels(), [0.0; 2]);
+
+        let observed = Instant::now();
+        let stale = CaptureLevel { rms: 0.5, observed: Some(observed) };
+        assert_eq!(stale.current(observed + std::time::Duration::from_millis(350)), 0.0);
     }
 }
 

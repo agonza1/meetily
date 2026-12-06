@@ -124,9 +124,13 @@ export default function Home() {
 
       if (result.success) {
         toast.success('Meeting recovered successfully!', {
-          description: result.audioRecoveryStatus?.status === 'success'
-            ? 'Transcripts and audio recovered'
-            : 'Transcripts recovered (no audio available)',
+          description: result.audioOnly
+            ? 'Audio recovered. Open the meeting to access the recording.'
+            : result.audioRecoveryStatus?.status === 'success'
+              ? 'Transcripts and audio recovered'
+              : result.audioRecoveryStatus?.status === 'failed'
+                ? 'Transcript recovered. Audio checkpoints are still in the meeting folder.'
+                : 'Transcript recovered.',
           action: result.meetingId ? {
             label: 'View Meeting',
             onClick: () => {
