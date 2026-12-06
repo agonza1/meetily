@@ -340,27 +340,19 @@ class IndexedDBService {
    * Get all transcripts for a meeting
    */
   async getTranscripts(meetingId: string): Promise<StoredTranscript[]> {
-    try {
-      if (!this.db) await this.init();
+    if (!this.db) await this.init();
 
-      const transaction = this.db!.transaction(['transcripts'], 'readonly');
-      const store = transaction.objectStore('transcripts');
-      const index = store.index('meetingId');
-
-      return new Promise((resolve, reject) => {
-        const request = index.getAll(meetingId);
-        request.onsuccess = () => {
-          const transcripts = request.result as StoredTranscript[];
-          // Sort by sequence ID
-          transcripts.sort((a, b) => a.sequenceId - b.sequenceId);
-          resolve(transcripts);
-        };
-        request.onerror = () => reject(request.error);
-      });
-    } catch (error) {
-      console.error('Failed to get transcripts from IndexedDB:', error);
-      return [];
-    }
+    const transaction = this.db!.transaction(['transcripts'], 'readonly');
+    const index = transaction.objectStore('transcripts').index('meetingId');
+    return new Promise((resolve, reject) => {
+      const request = index.getAll(meetingId);
+      request.onsuccess = () => {
+        const transcripts = request.result as StoredTranscript[];
+        transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
+        resolve(transcripts);
+      };
+      request.onerror = () => reject(request.error);
+    });
   }
 
   /**

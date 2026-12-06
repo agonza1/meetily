@@ -842,6 +842,7 @@ pub fn run() {
             audio::recording_commands::resume_recording,
             audio::recording_commands::is_recording_paused,
             audio::recording_commands::get_recording_state,
+            audio::recording_commands::get_recording_audio_levels,
             native_call::native_call_activity,
             native_call::prepare_native_call_start,
             native_call::cancel_native_call_start,

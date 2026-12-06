@@ -1689,6 +1689,12 @@ pub async fn is_recording_paused() -> bool {
     }
 }
 
+#[tauri::command]
+pub fn get_recording_audio_levels() -> [f32; 2] {
+    RECORDING_MANAGER.lock().unwrap().as_ref()
+        .map_or([0.0; 2], |manager| manager.get_state().capture_levels())
+}
+
 /// Get detailed recording state
 #[tauri::command]
 pub async fn get_recording_state() -> serde_json::Value {

@@ -25,7 +25,7 @@ export interface UseTranscriptRecoveryReturn {
   isLoading: boolean;
   isRecovering: boolean;
   checkForRecoverableTranscripts: () => Promise<void>;
-  recoverMeeting: (meetingId: string) => Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }>;
+  recoverMeeting: (meetingId: string) => Promise<{ success: boolean; audioOnly?: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }>;
   loadMeetingTranscripts: (meetingId: string) => Promise<StoredTranscript[]>;
   deleteRecoverableMeeting: (meetingId: string) => Promise<void>;
 }
@@ -94,10 +94,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
    */
   const loadMeetingTranscripts = useCallback(async (meetingId: string): Promise<StoredTranscript[]> => {
     try {
-      const transcripts = await indexedDBService.getTranscripts(meetingId);
-      // Sort by sequence ID
-      transcripts.sort((a, b) => (a.sequenceId || 0) - (b.sequenceId || 0));
-      return transcripts;
+      return await indexedDBService.getTranscripts(meetingId);
     } catch (error) {
       console.error('Failed to load meeting transcripts:', error);
       return [];
@@ -107,7 +104,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
   /**
    * Recover a meeting from IndexedDB
    */
-  const recoverMeeting = useCallback(async (meetingId: string): Promise<{ success: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }> => {
+  const recoverMeeting = useCallback(async (meetingId: string): Promise<{ success: boolean; audioOnly?: boolean; audioRecoveryStatus?: AudioRecoveryStatus | null; meetingId?: string }> => {
     setIsRecovering(true);
     try {
       // 1. Load meeting metadata
@@ -116,12 +113,10 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         throw new Error('Meeting metadata not found');
       }
 
-      // 2. Load all transcripts
-      const transcripts = await loadMeetingTranscripts(meetingId);
-      if (transcripts.length === 0) {
-        throw new Error('No transcripts found for this meeting');
-      }
-
+      // A failed read must keep the recovery available, even if audio exists.
+      const transcripts = await indexedDBService.getTranscripts(meetingId).catch((cause) => {
+        throw new Error('Could not read the saved transcript. Try recovering this meeting again.', { cause });
+      });
       // 3. Check for folder path
       let folderPath = metadata.folderPath;
 
@@ -161,6 +156,13 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         };
       }
 
+      const recoveredAudio = audioRecoveryStatus?.status === 'success' && !!audioRecoveryStatus.audio_file_path;
+      if (!transcripts.length && !recoveredAudio) {
+        throw new Error(audioRecoveryStatus?.status === 'failed'
+          ? 'The audio could not be recovered. Your checkpoints are still available to retry.'
+          : 'No audio or transcript was found for this meeting.');
+      }
+
       // 5. Convert StoredTranscripts to the format expected by storageService
       const formattedTranscripts = transcripts.map((t, index) => ({
         id: t.id?.toString() || `${Date.now()}-${index}`,
@@ -198,8 +200,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
       await indexedDBService.markMeetingSaved(meetingId);
 
 
-      // 8. Clean up checkpoint files
-      if (folderPath) {
+      // Only discard checkpoints after the audio and the meeting have both saved.
+      if (folderPath && recoveredAudio) {
         try {
           await invoke('cleanup_checkpoints', { meetingFolder: folderPath });
         } catch (error) {
@@ -213,6 +215,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
 
       return {
         success: true,
+        audioOnly: transcripts.length === 0,
         audioRecoveryStatus,
         meetingId: savedMeetingId
       };
@@ -222,7 +225,7 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
     } finally {
       setIsRecovering(false);
     }
-  }, [loadMeetingTranscripts]);
+  }, []);
 
   /**
    * Delete a recoverable meeting

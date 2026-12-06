@@ -40,6 +40,7 @@ mock.module('@tauri-apps/api/core', () => ({
     calls.push({ cmd, args });
     if (cmd === 'prepare_native_call_start') return 'test-permit';
     if (cmd === 'native_call_end_offer') return nativeOffer;
+    if (cmd === 'get_recording_audio_levels') return [0.3, 0];
     return cmd === 'stop_recording' ? 'stopped' : null;
   },
 }));
@@ -254,6 +255,40 @@ test('the recording panel acknowledges a rendered offer while another app is foc
     ]);
     await act(async () => { doc.hidden = true; doc.dispatchEvent(new Event('visibilitychange')); });
     expect(calls.filter(call => call.cmd === COMPANION_VISIBLE_CALL).at(-1)?.args).toBeNull();
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    for (const key of ['window', 'document'] as const) {
+      if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test('the recording panel shows individual capture levels and clears them when paused', async () => {
+  const globals = Object.getOwnPropertyDescriptors(globalThis);
+  for (const [key, value] of Object.entries({
+    window: Object.assign(new EventTarget(), { setTimeout, clearTimeout }),
+    document: Object.assign(new EventTarget(), { hidden: false }),
+  })) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(<RecordingCompanionPage />); });
+    const snapshot: CompanionSnapshot = {
+      phase: 'recording', elapsedSeconds: 1, microphone: 'Default', systemAudio: 'Default',
+      native: { enabled: false, autoStart: false }, nativeFamily: null, nativeStatus: '', busy: false,
+      microphoneAvailable: true, systemAvailable: true,
+    };
+    await act(async () => listeners.get(COMPANION_SNAPSHOT)?.({ payload: snapshot }));
+    const level = (label: string) => renderer!.root.findByProps({ 'aria-label': label }).props['aria-valuenow'];
+    expect(level('Microphone level')).toBeGreaterThan(0);
+    expect(level('System audio level')).toBe(0);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Receiving audio');
+
+    await act(async () => listeners.get(COMPANION_SNAPSHOT)?.({ payload: { ...snapshot, phase: 'paused' } }));
+    expect(level('Microphone level')).toBe(0);
+    expect(level('System audio level')).toBe(0);
   } finally {
     if (renderer) await act(async () => renderer!.unmount());
     for (const key of ['window', 'document'] as const) {
