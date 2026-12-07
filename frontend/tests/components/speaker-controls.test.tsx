@@ -81,3 +81,12 @@ test('a delayed queued reply cannot roll back newer progress for this meeting', 
   expect(status()).toBe('Analyzing on this Mac (1s elapsed)');
   expect(button('Cancel analysis')?.props.disabled).toBe(false);
 });
+
+test('a missing pack offers setup while keeping automatic opt-out accessible', async () => {
+  stateReply = Promise.resolve({ ...speakerState, installed: false });
+  await act(async () => { renderer = create(<SpeakerControls meetingId="meeting-a" isRecording={false} />); });
+
+  expect(button('Download & identify speakers')).toBeDefined();
+  expect(renderer.root.findByType('input').props.checked).toBe(true);
+  expect(JSON.stringify(renderer.toJSON())).toContain('Download the 36 MB local speaker pack');
+});

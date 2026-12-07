@@ -163,13 +163,13 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
         ) : <span className="text-gray-600">No saved audio available</span>}
         {names.length > 0 && <button className={button} disabled={saving} onClick={() => void perform(exportTranscript)}>Export transcript</button>}
       </div>
-      {!state.installed && state.available && <p className="mt-1 text-xs text-gray-600">Optional 36 MB download. Only the model and helper are downloaded; audio stays on this Mac.</p>}
-      {state.installed && <label className="mt-2 inline-flex items-center gap-1.5 text-xs">
+      {!state.installed && state.available && <p className="mt-1 text-xs text-gray-600">Download the 36 MB local speaker pack to enable analysis. Only the model and helper are downloaded; audio stays on this Mac.</p>}
+      <label className="mt-2 inline-flex items-center gap-1.5 text-xs">
         <input type="checkbox" checked={state.automatic} disabled={saving} onChange={event => {
           const enabled = event.target.checked;
           void perform(async () => { await invoke('speaker_set_automatic', { enabled }); setState(await load()); });
         }} /> Analyze after transcription finishes
-      </label>}
+      </label>
       {(status || (busy && !ownJob)) && <p role="status" className="mt-1 text-xs">{status || 'A different meeting is being analyzed.'}</p>}
       {error && <p role="alert" className="mt-1 text-xs text-red-700">{error}</p>}
       {names.length > 0 && <div className="mt-2 flex max-h-24 flex-wrap gap-1.5 overflow-auto">

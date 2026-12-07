@@ -240,7 +240,7 @@ fn read_analysis(json: Option<&str>) -> Option<Analysis> {
 
 async fn automatic(pool: &SqlitePool) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT analyze_after_save FROM speaker_preferences WHERE id = 1")
-        .fetch_optional(pool).await?.unwrap_or(false))
+        .fetch_optional(pool).await?.unwrap_or(true))
 }
 
 async fn automatic_candidate(pool: &SqlitePool, id: &str, installed: bool) -> Result<Option<SavedResult>> {
@@ -934,6 +934,19 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn automatic_preference_defaults_on_and_preserves_explicit_choices() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        assert!(automatic(&pool).await.unwrap());
+        sqlx::query("INSERT INTO speaker_preferences (id, analyze_after_save) VALUES (1, 0)")
+            .execute(&pool).await.unwrap();
+        assert!(!automatic(&pool).await.unwrap());
+        sqlx::query("UPDATE speaker_preferences SET analyze_after_save = 1 WHERE id = 1")
+            .execute(&pool).await.unwrap();
+        assert!(automatic(&pool).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn replacement_reuses_only_analysis_for_current_audio_and_clock() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
@@ -996,11 +1009,13 @@ mod tests {
         let payload = || vec![serde_json::json!({ "id": "live", "text": "Synthetic transcript", "timestamp": "00:01" })];
         let folder = || Some(temp.path().to_str().unwrap().to_owned());
         let guard = test_stop_guard();
+        let missing = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
+        assert!(automatic(pool).await.unwrap());
+        assert!(automatic_candidate(pool, &missing, false).await.unwrap().is_none());
+        speaker_set_automatic(handle.clone(), handle.state(), false).await.unwrap();
         let off = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
         assert!(automatic_candidate(pool, &off, true).await.unwrap().is_none());
-        speaker_set_automatic(handle.clone(), handle.state(), true).await.unwrap();
-        let missing = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
-        assert!(automatic_candidate(pool, &missing, false).await.unwrap().is_none());
+        sqlx::query("DELETE FROM speaker_preferences WHERE id = 1").execute(pool).await.unwrap();
         // This fixture passes staging, not verification.
         assets::write_size_only_fixture(&pack);
         let live = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
@@ -1611,6 +1626,63 @@ mod tests {
         sqlx::query("UPDATE transcripts SET transcript = 'edited' WHERE id = 't'").execute(&pool).await.unwrap();
         let row: (String, f64, Option<String>) = sqlx::query_as("SELECT transcript, audio_start_time, speaker_word_times FROM transcripts WHERE id = 't'").fetch_one(&pool).await.unwrap();
         assert_eq!(row, ("edited".into(), 24.0, None));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the synthetic two-speaker fixture and an isolated copy of the pinned speaker pack"]
+    async fn final_mlx_save_analyzes_speakers_by_default_and_labels_the_transcript() {
+        use crate::api::api::{api_get_meeting_transcripts, api_save_transcript};
+        use crate::database::{
+            manager::DatabaseManager,
+            repositories::transcript::{MlxFinalizedRecording, PENDING_MLX_FINAL},
+        };
+
+        let fixture = PathBuf::from(std::env::var_os("MEETILY_SPEAKER_FIXTURES").expect("set MEETILY_SPEAKER_FIXTURES"));
+        let pack = PathBuf::from(std::env::var_os("MEETILY_SPEAKER_TEST_PACK").expect("set MEETILY_SPEAKER_TEST_PACK"));
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("synthetic-meeting");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(std::process::Command::new(super::super::super::ffmpeg::find_local_ffmpeg_path().unwrap())
+            .args(["-nostdin", "-v", "error", "-i"]).arg(fixture.join("two.wav"))
+            .args(["-c:a", "aac"]).arg(folder.join("audio.mp4")).status().unwrap().success());
+
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        handle.manage(AppState { db_manager: DatabaseManager::new(
+            temp.path().join("test.sqlite").to_str().unwrap(),
+            temp.path().join("unused.sqlite").to_str().unwrap(),
+        ).await.unwrap() });
+        handle.manage(TestPackPath(pack));
+        let state = handle.state::<AppState>();
+        assert!(automatic(state.db_manager.pool()).await.unwrap());
+
+        // Two intervals wholly inside different voices in the synthetic fixture.
+        let rows = super::super::super::common::create_transcript_segments(&[
+            ("First synthetic voice.".into(), 1500.0, 3500.0),
+            ("Second synthetic voice.".into(), 6500.0, 8500.0),
+        ]);
+        let final_recording = MlxFinalizedRecording::persist(state.db_manager.pool(), &folder, rows)
+            .await.unwrap().unwrap();
+        let receipt = final_recording.handoff().0;
+        PENDING_MLX_FINAL.publish(final_recording);
+        let saved = api_save_transcript(handle.clone(), handle.state(), "Synthetic speaker test".into(), vec![],
+            Some(folder.to_str().unwrap().to_owned()), None, None, Some(receipt)).await.unwrap();
+        let id = saved["meeting_id"].as_str().unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let state = speaker_state(handle.clone(), handle.state(), id.into()).await.unwrap();
+                if let Some(job) = state.job.as_ref() {
+                    assert!(job.stage != "failed", "{:?}", job.error);
+                    if job.stage == "complete" { break state; }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }).await.expect("automatic speaker analysis did not finish");
+        assert_eq!(state.speakers.len(), 2);
+        let transcript = api_get_meeting_transcripts(handle.clone(), id.into(), 20, 0, handle.state()).await.unwrap();
+        let speaker_ids = transcript.transcripts.iter().flat_map(|row| row.speaker_text.iter().flatten())
+            .filter_map(|passage| passage.speaker_id.as_deref()).collect::<BTreeSet<_>>();
+        assert_eq!(speaker_ids.len(), 2);
     }
 
     #[tokio::test]
