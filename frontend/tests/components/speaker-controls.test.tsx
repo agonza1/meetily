@@ -12,7 +12,7 @@ type Progress = { meeting_id: string; stage: 'queued' | 'analyzing'; current: nu
 const queued: Progress = { meeting_id: 'meeting-a', stage: 'queued', current: 0 };
 const otherActive: Progress = { meeting_id: 'meeting-b', stage: 'analyzing', current: 1 };
 const speakerState = { available: true, installed: true, automatic: true, speakers: {}, turns: [] };
-let stateReply: Promise<typeof speakerState & { job?: Progress }>;
+let stateReply: Promise<typeof speakerState & { job?: Progress; automatic_retry?: boolean }>;
 const invoke = mock(async (command: string, _args: { meetingId: string }) => {
   if (command === 'speaker_state') return stateReply;
   if (command === 'speaker_cancel') return;
@@ -89,4 +89,12 @@ test('a missing pack offers setup while keeping automatic opt-out accessible', a
   expect(button('Download & identify speakers')).toBeDefined();
   expect(renderer.root.findByType('input').props.checked).toBe(true);
   expect(JSON.stringify(renderer.toJSON())).toContain('Download the 36 MB local speaker pack');
+});
+
+test('a new view exposes a saved queue-full reason and retry', async () => {
+  stateReply = Promise.resolve({ ...speakerState, automatic_retry: true });
+  await act(async () => { renderer = create(<SpeakerControls meetingId="meeting-a" isRecording={false} />); });
+
+  expect(status()).toBe('The speaker analysis queue was full. Try again when Meetily is idle.');
+  expect(button('Retry speakers')?.props.disabled).toBe(false);
 });

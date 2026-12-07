@@ -19,6 +19,7 @@ type SpeakerState = {
   available: boolean;
   installed: boolean;
   automatic: boolean;
+  automatic_retry?: boolean;
   aligned: boolean;
   alignment_notice?: string;
   speakers: Record<string, string>;
@@ -140,6 +141,7 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
     : ownJob?.stage === 'preparing' ? 'Preparing local speaker analysis'
     : ownJob?.stage === 'cancelled' ? 'Cancelled. Existing text and labels were kept.'
     : ownJob?.stage === 'failed' ? ownJob.error
+    : state.automatic_retry ? 'The speaker analysis queue was full. Try again when Meetily is idle.'
     : ownJob?.stage === 'complete' ? 'Speaker analysis saved.' : '';
 
   return (
@@ -159,7 +161,7 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
             setJob({ meeting_id: meetingId, stage: 'preparing', current: 0 });
             try { await invoke('speaker_start', { meetingId }); }
             catch (cause) { setJob(undefined); throw cause; }
-          })}>{ownJob?.stage === 'failed' || ownJob?.stage === 'cancelled' ? 'Retry speakers' : names.length ? 'Analyze again' : state.installed ? 'Identify speakers' : 'Download & identify speakers'}</button>
+          })}>{ownJob?.stage === 'failed' || ownJob?.stage === 'cancelled' || (state.automatic_retry && state.installed) ? 'Retry speakers' : names.length ? 'Analyze again' : state.installed ? 'Identify speakers' : 'Download & identify speakers'}</button>
         ) : <span className="text-gray-600">No saved audio available</span>}
         {names.length > 0 && <button className={button} disabled={saving} onClick={() => void perform(exportTranscript)}>Export transcript</button>}
       </div>
