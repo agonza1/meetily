@@ -129,6 +129,7 @@ export function TranscriptPanel({
       <div className="flex-1 min-h-0 overflow-hidden pb-4">
         <VirtualizedTranscriptView
           segments={convertedSegments}
+          savedMeetingLayout={!isRecording}
           speakerAssignment={meetingId && !isRecording && speakerNames && Object.keys(speakerNames.saved).length ? {
             names: speakerNames, saving: speakerSaving, assign: assignSpeaker,
             rename: (speakerId, name) => invoke('speaker_rename', { meetingId, speakerId, name }),

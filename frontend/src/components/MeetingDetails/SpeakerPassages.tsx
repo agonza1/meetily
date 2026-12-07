@@ -90,7 +90,7 @@ export function SpeakerPassages({ groups, transcriptId, assignment }: {
         {Object.entries(assignment.names.display).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
       </select> : undefined;
       const editable = id && name && assignment && transcriptId && (part.kind === 'speaker' || suggested);
-      return <p key={index} data-attribution={part.kind} data-speaker-id={part.speaker_id}>
+      return <p key={part.passage_key ?? index} data-attribution={part.kind} data-speaker-id={part.speaker_id}>
         {editable ? <SpeakerNameEditor key={`${id}:${suggested}`} name={name} suggested={suggested}
           label={assignment.names.display[id] ?? part.label} saving={assignment.saving}
           save={newName => suggested ? assignment.assign(transcriptId, id, part.passage_key, newName) : assignment.rename(id, newName)}>
