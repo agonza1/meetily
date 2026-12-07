@@ -200,6 +200,8 @@ function MeetingDetailsContent() {
         setSummaryResponse(response);
         const summary = parseSummaryContent(response.data);
         setMeetingSummary(response.status === 'idle' ? null : summary);
+        // A summary can finish while this meeting is closed.
+        if (response.status === 'completed' && summary) await refetchMeetings();
       } catch (error) {
         if (cancelled) return;
         console.error('FETCH SUMMARY: Error fetching meeting summary:', error);
@@ -217,7 +219,7 @@ function MeetingDetailsContent() {
 
     loadData();
     return () => { cancelled = true; };
-  }, [meetingId]);
+  }, [meetingId, refetchMeetings]);
 
   // Auto-generation check: runs when meeting is loaded with no summary
   useEffect(() => {

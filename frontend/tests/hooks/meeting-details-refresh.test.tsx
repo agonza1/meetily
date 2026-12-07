@@ -64,10 +64,13 @@ const { useMeetingData } = await import('../../src/hooks/meeting-details/useMeet
 let summaryState: ReturnType<typeof useSummaryGeneration>;
 let refresh: () => Promise<void>;
 let setMeetingRows: ReturnType<typeof useSidebar>['setMeetings'];
+let sidebarMeetingRows: ReturnType<typeof useSidebar>['meetings'];
 let mounts = 0;
 function SummaryView(props: any) {
   const data = useMeetingData(props);
-  setMeetingRows = useSidebar().setMeetings;
+  const sidebar = useSidebar();
+  setMeetingRows = sidebar.setMeetings;
+  sidebarMeetingRows = sidebar.meetings;
   summaryState = useSummaryGeneration({
     meeting: props.meeting, initialSummary: props.initialSummary, transcripts: data.transcripts,
     modelConfig: { provider: 'ollama', model: 'test', whisperModel: 'base' }, isModelConfigLoading: false,
@@ -143,20 +146,49 @@ describe('meeting route transcript refresh', () => {
     expect(text()).toContain('Saved summary');
   });
 
-  test('a rename wins against a summary refresh that was already in flight', async () => {
+  test('reopening a completed summary refreshes a stale sidebar title from storage', async () => {
+    selectedMeeting = 'meeting-b';
+    savedSummary = { ...savedSummary, status: 'idle' };
+    readMeetings = async () => [{ id: 'meeting-a', title: 'Recording placeholder' }];
+    await show();
+    expect(sidebarMeetingRows).toContainEqual({ id: 'meeting-a', title: 'Recording placeholder' });
+
+    selectedMeeting = 'meeting-a';
+    readMetadata = async id => ({ ...metadata(id), title: 'Persisted generated title' });
+    readMeetings = async () => [{ id: 'meeting-a', title: 'Persisted generated title' }];
+    savedSummary = {
+      ...savedSummary, status: 'completed', data: { markdown: 'Saved summary' }, meetingName: 'Stale summary title',
+    };
+    await show();
+
+    expect(renderer!.root.findByType('output').props.children.join('')).toContain(':completed:Persisted generated title:');
+    expect(sidebarMeetingRows).toContainEqual({ id: 'meeting-a', title: 'Persisted generated title' });
+  });
+
+  test('a rename wins against an in-flight refresh and a retry picks up other changes', async () => {
     readMeetings = async () => [{ id: selectedMeeting, title: 'Old title' }];
     await show();
     let resolve!: (value: { id: string; title: string }[]) => void;
-    readMeetings = () => new Promise(done => { resolve = done; });
+    let readCount = 0;
+    const renamed = { id: selectedMeeting, title: 'New manual title' };
+    const imported = { id: 'imported', title: 'New import' };
+    readMeetings = () => {
+      readCount += 1;
+      return readCount === 1
+        ? new Promise(done => { resolve = done; })
+        : Promise.resolve([renamed, imported]);
+    };
     savedSummary = { ...savedSummary, status: 'completed', data: { markdown: 'Saved summary' } };
     await act(async () => { for (const callback of [...timers.values()]) void callback(); });
     expect(resolve).toBeDefined();
 
     await act(async () => {
-      setMeetingRows(current => current.map(row => ({ ...row, title: 'New manual title' })));
+      setMeetingRows(current => current.map(row => row.id === renamed.id ? renamed : row));
       resolve([{ id: selectedMeeting, title: 'Old title' }]);
     });
+    expect(readCount).toBe(2);
     expect(renderer!.root.findByType('output').props.children.join('')).toContain(':completed:New manual title:');
+    expect(sidebarMeetingRows).toContainEqual(imported);
   });
 
   test('navigation waits for the new meeting first transcript page before mounting its view', async () => {

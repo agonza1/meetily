@@ -84,6 +84,7 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const [doodleDate, setDoodleDate] = useState<string | null>(null);
   const [meetings, setMeetingRows] = useState<CurrentMeeting[]>([]);
   const meetingListRevision = React.useRef(0);
+  const meetingListRequest = React.useRef(0);
   const setMeetings: SidebarContextType['setMeetings'] = React.useCallback((update) => {
     meetingListRevision.current += 1;
     setMeetingRows(update);
@@ -115,25 +116,29 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Extract fetchMeetings as a reusable function
   const fetchMeetings = React.useCallback(async () => {
-    if (!serverAddress) return;
-    const revision = ++meetingListRevision.current;
+    const request = ++meetingListRequest.current;
     try {
-      const meetings = await invoke<CurrentMeeting[]>('api_get_meetings');
-      if (revision !== meetingListRevision.current) return;
-      setMeetingRows(meetings.map(({ id, title }) => ({ id, title })));
-      Analytics.trackBackendConnection(true);
+      while (request === meetingListRequest.current) {
+        const revision = meetingListRevision.current;
+        const rows = await invoke<CurrentMeeting[]>('api_get_meetings');
+        if (request !== meetingListRequest.current) return;
+        // Retry after a local edit so a stale snapshot cannot overwrite it or hide other updates.
+        if (revision !== meetingListRevision.current) continue;
+        setMeetingRows(rows.map(({ id, title }) => ({ id, title })));
+        Analytics.trackBackendConnection(true);
+        return;
+      }
     } catch (error) {
-      if (revision !== meetingListRevision.current) return;
+      if (request !== meetingListRequest.current) return;
       console.error('Error fetching meetings:', error);
       Analytics.trackBackendConnection(false, error instanceof Error ? error.message : 'Unknown error');
     }
-  }, [serverAddress]);
+  }, []);
 
   useEffect(() => {
     fetchMeetings();
-  }, [serverAddress, fetchMeetings]);
+  }, [fetchMeetings]);
 
   useEffect(() => {
     const fetchSettings = async () => {
