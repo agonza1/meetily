@@ -11,12 +11,15 @@ import { motion, AnimatePresence } from "framer-motion";
 import { TranscriptSegmentData } from "@/types";
 import { Pencil } from "lucide-react";
 import { SpeakerPassages, type SpeakerAssignment } from "./MeetingDetails/SpeakerPassages";
+import { SavedTranscriptContent } from "./MeetingDetails/SavedTranscriptContent";
 
 export interface VirtualizedTranscriptViewProps {
     /** Transcript segments to display */
     segments: TranscriptSegmentData[];
     onEdit?: (segment: TranscriptSegmentData) => void;
     speakerAssignment?: SpeakerAssignment;
+    /** Use the compact layout in saved Meeting Details only. */
+    savedMeetingLayout?: boolean;
     /** Whether recording is in progress */
     isRecording?: boolean;
     /** Whether recording is paused */
@@ -78,6 +81,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     showConfidence,
     onEdit,
     speakerAssignment,
+    savedMeetingLayout,
 }: {
     id: string;
     timestamp: number;
@@ -88,24 +92,40 @@ const TranscriptSegment = memo(function TranscriptSegment({
     showConfidence: boolean;
     onEdit?: () => void;
     speakerAssignment?: SpeakerAssignment;
+    savedMeetingLayout: boolean;
 }) {
+    const time = formatRecordingTime(timestamp);
+    const timestampControl = (
+        <Tooltip>
+            <TooltipTrigger>
+                <span className={savedMeetingLayout ? 'text-xs tabular-nums text-gray-500' : 'text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]'}>
+                    {time}
+                </span>
+            </TooltipTrigger>
+            <TooltipContent>
+                {confidence !== undefined && showConfidence && (
+                    <ConfidenceIndicator confidence={confidence} showIndicator={showConfidence} />
+                )}
+            </TooltipContent>
+        </Tooltip>
+    );
+    const editControl = onEdit && <button type="button" title="Edit transcript" aria-label={`Edit transcript at ${time}`} onClick={onEdit} className="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-800 focus:text-blue-600"><Pencil size={14} /></button>;
+
+    if (savedMeetingLayout) {
+        return (
+            <div id={`segment-${id}`} className="mb-3">
+                <SavedTranscriptContent id={id} text={text} groups={speakerText} assignment={speakerAssignment}
+                    timestamp={timestampControl} editControl={editControl} />
+            </div>
+        );
+    }
+
     const displayText = onEdit ? text : cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
 
     return (
         <div id={`segment-${id}`} className="mb-3">
             <div className="flex items-start gap-2 group">
-                <Tooltip>
-                    <TooltipTrigger>
-                        <span className="text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]">
-                            {formatRecordingTime(timestamp)}
-                        </span>
-                    </TooltipTrigger>
-                    <TooltipContent>
-                        {confidence !== undefined && showConfidence && (
-                            <ConfidenceIndicator confidence={confidence} showIndicator={showConfidence} />
-                        )}
-                    </TooltipContent>
-                </Tooltip>
+                {timestampControl}
                 <div className="flex-1">
                     {isStreaming ? (
                         <div className="bg-gray-100 border border-gray-200 rounded-lg px-3 py-2">
@@ -117,7 +137,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
                         <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
                     )}
                 </div>
-                {onEdit && <button type="button" title="Edit transcript" aria-label={`Edit transcript at ${formatRecordingTime(timestamp)}`} onClick={onEdit} className="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-800 focus:text-blue-600"><Pencil size={14} /></button>}
+                {editControl}
             </div>
         </div>
     );
@@ -127,6 +147,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     segments,
     onEdit,
     speakerAssignment,
+    savedMeetingLayout = false,
     isRecording = false,
     isPaused = false,
     isProcessing = false,
@@ -307,9 +328,10 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                     <TranscriptSegment
                                         id={segment.id}
                                         timestamp={segment.timestamp}
-                                        text={getDisplayText(segment)}
+                                        text={savedMeetingLayout ? segment.text : getDisplayText(segment)}
                                         speakerText={segment.speakerText}
                                         speakerAssignment={speakerAssignment}
+                                        savedMeetingLayout={savedMeetingLayout}
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
@@ -366,9 +388,10 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                     <TranscriptSegment
                                         id={segment.id}
                                         timestamp={segment.timestamp}
-                                        text={getDisplayText(segment)}
+                                        text={savedMeetingLayout ? segment.text : getDisplayText(segment)}
                                         speakerText={segment.speakerText}
                                         speakerAssignment={speakerAssignment}
+                                        savedMeetingLayout={savedMeetingLayout}
                                         confidence={segment.confidence}
                                         isStreaming={isStreaming}
                                         showConfidence={showConfidence}
