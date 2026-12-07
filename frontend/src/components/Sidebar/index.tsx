@@ -392,10 +392,9 @@ const Sidebar: React.FC = () => {
       });
 
       // Update local state
-      const updatedMeetings = meetings.map((m: CurrentMeeting) =>
+      setMeetings(current => current.map(m =>
         m.id === meetingId ? { ...m, title: newTitle } : m
-      );
-      setMeetings(updatedMeetings);
+      ));
 
       // Update current meeting if it's the one being edited
       if (currentMeeting?.id === meetingId) {

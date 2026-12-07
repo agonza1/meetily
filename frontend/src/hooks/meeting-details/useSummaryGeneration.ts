@@ -78,7 +78,6 @@ interface UseSummaryGenerationProps {
   isModelConfigLoading: boolean;
   selectedTemplate: string;
   onMeetingUpdated?: () => Promise<void>;
-  updateMeetingTitle: (title: string) => void;
   setAiSummary: (summary: MeetingSummary | null) => void;
   onOpenModelSettings?: () => void;
 }
@@ -91,7 +90,6 @@ export function useSummaryGeneration({
   isModelConfigLoading,
   selectedTemplate,
   onMeetingUpdated,
-  updateMeetingTitle,
   setAiSummary,
   onOpenModelSettings,
 }: UseSummaryGenerationProps) {
@@ -247,10 +245,6 @@ export function useSummaryGeneration({
         return;
       }
       const metadata = readSummaryMetadata(pollingResult.data);
-      const meetingName = metadata.meetingName || pollingResult.meetingName;
-      if (meetingName) {
-        updateMeetingTitle(meetingName);
-      }
       setAiSummary(summary);
       setSummaryStatus('completed');
       activeProcessIdRef.current = null;
@@ -267,7 +261,7 @@ export function useSummaryGeneration({
           duration: 4000,
         });
       }
-      if (meetingName && onMeetingUpdated) {
+      if (onMeetingUpdated) {
         await onMeetingUpdated();
       }
       await finishGeneration(
@@ -275,7 +269,7 @@ export function useSummaryGeneration({
         metadata.normalizationFallback ? 'fallback' : 'ok',
       );
     }
-  }, [failGeneration, finishGeneration, meeting.id, onMeetingUpdated, setAiSummary, updateMeetingTitle]);
+  }, [failGeneration, finishGeneration, meeting.id, onMeetingUpdated, setAiSummary]);
 
   // Keep polling attached across ordinary rerenders without retaining stale view callbacks.
   const pollingResultRef = useRef(handlePollingResult);
@@ -416,7 +410,6 @@ export function useSummaryGeneration({
     selectedTemplate,
     setAiSummary,
     startSummaryPolling,
-    updateMeetingTitle,
   ]);
 
   // Helper function to fetch ALL transcripts for summary generation

@@ -44,7 +44,7 @@ interface SidebarContextType {
   doodleDate: string | null;
   toggleCollapse: () => void;
   meetings: CurrentMeeting[];
-  setMeetings: (meetings: CurrentMeeting[]) => void;
+  setMeetings: React.Dispatch<React.SetStateAction<CurrentMeeting[]>>;
   isMeetingActive: boolean;
   setIsMeetingActive: (active: boolean) => void;
   handleRecordingToggle: () => void;
@@ -82,7 +82,12 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const [isCollapsed, setIsCollapsed] = useState(true);
   const [doodlePath, setDoodlePath] = useState<string | null>(null);
   const [doodleDate, setDoodleDate] = useState<string | null>(null);
-  const [meetings, setMeetings] = useState<CurrentMeeting[]>([]);
+  const [meetings, setMeetingRows] = useState<CurrentMeeting[]>([]);
+  const meetingListRevision = React.useRef(0);
+  const setMeetings: SidebarContextType['setMeetings'] = React.useCallback((update) => {
+    meetingListRevision.current += 1;
+    setMeetingRows(update);
+  }, []);
   const [sidebarItems, setSidebarItems] = useState<SidebarItem[]>([]);
   const [isMeetingActive, setIsMeetingActive] = useState(false);
   const [searchResults, setSearchResults] = useState<any[]>([]);
@@ -112,20 +117,17 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
 
   // Extract fetchMeetings as a reusable function
   const fetchMeetings = React.useCallback(async () => {
-    if (serverAddress) {
-      try {
-        const meetings = await invoke('api_get_meetings') as Array<{ id: string, title: string }>;
-        const transformedMeetings = meetings.map((meeting: any) => ({
-          id: meeting.id,
-          title: meeting.title
-        }));
-        setMeetings(transformedMeetings);
-        Analytics.trackBackendConnection(true);
-      } catch (error) {
-        console.error('Error fetching meetings:', error);
-        setMeetings([]);
-        Analytics.trackBackendConnection(false, error instanceof Error ? error.message : 'Unknown error');
-      }
+    if (!serverAddress) return;
+    const revision = ++meetingListRevision.current;
+    try {
+      const meetings = await invoke<CurrentMeeting[]>('api_get_meetings');
+      if (revision !== meetingListRevision.current) return;
+      setMeetingRows(meetings.map(({ id, title }) => ({ id, title })));
+      Analytics.trackBackendConnection(true);
+    } catch (error) {
+      if (revision !== meetingListRevision.current) return;
+      console.error('Error fetching meetings:', error);
+      Analytics.trackBackendConnection(false, error instanceof Error ? error.message : 'Unknown error');
     }
   }, [serverAddress]);
 

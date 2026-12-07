@@ -37,6 +37,7 @@ mock.module('../../src/lib/summary-language-preferences', () => ({
   readMeetingSummaryLanguage: async () => ({ language: 'en', storage: 'metadata' }),
 }));
 const metadata = (id: string) => ({ id, title: id, created_at: '2026-09-01', updated_at: '2026-09-01' });
+let readMeetings: () => Promise<{ id: string; title: string }[]>;
 let readMetadata: (id: string) => Promise<unknown>;
 let readTranscripts: (id: string) => Promise<unknown>;
 const transcriptPage = {
@@ -44,7 +45,7 @@ const transcriptPage = {
 };
 let savedSummary: SummaryProcessResponse;
 const invoke = mock(async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
-  if (command === 'api_get_meetings') return [];
+  if (command === 'api_get_meetings') return readMeetings();
   if (command === 'doodle_sync') return null;
   if (command === 'api_get_summary') return { ...savedSummary, meeting_id: args!.meetingId };
   if (command === 'api_get_meeting_metadata') return readMetadata(args!.meetingId as string);
@@ -55,24 +56,26 @@ const invoke = mock(async (command: string, args?: Record<string, unknown>): Pro
   throw new Error(`Unexpected command: ${command}`);
 });
 mock.module('@tauri-apps/api/core', () => ({ ...originalCore, invoke }));
-const { SidebarProvider } = await import('../../src/components/Sidebar/SidebarProvider');
+const { SidebarProvider, useSidebar } = await import('../../src/components/Sidebar/SidebarProvider');
 const { useSummaryGeneration } = await import('../../src/hooks/meeting-details/useSummaryGeneration');
 const { useMeetingData } = await import('../../src/hooks/meeting-details/useMeetingData');
 
 // Use a lightweight content view around the actual route, transcript loader, state hooks and polling provider.
 let summaryState: ReturnType<typeof useSummaryGeneration>;
 let refresh: () => Promise<void>;
+let setMeetingRows: ReturnType<typeof useSidebar>['setMeetings'];
 let mounts = 0;
 function SummaryView(props: any) {
   const data = useMeetingData(props);
+  setMeetingRows = useSidebar().setMeetings;
   summaryState = useSummaryGeneration({
     meeting: props.meeting, initialSummary: props.initialSummary, transcripts: data.transcripts,
     modelConfig: { provider: 'ollama', model: 'test', whisperModel: 'base' }, isModelConfigLoading: false,
-    selectedTemplate: 'daily_standup', setAiSummary: data.setAiSummary, updateMeetingTitle: data.updateMeetingTitle,
+    selectedTemplate: 'daily_standup', setAiSummary: data.setAiSummary, onMeetingUpdated: props.onMeetingUpdated,
   });
   refresh = props.onRefetchTranscripts;
   useEffect(() => { mounts += 1; }, []);
-  return <output>{props.meeting.id}:{summaryState.summaryStatus}:{JSON.stringify(data.aiSummary)}</output>;
+  return <output>{props.meeting.id}:{summaryState.summaryStatus}:{data.meetingTitle}:{JSON.stringify(data.aiSummary)}</output>;
 }
 mock.module('../../src/app/meeting-details/page-content', () => ({ default: SummaryView }));
 const { default: MeetingDetails } = await import('../../src/app/meeting-details/page');
@@ -89,6 +92,7 @@ beforeEach(() => {
     value: Object.assign(new EventTarget(), { visibilityState: 'visible' }),
   });
   selectedMeeting = 'meeting-a';
+  readMeetings = async () => [];
   readMetadata = async id => metadata(id);
   readTranscripts = async () => transcriptPage;
   savedSummary = { meeting_id: selectedMeeting, status: 'pending', start: 'attempt-a', end: null, data: null, error: null, meetingName: 'Meeting A' };
@@ -127,6 +131,34 @@ function deferMetadata() {
 }
 
 describe('meeting route transcript refresh', () => {
+  test('completion displays the persisted title and ignores the summary metadata title', async () => {
+    readMeetings = async () => [{ id: selectedMeeting, title: 'Saved manual title' }];
+    await show();
+    savedSummary = {
+      ...savedSummary, status: 'completed', meetingName: 'Stale poll title',
+      data: { markdown: 'Saved summary', MeetingName: 'Model title' },
+    };
+    await tick();
+    expect(renderer!.root.findByType('output').props.children.join('')).toContain(':completed:Saved manual title:');
+    expect(text()).toContain('Saved summary');
+  });
+
+  test('a rename wins against a summary refresh that was already in flight', async () => {
+    readMeetings = async () => [{ id: selectedMeeting, title: 'Old title' }];
+    await show();
+    let resolve!: (value: { id: string; title: string }[]) => void;
+    readMeetings = () => new Promise(done => { resolve = done; });
+    savedSummary = { ...savedSummary, status: 'completed', data: { markdown: 'Saved summary' } };
+    await act(async () => { for (const callback of [...timers.values()]) void callback(); });
+    expect(resolve).toBeDefined();
+
+    await act(async () => {
+      setMeetingRows(current => current.map(row => ({ ...row, title: 'New manual title' })));
+      resolve([{ id: selectedMeeting, title: 'Old title' }]);
+    });
+    expect(renderer!.root.findByType('output').props.children.join('')).toContain(':completed:New manual title:');
+  });
+
   test('navigation waits for the new meeting first transcript page before mounting its view', async () => {
     await show();
     await complete('Summary A', 'attempt-a');

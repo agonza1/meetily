@@ -76,7 +76,7 @@ export default function PageContent({
   const { modelConfig, setModelConfig, isModelConfigLoading } = useConfig();
 
   // Custom hooks
-  const meetingData = useMeetingData({ meeting, summaryData, onMeetingUpdated });
+  const meetingData = useMeetingData({ meeting, summaryData });
   const templates = useTemplates();
 
   // Callback to register the modal open function
@@ -126,7 +126,6 @@ export default function PageContent({
     isModelConfigLoading,
     selectedTemplate: templates.selectedTemplate,
     onMeetingUpdated,
-    updateMeetingTitle: meetingData.updateMeetingTitle,
     setAiSummary: meetingData.setAiSummary,
     onOpenModelSettings: handleOpenModelSettings,
   });
