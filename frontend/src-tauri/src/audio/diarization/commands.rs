@@ -49,18 +49,15 @@ struct AutomaticQueue {
 }
 
 impl AutomaticQueue {
-    fn enqueue(&mut self, saved: SavedResult) -> bool {
-        if self.recent.contains(&saved) { return false; }
+    fn enqueue(&mut self, saved: SavedResult) -> std::result::Result<bool, SavedResult> {
+        if self.recent.contains(&saved) { return Ok(false); }
         self.pending.retain(|item| item.id != saved.id);
-        if self.pending.len() == MAX_PENDING {
-            log::warn!("Local speaker queue is full; analysis is still available manually");
-            return false;
-        }
+        if self.pending.len() == MAX_PENDING { return Err(saved); }
         if self.recent.len() == MAX_RECENT { self.recent.pop_front(); }
         self.recent.push_back(saved.clone());
         self.pending.push_back(saved);
         self.admission_revision = self.admission_revision.wrapping_add(1);
-        true
+        Ok(true)
     }
 }
 
@@ -198,6 +195,7 @@ pub(crate) struct SpeakerState {
     available: bool,
     installed: bool,
     automatic: bool,
+    automatic_retry: bool,
     aligned: bool,
     alignment_notice: Option<&'static str>,
     speakers: BTreeMap<String, String>,
@@ -240,7 +238,7 @@ fn read_analysis(json: Option<&str>) -> Option<Analysis> {
 
 async fn automatic(pool: &SqlitePool) -> Result<bool> {
     Ok(sqlx::query_scalar("SELECT analyze_after_save FROM speaker_preferences WHERE id = 1")
-        .fetch_optional(pool).await?.unwrap_or(false))
+        .fetch_optional(pool).await?.unwrap_or(true))
 }
 
 async fn automatic_candidate(pool: &SqlitePool, id: &str, installed: bool) -> Result<Option<SavedResult>> {
@@ -257,11 +255,35 @@ async fn automatic_candidate(pool: &SqlitePool, id: &str, installed: bool) -> Re
     let clock_kind = AudioClock::new(clock.as_deref(), legacy);
     // Turns are keyed to the audio and clock, not the transcript rows. Reuse
     // them after replacement if they still fit, without upgrading attribution.
-    if read_analysis(json.as_deref()).is_some_and(|a| a.audio == audio && !a.turns.is_empty()
-        && (a.clock == Some(clock_kind) || (a.clock.is_none() && aligned(&a, clock.as_deref(), legacy)))) {
+    if read_analysis(json.as_deref()).is_some_and(|a| a.audio == audio && uses_clock(&a, clock.as_deref(), legacy)) {
         return Ok(None);
     }
     Ok(Some(SavedResult { id: id.into(), row, audio, clock: clock_kind }))
+}
+
+// A previous analysis for the same audio and clock remains usable after a
+// transcript replacement; an old queue warning should not obscure it.
+fn uses_clock(analysis: &Analysis, clock: Option<&str>, legacy: bool) -> bool {
+    !analysis.turns.is_empty()
+        && (analysis.clock == Some(AudioClock::new(clock, legacy))
+            || (analysis.clock.is_none() && aligned(analysis, clock, legacy)))
+}
+
+async fn record_queue_full(pool: &SqlitePool, saved: &SavedResult) -> Result<bool> {
+    // Keep the notice with this transcript. A late callback cannot mark a
+    // replacement transcript, and the UI can recover the notice after restart.
+    let updated = sqlx::query("UPDATE meetings SET speaker_retry_row = ? WHERE id = ? AND ? = (
+        SELECT id FROM transcripts WHERE meeting_id = meetings.id
+        AND trim(transcript, char(9,10,11,12,13,32)) <> '' ORDER BY rowid LIMIT 1
+    )").bind(&saved.row).bind(&saved.id).bind(&saved.row).execute(pool).await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+async fn needs_queue_retry(pool: &SqlitePool, id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT COALESCE(speaker_retry_row = (
+        SELECT id FROM transcripts WHERE meeting_id = meetings.id
+        AND trim(transcript, char(9,10,11,12,13,32)) <> '' ORDER BY rowid LIMIT 1
+    ), 0) FROM meetings WHERE id = ?").bind(id).fetch_one(pool).await?)
 }
 
 #[tauri::command]
@@ -281,6 +303,11 @@ pub(crate) async fn speaker_state<R: Runtime>(app: AppHandle<R>, state: State<'_
             "This transcript does not have a verified saved-audio clock. Automatic labels appear in the audio timeline. Use Assign speaker on a transcript row to choose a speaker."
         }
     });
+    let installed = pack_installed(&app);
+    let automatic = automatic(pool).await.map_err(public_error)?;
+    let automatic_retry = automatic && installed && audio.is_some()
+        && !analysis.as_ref().is_some_and(|a| uses_clock(a, clock.as_deref(), legacy))
+        && needs_queue_retry(pool, &meeting_id).await.map_err(public_error)?;
     let (speakers, turns) = analysis.map_or_else(Default::default, |a| {
         let ids: BTreeSet<_> = a.turns.iter().map(|turn| &turn.speaker)
             .chain(assigned_speakers(&a)).cloned().collect();
@@ -289,8 +316,7 @@ pub(crate) async fn speaker_state<R: Runtime>(app: AppHandle<R>, state: State<'_
     });
     let display_names = display_names(&speakers);
     Ok(SpeakerState {
-        available: audio.is_some(), installed: pack_path(&app).is_ok_and(|p| assets::looks_installed(&p)),
-        automatic: automatic(pool).await.map_err(public_error)?, aligned, alignment_notice,
+        available: audio.is_some(), installed, automatic, automatic_retry, aligned, alignment_notice,
         speakers, display_names, turns, job: current_progress(&meeting_id),
     })
 }
@@ -343,34 +369,44 @@ pub(crate) fn after_save<R: Runtime>(app: AppHandle<R>, meeting_id: String) {
     tauri::async_runtime::spawn(async move {
         let Some(state) = app.try_state::<AppState>() else { return; };
         let pool = state.db_manager.pool();
-        let Some(launch) = admit_automatic(epoch, || automatic_candidate(pool, &meeting_id, true)).await else { return; };
-        let _ = app.emit("speaker-progress", status(&meeting_id, "queued"));
-        if launch { drain_automatic(&app, pool).await; }
+        match admit_automatic(epoch, || automatic_candidate(pool, &meeting_id, true)).await {
+            Ok(Some(launch)) => {
+                let _ = app.emit("speaker-progress", status(&meeting_id, "queued"));
+                if launch { drain_automatic(&app, pool).await; }
+            }
+            Ok(None) => {}
+            Err(saved) => match record_queue_full(pool, &saved).await {
+                Ok(true) => { let _ = app.emit("speaker-progress", status(&meeting_id, "skipped")); }
+                Ok(false) => {}
+                Err(error) => log::warn!("Could not save local speaker queue status: {error}"),
+            }
+        }
     });
 }
 
 async fn admit_automatic<F>(
     epoch: u64, mut lookup: impl FnMut() -> F,
-) -> Option<bool>
+) -> std::result::Result<Option<bool>, SavedResult>
 where
     F: std::future::Future<Output = Result<Option<SavedResult>>>,
 {
     let mut revision = AUTOMATIC_QUEUE.lock().unwrap().admission_revision;
     loop {
         let saved = match lookup().await {
-            Ok(saved) => saved?,
-            Err(error) => { log::warn!("Could not check automatic speaker eligibility: {error}"); return None; }
+            Ok(Some(saved)) => saved,
+            Ok(None) => return Ok(None),
+            Err(error) => { log::warn!("Could not check automatic speaker eligibility: {error}"); return Ok(None); }
         };
         let mut queue = AUTOMATIC_QUEUE.lock().unwrap();
-        if queue.opt_out_epoch != epoch { return None; }
+        if queue.opt_out_epoch != epoch { return Ok(None); }
         // A lookup may have read an older transcript than a callback that
         // already enqueued. Read SQLite again before replacing any pending job.
         if queue.admission_revision != revision {
             revision = queue.admission_revision;
             continue;
         }
-        if !queue.enqueue(saved) { return None; }
-        return Some(!std::mem::replace(&mut queue.draining, true));
+        if !queue.enqueue(saved)? { return Ok(None); }
+        return Ok(Some(!std::mem::replace(&mut queue.draining, true)));
     }
 }
 
@@ -532,6 +568,9 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     analysis.clock = Some(AudioClock::new(clock.as_deref(), legacy));
     sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES (?, ?) ON CONFLICT(meeting_id) DO UPDATE SET analysis = excluded.analysis")
         .bind(id).bind(serde_json::to_string(&analysis)?).execute(&mut *tx).await?;
+    ensure!(!cancel.is_cancelled(), "Speaker analysis cancelled");
+    sqlx::query("UPDATE meetings SET speaker_retry_row = NULL WHERE id = ?")
+        .bind(id).execute(&mut *tx).await?;
     ensure!(!cancel.is_cancelled(), "Speaker analysis cancelled");
     tx.commit().await?;
     Ok(())
@@ -934,6 +973,49 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn automatic_preference_defaults_on_and_preserves_explicit_choices() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        assert!(automatic(&pool).await.unwrap());
+        sqlx::query("INSERT INTO speaker_preferences (id, analyze_after_save) VALUES (1, 0)")
+            .execute(&pool).await.unwrap();
+        assert!(!automatic(&pool).await.unwrap());
+        sqlx::query("UPDATE speaker_preferences SET analyze_after_save = 1 WHERE id = 1")
+            .execute(&pool).await.unwrap();
+        assert!(automatic(&pool).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn full_queue_persists_a_retry_notice_for_only_the_rejected_transcript() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("audio.wav"), b"audio fixture").unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at, folder_path) VALUES ('m', 'Test', 'now', 'now', ?)")
+            .bind(temp.path().to_str().unwrap()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp) VALUES ('row', 'm', 'Test text', 'now')")
+            .execute(&pool).await.unwrap();
+        let candidate = automatic_candidate(&pool, "m", true).await.unwrap().unwrap();
+        let mut queue = AutomaticQueue::default();
+        for index in 0..MAX_PENDING {
+            assert!(matches!(queue.enqueue(SavedResult { id: index.to_string(), ..candidate.clone() }), Ok(true)));
+        }
+        let rejected = match queue.enqueue(candidate) {
+            Err(rejected) => rejected,
+            Ok(_) => panic!("expected a capacity rejection"),
+        };
+        assert_eq!(queue.pending.len(), MAX_PENDING);
+        assert!(!needs_queue_retry(&pool, "m").await.unwrap());
+        assert!(record_queue_full(&pool, &rejected).await.unwrap());
+        assert!(needs_queue_retry(&pool, "m").await.unwrap());
+
+        sqlx::query("UPDATE transcripts SET id = 'replacement' WHERE id = 'row'")
+            .execute(&pool).await.unwrap();
+        assert!(!record_queue_full(&pool, &rejected).await.unwrap());
+        assert!(!needs_queue_retry(&pool, "m").await.unwrap());
+    }
+
+    #[tokio::test]
     async fn replacement_reuses_only_analysis_for_current_audio_and_clock() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
@@ -996,11 +1078,13 @@ mod tests {
         let payload = || vec![serde_json::json!({ "id": "live", "text": "Synthetic transcript", "timestamp": "00:01" })];
         let folder = || Some(temp.path().to_str().unwrap().to_owned());
         let guard = test_stop_guard();
+        let missing = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
+        assert!(automatic(pool).await.unwrap());
+        assert!(automatic_candidate(pool, &missing, false).await.unwrap().is_none());
+        speaker_set_automatic(handle.clone(), handle.state(), false).await.unwrap();
         let off = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
         assert!(automatic_candidate(pool, &off, true).await.unwrap().is_none());
-        speaker_set_automatic(handle.clone(), handle.state(), true).await.unwrap();
-        let missing = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
-        assert!(automatic_candidate(pool, &missing, false).await.unwrap().is_none());
+        sqlx::query("DELETE FROM speaker_preferences WHERE id = 1").execute(pool).await.unwrap();
         // This fixture passes staging, not verification.
         assets::write_size_only_fixture(&pack);
         let live = save_detected_stop_transcript(handle, None, Some(temp.path()), payload(), None).await.unwrap();
@@ -1086,9 +1170,9 @@ mod tests {
             .bind(replacement).execute(&mut *tx).await.unwrap();
         tx.commit().await.unwrap();
         let lookup = || automatic_candidate(pool, replacement, true);
-        assert_eq!(admit_automatic(epoch, lookup).await, Some(true));
+        assert!(matches!(admit_automatic(epoch, lookup).await, Ok(Some(true))));
         resume.notify_one();
-        assert_eq!(stale.await, None);
+        assert!(matches!(stale.await, Ok(None)));
         assert_eq!(AUTOMATIC_QUEUE.lock().unwrap().pending.front().unwrap().row, "race-b");
         assert_eq!(seen(replacement, "preparing"), 0);
 
@@ -1097,7 +1181,7 @@ mod tests {
         assert_eq!(seen(replacement, "preparing"), 1);
         assert_eq!(seen(replacement, "failed"), 1); // The fixture pack fails verification.
         assert_eq!(seen(replacement, "skipped"), 0);
-        assert_eq!(admit_automatic(epoch, lookup).await, None);
+        assert!(matches!(admit_automatic(epoch, lookup).await, Ok(None)));
     }
 
     #[tokio::test]
@@ -1611,6 +1695,63 @@ mod tests {
         sqlx::query("UPDATE transcripts SET transcript = 'edited' WHERE id = 't'").execute(&pool).await.unwrap();
         let row: (String, f64, Option<String>) = sqlx::query_as("SELECT transcript, audio_start_time, speaker_word_times FROM transcripts WHERE id = 't'").fetch_one(&pool).await.unwrap();
         assert_eq!(row, ("edited".into(), 24.0, None));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the synthetic two-speaker fixture and an isolated copy of the pinned speaker pack"]
+    async fn final_mlx_save_analyzes_speakers_by_default_and_labels_the_transcript() {
+        use crate::api::api::{api_get_meeting_transcripts, api_save_transcript};
+        use crate::database::{
+            manager::DatabaseManager,
+            repositories::transcript::{MlxFinalizedRecording, PENDING_MLX_FINAL},
+        };
+
+        let fixture = PathBuf::from(std::env::var_os("MEETILY_SPEAKER_FIXTURES").expect("set MEETILY_SPEAKER_FIXTURES"));
+        let pack = PathBuf::from(std::env::var_os("MEETILY_SPEAKER_TEST_PACK").expect("set MEETILY_SPEAKER_TEST_PACK"));
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("synthetic-meeting");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(std::process::Command::new(super::super::super::ffmpeg::find_local_ffmpeg_path().unwrap())
+            .args(["-nostdin", "-v", "error", "-i"]).arg(fixture.join("two.wav"))
+            .args(["-c:a", "aac"]).arg(folder.join("audio.mp4")).status().unwrap().success());
+
+        let app = tauri::test::mock_app();
+        let handle = app.handle();
+        handle.manage(AppState { db_manager: DatabaseManager::new(
+            temp.path().join("test.sqlite").to_str().unwrap(),
+            temp.path().join("unused.sqlite").to_str().unwrap(),
+        ).await.unwrap() });
+        handle.manage(TestPackPath(pack));
+        let state = handle.state::<AppState>();
+        assert!(automatic(state.db_manager.pool()).await.unwrap());
+
+        // Two intervals wholly inside different voices in the synthetic fixture.
+        let rows = super::super::super::common::create_transcript_segments(&[
+            ("First synthetic voice.".into(), 1500.0, 3500.0),
+            ("Second synthetic voice.".into(), 6500.0, 8500.0),
+        ]);
+        let final_recording = MlxFinalizedRecording::persist(state.db_manager.pool(), &folder, rows)
+            .await.unwrap().unwrap();
+        let receipt = final_recording.handoff().0;
+        PENDING_MLX_FINAL.publish(final_recording);
+        let saved = api_save_transcript(handle.clone(), handle.state(), "Synthetic speaker test".into(), vec![],
+            Some(folder.to_str().unwrap().to_owned()), None, None, Some(receipt)).await.unwrap();
+        let id = saved["meeting_id"].as_str().unwrap();
+        let state = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let state = speaker_state(handle.clone(), handle.state(), id.into()).await.unwrap();
+                if let Some(job) = state.job.as_ref() {
+                    assert!(job.stage != "failed", "{:?}", job.error);
+                    if job.stage == "complete" { break state; }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }).await.expect("automatic speaker analysis did not finish");
+        assert_eq!(state.speakers.len(), 2);
+        let transcript = api_get_meeting_transcripts(handle.clone(), id.into(), 20, 0, handle.state()).await.unwrap();
+        let speaker_ids = transcript.transcripts.iter().flat_map(|row| row.speaker_text.iter().flatten())
+            .filter_map(|passage| passage.speaker_id.as_deref()).collect::<BTreeSet<_>>();
+        assert_eq!(speaker_ids.len(), 2);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 # Local speaker labels on Apple Silicon
 
-On an Apple Silicon Mac, open a saved meeting with audio and expand **Local speakers** in the **Transcript** tab. Choose **Download & identify speakers** once to install about 36 MB of public model and helper files. Then enable **Analyze after transcription finishes** to opt in. Nothing is downloaded automatically.
+On an Apple Silicon Mac, open a saved meeting with audio and expand **Local speakers** in the **Transcript** tab. Choose **Download & identify speakers** once to install about 36 MB of public model and helper files. Nothing is downloaded automatically. Once the pack is ready, analysis runs after transcription by default; turn off **Analyze after transcription finishes** to opt out. Existing choices are preserved.
 
 Background analysis runs after a successful final save with audio and text: a manual stop, a detected hang-up (even with the window closed to the menu bar), an audio import, or a retranscription that needs fresh analysis. If Lightning's final MLX pass fails but Meetily saves the live transcript, that save also qualifies. A valid analysis for the same audio and clock is reused after retranscription. Recording and transcription take priority; queued analysis waits until the app is idle. You can read the transcript and use summaries while speakers are analyzed.
 
