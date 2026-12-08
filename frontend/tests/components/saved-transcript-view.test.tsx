@@ -189,3 +189,30 @@ test('the speaker reader retains blank lines emitted as whitespace-only sentence
   expect(turns).toHaveLength(1);
   expect(turns[0].sentences).toEqual(['First.\n\n', 'Second.']);
 });
+
+test('whitespace from the next speaker cannot erase the preceding speaker label', () => {
+  const speakerTwo = { ...maya, speaker_id: 's2', label: 'Dev' };
+  const text = 'Can we start? Yes, we can.';
+  const groups = [
+    { ...maya, text: 'Can we start?' },
+    { ...unknown, text: ' Yes,' },
+    { ...speakerTwo, text: ' we can.' },
+  ];
+  const words = Array.from(text.matchAll(/\S+/g), (word, i): TranscriptWordStart =>
+    [word.index!, 1 + 0.2 * i, i === 3 ? 's2' : null]);
+  const turns = buildSpeakerTurns(text, groups, words)!;
+  expect(turns.map(turn => [turn.speaker?.id, turn.sentences.join('')])).toEqual([
+    ['s1', 'Can we start? '], ['s2', 'Yes, we can.'],
+  ]);
+});
+
+test('a separator adjoining overlap preserves the previous sentence attribution', () => {
+  const text = 'Good. At once.';
+  const turns = buildSpeakerTurns(text, [
+    { ...maya, text: 'Good.' },
+    { kind: 'overlap', label: 'Overlap', text: ' At once.' },
+  ], [[0, 1, null], [6, 2, null], [9, 2.2, null]])!;
+  expect(turns.map(turn => [turn.speaker?.id, turn.sentences.join('')])).toEqual([
+    ['s1', 'Good. '], [undefined, 'At once.'],
+  ]);
+});

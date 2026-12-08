@@ -36,16 +36,21 @@ function canAttachOpening(start: number, end: number, speakerId: string, words: 
     && opening.every(([, , boundarySpeaker]) => boundarySpeaker === speakerId);
 }
 
-function sentencePieces(start: number, end: number, spans: Span[], words: TranscriptWordStart[]): Span[][] {
+function hasText(text: string, span: Span): boolean {
+  return text.slice(span.start, span.end).trim().length > 0;
+}
+
+function sentencePieces(text: string, start: number, end: number, spans: Span[], words: TranscriptWordStart[]): Span[][] {
   const pieces: Span[][] = [];
   let knownSpeaker: string | undefined;
   let current: Span[] = [];
   for (const span of spans) {
     if (span.end <= start) continue;
     if (span.start >= end) break;
-    if (span.speaker) {
+    const clipped = { ...span, start: Math.max(start, span.start), end: Math.min(end, span.end) };
+    if (span.speaker && hasText(text, clipped)) {
       if (knownSpeaker && knownSpeaker !== span.speaker.id) {
-        const opening = current.findLastIndex(prior => prior.speaker || prior.overlap) + 1;
+        const opening = current.findLastIndex(prior => (prior.speaker || prior.overlap) && hasText(text, prior)) + 1;
         if (opening < current.length && canAttachOpening(current[opening].start, span.start, span.speaker.id, words)) {
           const prefix = current.splice(opening);
           pieces.push(current);
@@ -57,13 +62,15 @@ function sentencePieces(start: number, end: number, spans: Span[], words: Transc
       }
       knownSpeaker = span.speaker.id;
     }
-    current.push({ ...span, start: Math.max(start, span.start), end: Math.min(end, span.end) });
+    current.push(clipped);
   }
   if (current.length) pieces.push(current);
   return pieces;
 }
 
-function speakerFor(spans: Span[], words: TranscriptWordStart[]): Speaker | undefined {
+function speakerFor(text: string, pieces: Span[], words: TranscriptWordStart[]): Speaker | undefined {
+  // A separator may be stored with the following word even when it closes this sentence in the reader.
+  const spans = pieces.filter(span => hasText(text, span));
   const firstKnown = spans.findIndex(span => span.speaker);
   if (firstKnown === -1 || spans.some(span => span.overlap)) return;
   const known = spans[firstKnown];
@@ -87,7 +94,7 @@ export function buildSpeakerTurns(text: string, groups?: SpeakerText[], wordStar
     const firstWord = wordIndex;
     while (wordIndex < wordStarts.length && wordStarts[wordIndex][0] < sentenceEnd) wordIndex += 1;
     const sentenceWords = wordStarts.slice(firstWord, wordIndex);
-    for (const piece of sentencePieces(index, sentenceEnd, spans, sentenceWords)) {
+    for (const piece of sentencePieces(text, index, sentenceEnd, spans, sentenceWords)) {
       const start = piece[0].start;
       const end = piece[piece.length - 1].end;
       const words = sentenceWords.filter(([offset]) => start <= offset && offset < end);
@@ -101,7 +108,7 @@ export function buildSpeakerTurns(text: string, groups?: SpeakerText[], wordStar
       if (!words.length) return;
       leadingWhitespace = '';
 
-      const speaker = speakerFor(piece, words);
+      const speaker = speakerFor(text, piece, words);
       const startTime = words[0][1];
       const lastWordTime = words[words.length - 1][1];
       if (previous && speaker && previous.speaker?.id === speaker.id && startTime - previous.end <= MAX_TURN_PAUSE_SECONDS) {
