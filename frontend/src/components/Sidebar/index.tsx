@@ -4,7 +4,6 @@ import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { ChevronDown, ChevronRight, File, Settings, ChevronLeftCircle, ChevronRightCircle, Calendar, StickyNote, Home, Trash2, Mic, Square, Plus, Search, Pencil, NotebookPen, SearchIcon, X, Upload } from 'lucide-react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useSidebar } from './SidebarProvider';
-import type { CurrentMeeting } from '@/components/Sidebar/SidebarProvider';
 import { ConfirmationModal } from '../ConfirmationModel/confirmation-modal';
 import { ModelConfig } from '@/components/ModelSettingsModal';
 import { SettingTabs } from '../SettingTabs';
@@ -54,7 +53,6 @@ const Sidebar: React.FC = () => {
     searchTranscripts,
     searchResults,
     isSearching,
-    meetings,
     setMeetings,
     serverAddress
   } = useSidebar();
@@ -332,8 +330,7 @@ const Sidebar: React.FC = () => {
         meetingId: itemId,
       });
       console.log('Meeting deleted successfully');
-      const updatedMeetings = meetings.filter((m: CurrentMeeting) => m.id !== itemId);
-      setMeetings(updatedMeetings);
+      setMeetings(current => current.filter(m => m.id !== itemId));
 
       // Track meeting deletion
       Analytics.trackMeetingDeleted(itemId);
@@ -392,10 +389,9 @@ const Sidebar: React.FC = () => {
       });
 
       // Update local state
-      const updatedMeetings = meetings.map((m: CurrentMeeting) =>
+      setMeetings(current => current.map(m =>
         m.id === meetingId ? { ...m, title: newTitle } : m
-      );
-      setMeetings(updatedMeetings);
+      ));
 
       // Update current meeting if it's the one being edited
       if (currentMeeting?.id === meetingId) {

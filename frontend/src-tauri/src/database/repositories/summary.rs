@@ -128,10 +128,12 @@ impl SummaryProcessesRepository {
         result: Value,
         chunk_count: i64,
         processing_time: f64,
+        generated_title: Option<&str>,
     ) -> Result<bool, sqlx::Error> {
         let now = Utc::now();
         let result_str = serde_json::to_string(&result)
             .map_err(|e| sqlx::Error::Protocol(format!("Failed to serialize result: {}", e)))?;
+        let mut transaction = pool.begin().await?;
 
         let update = sqlx::query(
             r#"
@@ -147,9 +149,34 @@ impl SummaryProcessesRepository {
         .bind(processing_time)
         .bind(meeting_id)
         .bind(started_at)
-        .execute(pool)
+        .execute(&mut *transaction)
         .await?;
-        Ok(update.rows_affected() == 1)
+        if update.rows_affected() != 1 {
+            return Ok(false);
+        }
+
+        // The successful attempt and title change commit together. SQLite
+        // serializes this write with manual renames, which protect the title.
+        if let Some(title) = generated_title {
+            let updated = sqlx::query(
+                "UPDATE meetings SET title = ?, updated_at = ? WHERE id = ? AND title_is_protected = 0",
+            )
+            .bind(title)
+            .bind(now)
+            .bind(meeting_id)
+            .execute(&mut *transaction)
+            .await?;
+            if updated.rows_affected() == 1 {
+                sqlx::query("UPDATE transcript_chunks SET meeting_name = ? WHERE meeting_id = ?")
+                    .bind(title)
+                    .bind(meeting_id)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+
+        transaction.commit().await?;
+        Ok(true)
     }
 
     pub async fn update_process_failed(
@@ -280,6 +307,7 @@ mod tests {
                 json!({"markdown": "completed"}),
                 1,
                 1.0,
+                None,
             )
             .await
             .unwrap()
@@ -328,6 +356,7 @@ mod tests {
                 json!({"markdown": "completed"}),
                 1,
                 1.0,
+                None,
             )
             .await
             .unwrap()
@@ -339,6 +368,63 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cancelled, ("cancelled".to_string(), previous.to_string()));
+    }
+
+    #[tokio::test]
+    async fn summary_completion_preserves_existing_and_manually_edited_titles() {
+        use crate::database::repositories::meeting::MeetingsRepository;
+
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20250916100000_initial_schema.sql"))
+            .execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20251101000000_add_summary_backup.sql"))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES ('existing', 'Existing title', 'now', 'now')")
+            .execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20261207010000_protect_meeting_titles.sql"))
+            .execute(&pool).await.unwrap();
+
+        for (id, initial_title, manual_title, expected_title) in [
+            ("existing", "Existing title", None, "Existing title"),
+            ("manual", "Fall back", Some("Renamed during generation"), "Renamed during generation"),
+            ("automatic", "Fall back", None, "Generated title"),
+        ] {
+            if id != "existing" {
+                sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, ?, 'now', 'now')")
+                    .bind(id).bind(initial_title).execute(&pool).await.unwrap();
+            }
+            let started_at = Utc::now();
+            seed_pending(&pool, id, started_at, None, None).await;
+            if let Some(title) = manual_title {
+                assert!(MeetingsRepository::update_meeting_title(&pool, id, title).await.unwrap());
+            }
+            assert!(!SummaryProcessesRepository::update_process_completed(
+                &pool, id, started_at - chrono::Duration::nanoseconds(1),
+                json!({"markdown": "Stale summary"}), 1, 0.5, Some("Stale title"),
+            ).await.unwrap());
+            let before: String = sqlx::query_scalar("SELECT title FROM meetings WHERE id = ?")
+                .bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(before, manual_title.unwrap_or(initial_title));
+
+            assert!(SummaryProcessesRepository::update_process_completed(
+                &pool, id, started_at, json!({"markdown": "Saved summary"}), 1, 1.0, Some("Generated title"),
+            ).await.unwrap());
+            let (title, status): (String, String) = sqlx::query_as(
+                "SELECT m.title, s.status FROM meetings m JOIN summary_processes s ON m.id = s.meeting_id WHERE m.id = ?",
+            ).bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(title, expected_title);
+            assert_eq!(status, "completed");
+
+            let regenerated_at = started_at + chrono::Duration::seconds(1);
+            SummaryProcessesRepository::create_or_reset_process(&pool, id, regenerated_at).await.unwrap();
+            assert!(SummaryProcessesRepository::update_process_completed(
+                &pool, id, regenerated_at, json!({"markdown": "Regenerated summary"}), 1, 1.0,
+                Some("Regenerated title"),
+            ).await.unwrap());
+            let title: String = sqlx::query_scalar("SELECT title FROM meetings WHERE id = ?")
+                .bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(title, if id == "automatic" { "Regenerated title" } else { expected_title });
+        }
     }
 
     #[tokio::test]

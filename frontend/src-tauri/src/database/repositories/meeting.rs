@@ -189,7 +189,7 @@ impl MeetingsRepository {
         let now = Utc::now().naive_utc();
 
         let rows_affected =
-            sqlx::query("UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?")
+            sqlx::query("UPDATE meetings SET title = ?, title_is_protected = 1, updated_at = ? WHERE id = ?")
                 .bind(new_title)
                 .bind(now)
                 .bind(meeting_id)
@@ -199,39 +199,6 @@ impl MeetingsRepository {
             transaction.rollback().await?;
             return Ok(false);
         }
-        transaction.commit().await?;
-        Ok(true)
-    }
-
-    pub async fn update_meeting_name(
-        pool: &SqlitePool,
-        meeting_id: &str,
-        new_title: &str,
-    ) -> Result<bool, SqlxError> {
-        let mut transaction = pool.begin().await?;
-        let now = Utc::now();
-
-        // Update meetings table
-        let meeting_update =
-            sqlx::query("UPDATE meetings SET title = ?, updated_at = ? WHERE id = ?")
-                .bind(new_title)
-                .bind(now)
-                .bind(meeting_id)
-                .execute(&mut *transaction)
-                .await?;
-
-        if meeting_update.rows_affected() == 0 {
-            transaction.rollback().await?;
-            return Ok(false); // Meeting not found
-        }
-
-        // Update transcript_chunks table
-        sqlx::query("UPDATE transcript_chunks SET meeting_name = ? WHERE meeting_id = ?")
-            .bind(new_title)
-            .bind(meeting_id)
-            .execute(&mut *transaction)
-            .await?;
-
         transaction.commit().await?;
         Ok(true)
     }

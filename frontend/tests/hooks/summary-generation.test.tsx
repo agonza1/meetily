@@ -69,14 +69,14 @@ function Status({ initialSummary, meetingId = 'meeting-a' }: {
   initialSummary: SummaryProcessResponse; meetingId?: string;
 }) {
   const [summary, setAiSummary] = useState<MeetingSummary | null>(() => parseSummaryContent(initialSummary.data));
-  const [title, updateMeetingTitle] = useState('Original title');
+  const { refetchMeetings } = useSidebar();
   state = useSummaryGeneration({
     meeting: { id: meetingId, created_at: '2026-09-01T00:00:00Z' },
     transcripts: [], modelConfig: { provider: 'ollama', model: configuredModel, whisperModel: 'base', ollamaEndpoint },
     isModelConfigLoading: false, selectedTemplate: 'daily_standup',
-    setAiSummary, updateMeetingTitle, initialSummary,
+    setAiSummary, onMeetingUpdated: refetchMeetings, initialSummary,
   });
-  return <output>{state.summaryStatus}:{state.summaryError}:{title}:{JSON.stringify(summary)}</output>;
+  return <output>{state.summaryStatus}:{state.summaryError}:{JSON.stringify(summary)}</output>;
 }
 
 let renderer: ReactTestRenderer;
@@ -179,7 +179,7 @@ describe('summary state restored when returning to a meeting', () => {
     await tick();
     expect(text()).toContain('completed');
     expect(text()).toContain('Finished summary');
-    expect(text()).toContain('New title');
+    expect(invoke.mock.calls.filter(([command]) => command === 'api_get_meetings').length).toBeGreaterThan(1);
     expect(timers.size).toBe(0);
   });
 

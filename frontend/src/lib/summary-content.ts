@@ -63,7 +63,6 @@ export function hasVisibleSummaryContent(value: unknown): value is MeetingSummar
 }
 
 const SummaryMetadata = z.object({
-  MeetingName: z.string().optional(),
   reasoning_stripped: z.boolean().optional(),
   normalization_fallback: z.boolean().optional(),
 }).passthrough();
@@ -72,12 +71,10 @@ export function readSummaryMetadata(value: unknown) {
   const parsed = SummaryMetadata.safeParse(value);
   return parsed.success
     ? {
-        meetingName: parsed.data.MeetingName ?? null,
         reasoningStripped: parsed.data.reasoning_stripped === true,
         normalizationFallback: parsed.data.normalization_fallback === true,
       }
     : {
-        meetingName: null,
         reasoningStripped: false,
         normalizationFallback: false,
       };

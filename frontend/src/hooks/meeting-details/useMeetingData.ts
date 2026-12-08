@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
-import { MeetingSummary, Summary, Transcript } from '@/types';
+import { MeetingSummary, Summary } from '@/types';
 import { BlockNoteSummaryViewRef } from '@/components/AISummary/BlockNoteSummaryView';
-import { CurrentMeeting, useSidebar } from '@/components/Sidebar/SidebarProvider';
+import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { invoke as invokeTauri } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { hasVisibleSummaryContent } from '@/lib/summary-content';
@@ -9,23 +9,21 @@ import { hasVisibleSummaryContent } from '@/lib/summary-content';
 interface UseMeetingDataProps {
   meeting: any;
   summaryData: MeetingSummary | null;
-  onMeetingUpdated?: () => Promise<void>;
 }
 
-export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMeetingDataProps) {
+export function useMeetingData({ meeting, summaryData }: UseMeetingDataProps) {
   // State
   // Use prop directly since summary generation fetches transcripts independently
   const transcripts = meeting.transcripts;
-  const [meetingTitle, setMeetingTitle] = useState(meeting.title || '+ New Call');
+  const { meetings } = useSidebar();
+  const meetingTitle = meetings.find(item => item.id === meeting.id)?.title
+    ?? (meeting.title || '+ New Call');
   const [aiSummary, setAiSummary] = useState<MeetingSummary | null>(summaryData);
   const [isSaving, setIsSaving] = useState(false);
   const [isSummaryDirty, setIsSummaryDirty] = useState(false);
 
   // Ref for BlockNoteSummaryView
   const blockNoteSummaryRef = useRef<BlockNoteSummaryViewRef>(null);
-
-  // Sidebar context
-  const { setCurrentMeeting, setMeetings, meetings: sidebarMeetings } = useSidebar();
 
   // Sync aiSummary state when summaryData prop changes (fixes display of fetched summaries)
   useEffect(() => {
@@ -46,7 +44,7 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
 
     const formattedSummary = 'markdown' in summary || 'summary_json' in summary
       ? summary
-      : { MeetingName: meetingTitle, ...summary };
+      : { ...summary, MeetingName: meetingTitle };
     await invokeTauri('api_save_meeting_summary', {
       meetingId: meeting.id,
       summary: formattedSummary,
@@ -73,17 +71,6 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
     }
   }, [aiSummary, handleSaveSummary]);
 
-  // Update meeting title from external source (e.g., AI summary)
-  const updateMeetingTitle = useCallback((newTitle: string) => {
-    console.log('📝 Updating meeting title to:', newTitle);
-    setMeetingTitle(newTitle);
-    const updatedMeetings = sidebarMeetings.map((m: CurrentMeeting) =>
-      m.id === meeting.id ? { id: m.id, title: newTitle } : m
-    );
-    setMeetings(updatedMeetings);
-    setCurrentMeeting({ id: meeting.id, title: newTitle });
-  }, [meeting.id, sidebarMeetings, setMeetings, setCurrentMeeting]);
-
   return {
     // State
     transcripts,
@@ -94,7 +81,6 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
     blockNoteSummaryRef,
 
     // Setters
-    setMeetingTitle,
     setAiSummary,
     setIsSummaryDirty,
 
@@ -102,6 +88,5 @@ export function useMeetingData({ meeting, summaryData, onMeetingUpdated }: UseMe
     handleSummaryChange,
     handleSaveSummary,
     saveAllChanges,
-    updateMeetingTitle,
   };
 }
