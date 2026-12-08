@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 const MAX_TURNS: usize = 200_000;
+const SAMPLE_DURATION: f64 = 1.0 / 16000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Attribution<'a> {
@@ -20,6 +21,14 @@ struct Span {
 pub(super) struct Timeline(Vec<Span>, Vec<Turn>);
 
 use super::Turn;
+
+#[derive(Default)]
+struct Coverage<'a> {
+    speaker: Option<&'a str>,
+    switched: bool,
+    covered: f64,
+    overlapping: f64,
+}
 
 impl Timeline {
     pub(super) fn from_rttm(rttm: &str, file_id: &str) -> Result<Self, &'static str> {
@@ -99,33 +108,47 @@ impl Timeline {
         if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
             return Attribution::Unknown;
         }
-        let mut identity = None;
-        let mut switched = false;
-        let mut covered = 0.0;
-        let mut overlapping = 0.0;
-        let first = self.0.partition_point(|span| span.end <= start);
-        for span in self.0[first..].iter().take_while(|span| span.start < end) {
-            let intersection = end.min(span.end) - start.max(span.start);
-            if let Some(speaker) = span.speaker.as_deref() {
-                if identity.is_some_and(|id| id != speaker) {
-                    switched = true;
-                }
-                identity = Some(speaker);
-                covered += intersection;
-            } else {
-                overlapping += intersection;
-            }
-        }
-        const ROUNDING: f64 = 1.0 / 16000.0;
-        if overlapping > ROUNDING {
+        let coverage = self.coverage(start, end);
+        if coverage.overlapping > SAMPLE_DURATION {
             return Attribution::Overlap;
         }
-        if !switched && covered >= (end - start) * 0.8 {
-            if let Some(speaker) = identity {
+        if !coverage.switched && coverage.covered >= (end - start) * 0.8 {
+            if let Some(speaker) = coverage.speaker {
                 return Attribution::Speaker(speaker);
             }
         }
         Attribution::Unknown
+    }
+
+    /// Evidence for rendering a short opening gap with its sentence.
+    pub(super) fn opening_hint(&self, onset: f64, segment_end: f64) -> Option<&str> {
+        let start = (onset - 0.04).max(0.0);
+        if self.attribute(start, (onset + 0.08).min(segment_end)) != Attribution::Unknown {
+            return None;
+        }
+        let coverage = self.coverage(start, (onset + 0.4).min(segment_end));
+        if !coverage.switched && coverage.overlapping <= SAMPLE_DURATION {
+            return coverage.speaker;
+        }
+        None
+    }
+
+    fn coverage(&self, start: f64, end: f64) -> Coverage<'_> {
+        let mut coverage = Coverage::default();
+        let first = self.0.partition_point(|span| span.end <= start);
+        for span in self.0[first..].iter().take_while(|span| span.start < end) {
+            let intersection = end.min(span.end) - start.max(span.start);
+            if let Some(speaker) = span.speaker.as_deref() {
+                if coverage.speaker.is_some_and(|id| id != speaker) {
+                    coverage.switched = true;
+                }
+                coverage.speaker = Some(speaker);
+                coverage.covered += intersection;
+            } else {
+                coverage.overlapping += intersection;
+            }
+        }
+        coverage
     }
 }
 
@@ -140,6 +163,24 @@ fn parse_seconds(value: &str) -> Result<f64, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_at_a_delayed_speaker_onset_and_rejects_competing_voices() {
+        let timeline = Timeline::from_rttm(
+            "SPEAKER audio 1 0.7 0.2 <NA> <NA> B <NA> <NA>\n\
+             SPEAKER audio 1 1.046 0.6 <NA> <NA> A <NA> <NA>\n\
+             SPEAKER audio 1 2.306 1.0 <NA> <NA> A <NA> <NA>\n\
+             SPEAKER audio 1 4.01 0.5 <NA> <NA> A <NA> <NA>\n\
+             SPEAKER audio 1 4.09 0.4 <NA> <NA> B <NA> <NA>",
+            "audio",
+        ).unwrap();
+
+        assert_eq!(timeline.attribute(0.96, 1.08), Attribution::Unknown);
+        assert_eq!(timeline.opening_hint(1.0, 5.0), Some("A"));
+        assert_eq!(timeline.opening_hint(2.0, 5.0), Some("A"));
+        assert_eq!(timeline.opening_hint(3.9, 5.0), None);
+        assert_eq!(timeline.opening_hint(4.1, 5.0), None);
+    }
 
     #[test]
     fn aligns_real_intervals_without_assigning_a_whole_wide_window() {

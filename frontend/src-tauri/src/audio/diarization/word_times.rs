@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
 
+/// UTF-16 offset, recording-relative seconds, and an optional boundary speaker hint.
+pub(crate) type TranscriptWordStart = (usize, f64, Option<String>);
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct WordTime {
     pub byte: usize,

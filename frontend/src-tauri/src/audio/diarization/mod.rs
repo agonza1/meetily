@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 mod word_times;
-pub(crate) use word_times::{TextBoundWordTimes, WordTime};
+pub(crate) use word_times::{TextBoundWordTimes, TranscriptWordStart, WordTime};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SpeakerText {
