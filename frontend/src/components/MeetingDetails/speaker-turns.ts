@@ -28,7 +28,15 @@ function speakerSpans(text: string, groups: SpeakerText[]): Span[] | undefined {
   if (offset === text.length) return spans;
 }
 
-function sentencePieces(start: number, end: number, spans: Span[]): Span[][] {
+function canAttachOpening(start: number, end: number, speakerId: string, words: TranscriptWordStart[]): boolean {
+  const opening = words.filter(([offset]) => start <= offset && offset < end);
+  const firstKnownWord = words.find(([offset]) => offset >= end);
+  return opening.length > 0 && opening.length <= MAX_UNCERTAIN_OPENING_WORDS
+    && !!firstKnownWord && firstKnownWord[1] - opening[0][1] <= MAX_UNCERTAIN_OPENING_SECONDS
+    && opening.every(([, , boundarySpeaker]) => boundarySpeaker === speakerId);
+}
+
+function sentencePieces(start: number, end: number, spans: Span[], words: TranscriptWordStart[]): Span[][] {
   const pieces: Span[][] = [];
   let knownSpeaker: string | undefined;
   let current: Span[] = [];
@@ -37,8 +45,15 @@ function sentencePieces(start: number, end: number, spans: Span[]): Span[][] {
     if (span.start >= end) break;
     if (span.speaker) {
       if (knownSpeaker && knownSpeaker !== span.speaker.id) {
-        pieces.push(current);
-        current = [];
+        const opening = current.findLastIndex(prior => prior.speaker || prior.overlap) + 1;
+        if (opening < current.length && canAttachOpening(current[opening].start, span.start, span.speaker.id, words)) {
+          const prefix = current.splice(opening);
+          pieces.push(current);
+          current = prefix;
+        } else {
+          pieces.push(current);
+          current = [];
+        }
       }
       knownSpeaker = span.speaker.id;
     }
@@ -52,16 +67,10 @@ function speakerFor(spans: Span[], words: TranscriptWordStart[]): Speaker | unde
   const firstKnown = spans.findIndex(span => span.speaker);
   if (firstKnown === -1 || spans.some(span => span.overlap)) return;
   const known = spans[firstKnown];
+  const speaker = known.speaker!;
   if (spans.slice(firstKnown).some(span => !span.speaker)) return;
-  if (firstKnown === 0) return known.speaker;
-
-  // Only attach an opening gap when the audio also supports the same speaker.
-  const opening = words.filter(([offset]) => offset < known.start);
-  const firstKnownWord = words[opening.length];
-  if (opening.length > 0 && opening.length <= MAX_UNCERTAIN_OPENING_WORDS
-      && firstKnownWord && firstKnownWord[1] - opening[0][1] <= MAX_UNCERTAIN_OPENING_SECONDS
-      && opening.every(([, , boundarySpeaker]) => boundarySpeaker === known.speaker?.id)) {
-    return known.speaker;
+  if (firstKnown === 0 || canAttachOpening(spans[0].start, known.start, speaker.id, words)) {
+    return speaker;
   }
 }
 
@@ -72,21 +81,29 @@ export function buildSpeakerTurns(text: string, groups?: SpeakerText[], wordStar
 
   const turns: Turn[] = [];
   let wordIndex = 0;
+  let leadingWhitespace = '';
   for (const { segment, index } of sentenceSegmenter.segment(text)) {
-    for (const piece of sentencePieces(index, index + segment.length, spans)) {
+    const sentenceEnd = index + segment.length;
+    const firstWord = wordIndex;
+    while (wordIndex < wordStarts.length && wordStarts[wordIndex][0] < sentenceEnd) wordIndex += 1;
+    const sentenceWords = wordStarts.slice(firstWord, wordIndex);
+    for (const piece of sentencePieces(index, sentenceEnd, spans, sentenceWords)) {
       const start = piece[0].start;
       const end = piece[piece.length - 1].end;
-      const firstWord = wordIndex;
-      while (wordIndex < wordStarts.length && wordStarts[wordIndex][0] < end) wordIndex += 1;
-      const words = wordStarts.slice(firstWord, wordIndex);
-      const sentence = text.slice(start, end);
-      if (!sentence.trim()) continue;
+      const words = sentenceWords.filter(([offset]) => start <= offset && offset < end);
+      const sentence = leadingWhitespace + text.slice(start, end);
+      const previous = turns[turns.length - 1];
+      if (!sentence.trim()) {
+        if (previous) previous.sentences[previous.sentences.length - 1] += sentence;
+        else leadingWhitespace = sentence;
+        continue;
+      }
       if (!words.length) return;
+      leadingWhitespace = '';
 
       const speaker = speakerFor(piece, words);
       const startTime = words[0][1];
       const lastWordTime = words[words.length - 1][1];
-      const previous = turns[turns.length - 1];
       if (previous && speaker && previous.speaker?.id === speaker.id && startTime - previous.end <= MAX_TURN_PAUSE_SECONDS) {
         previous.sentences.push(sentence);
         previous.end = lastWordTime;

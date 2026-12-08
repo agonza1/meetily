@@ -164,3 +164,28 @@ test('the reader preserves confirmed interruptions and leaves ambiguous openings
   expect(turns.map(turn => turn.sentences.join(''))).toEqual(['🚪 Let me ', 'finish. ', 'Yes, okay.']);
   expect(buildSpeakerTurns(text + ' Edited.', groups, words)).toBeUndefined();
 });
+
+test('an audio-supported opening starts the next turn during a sentence', () => {
+  const speakerTwo = { ...maya, speaker_id: 's2', label: 'Dev' };
+  const text = 'I think we need to— yes, exactly.';
+  const groups = [
+    { ...maya, text: 'I think we need to— ' },
+    { ...unknown, text: 'yes, ' },
+    { ...speakerTwo, text: 'exactly.' },
+  ];
+  const times = [0.1, 0.25, 0.4, 0.6, 0.85, 1, 1.2];
+  const words = Array.from(text.matchAll(/\S+/g), (word, i): TranscriptWordStart =>
+    [word.index!, times[i], i === 5 ? 's2' : null]);
+  const turns = buildSpeakerTurns(text, groups, words)!;
+  expect(turns.map(turn => [turn.speaker?.id, turn.start, turn.sentences.join('')])).toEqual([
+    ['s1', 0.1, 'I think we need to— '],
+    ['s2', 1, 'yes, exactly.'],
+  ]);
+});
+
+test('the speaker reader retains blank lines emitted as whitespace-only sentences', () => {
+  const text = 'First.\n\nSecond.';
+  const turns = buildSpeakerTurns(text, [{ ...maya, text }], [[0, 1, null], [8, 2, null]])!;
+  expect(turns).toHaveLength(1);
+  expect(turns[0].sentences).toEqual(['First.\n\n', 'Second.']);
+});
