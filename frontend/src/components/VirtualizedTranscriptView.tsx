@@ -76,6 +76,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     timestamp,
     text,
     speakerText,
+    speakerWordStarts,
     confidence,
     isStreaming,
     showConfidence,
@@ -87,6 +88,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
     timestamp: number;
     text: string;
     speakerText?: TranscriptSegmentData['speakerText'];
+    speakerWordStarts?: TranscriptSegmentData['speakerWordStarts'];
     confidence?: number;
     isStreaming: boolean;
     showConfidence: boolean;
@@ -95,11 +97,11 @@ const TranscriptSegment = memo(function TranscriptSegment({
     savedMeetingLayout: boolean;
 }) {
     const time = formatRecordingTime(timestamp);
-    const timestampControl = (
+    const renderTimestamp = (seconds: number) => (
         <Tooltip>
             <TooltipTrigger>
                 <span className={savedMeetingLayout ? 'text-xs tabular-nums text-gray-500' : 'text-xs text-gray-400 mt-1 flex-shrink-0 min-w-[50px]'}>
-                    {time}
+                    {formatRecordingTime(seconds)}
                 </span>
             </TooltipTrigger>
             <TooltipContent>
@@ -109,13 +111,14 @@ const TranscriptSegment = memo(function TranscriptSegment({
             </TooltipContent>
         </Tooltip>
     );
+    const timestampControl = renderTimestamp(timestamp);
     const editControl = onEdit && <button type="button" title="Edit transcript" aria-label={`Edit transcript at ${time}`} onClick={onEdit} className="shrink-0 rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-800 focus:text-blue-600"><Pencil size={14} /></button>;
 
     if (savedMeetingLayout) {
         return (
             <div id={`segment-${id}`} className="mb-3">
                 <SavedTranscriptContent id={id} text={text} groups={speakerText} assignment={speakerAssignment}
-                    timestamp={timestampControl} editControl={editControl} />
+                    wordStarts={speakerWordStarts} timestamp={timestampControl} renderTimestamp={renderTimestamp} editControl={editControl} />
             </div>
         );
     }
@@ -330,6 +333,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         timestamp={segment.timestamp}
                                         text={savedMeetingLayout ? segment.text : getDisplayText(segment)}
                                         speakerText={segment.speakerText}
+                                        speakerWordStarts={segment.speakerWordStarts}
                                         speakerAssignment={speakerAssignment}
                                         savedMeetingLayout={savedMeetingLayout}
                                         confidence={segment.confidence}
@@ -390,6 +394,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                         timestamp={segment.timestamp}
                                         text={savedMeetingLayout ? segment.text : getDisplayText(segment)}
                                         speakerText={segment.speakerText}
+                                        speakerWordStarts={segment.speakerWordStarts}
                                         speakerAssignment={speakerAssignment}
                                         savedMeetingLayout={savedMeetingLayout}
                                         confidence={segment.confidence}

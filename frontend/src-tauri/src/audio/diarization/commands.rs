@@ -868,13 +868,19 @@ pub(crate) async fn decorate(pool: &SqlitePool, id: &str, rows: &mut [MeetingTra
     } else { BTreeMap::new() };
     let names = display_names(&analysis.names);
     for row in rows {
+        let times = read_word_times(times.get(&row.id).map(String::as_str));
+        let words = times.as_ref().and_then(|times| times.for_text(&row.text));
+        let bounds = row.audio_start_time.zip(row.audio_end_time);
+        row.speaker_word_starts = match (bounds, words) {
+            (Some((start, end)), Some(words)) if valid_word_starts(&row.text, start, end, words) => {
+                Some(display_word_starts(&timeline, &row.text, end, words))
+            }
+            _ => None,
+        };
         if let Some(group) = manual_group(&analysis.assignments, &names, &row.id, &row.text) {
             row.speaker_text = Some(vec![group]);
             continue;
         }
-        let times = read_word_times(times.get(&row.id).map(String::as_str));
-        let words = times.as_ref().and_then(|times| times.for_text(&row.text));
-        let bounds = row.audio_start_time.zip(row.audio_end_time);
         let mut groups = annotate(&timeline, &names, &row.text, aligned.then_some(bounds).flatten(), words);
         label_passages(&mut groups, &row.text, &names, analysis.passage_assignments.get(&row.id));
         add_speaker_suggestion(&mut groups, &timeline, bounds, allow_suggestion);
@@ -937,6 +943,33 @@ fn display_names(names: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     }).collect()
 }
 
+fn valid_word_starts(text: &str, start: f64, end: f64, words: &[WordTime]) -> bool {
+    words.first().is_some_and(|word| word.byte == 0)
+        && words.iter().all(|word| {
+            word.byte < text.len() && text.is_char_boundary(word.byte)
+                && (start..end).contains(&(word.sample as f64 / 16000.0))
+        })
+        && words.windows(2).all(|pair| pair[0].byte < pair[1].byte && pair[0].sample <= pair[1].sample)
+}
+
+fn display_word_starts(
+    timeline: &Timeline, text: &str, end: f64, words: &[WordTime],
+) -> Vec<super::TranscriptWordStart> {
+    let mut byte = 0;
+    let mut offset = 0;
+    words.iter().enumerate().filter_map(|(index, word)| {
+        let end_byte = words.get(index + 1).map_or(text.len(), |next| next.byte);
+        let token = &text[word.byte..end_byte];
+        let trimmed = token.trim_start();
+        if trimmed.is_empty() { return None; }
+        let start_byte = end_byte - trimmed.len();
+        offset += text[byte..start_byte].encode_utf16().count();
+        byte = start_byte;
+        let time = word.sample as f64 / 16000.0;
+        Some((offset, time, timeline.opening_hint(time, end).map(str::to_owned)))
+    }).collect()
+}
+
 fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, bounds: Option<(f64, f64)>, words: Option<&[WordTime]>) -> Vec<SpeakerText> {
     let group = |attr: Attribution<'_>, text: &str| {
         let (kind, speaker_id, label) = match attr {
@@ -947,9 +980,7 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
         SpeakerText { kind, speaker_id, label, text: text.into(), manual: false, passage_key: None, suggested_speaker_id: None }
     };
     if let (Some((start, end)), Some(words)) = (bounds, words) {
-        if words.first().is_some_and(|word| word.byte == 0)
-            && words.iter().all(|w| w.byte < text.len() && text.is_char_boundary(w.byte) && (start..end).contains(&(w.sample as f64 / 16000.0)))
-            && words.windows(2).all(|w| w[0].byte < w[1].byte && w[0].sample <= w[1].sample) {
+        if valid_word_starts(text, start, end, words) {
             let mut groups: Vec<SpeakerText> = Vec::new();
             let mut previous = None;
             for (i, word) in words.iter().enumerate() {
@@ -971,6 +1002,22 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_word_starts_use_client_offsets_and_skip_leading_spaces() {
+        let text = "🚪? Nice work.";
+        let words = [
+            WordTime { byte: 0, sample: 16000 },
+            WordTime { byte: text.find(" Nice").unwrap(), sample: 32000 },
+            WordTime { byte: text.find(" work").unwrap(), sample: 48000 },
+        ];
+        assert!(valid_word_starts(text, 0.0, 4.0, &words));
+        let timeline = Timeline::from_turns(vec![]);
+        assert_eq!(
+            display_word_starts(&timeline, text, 4.0, &words),
+            vec![(0, 1.0, None), (4, 2.0, None), (9, 3.0, None)]
+        );
+    }
 
     #[tokio::test]
     async fn automatic_preference_defaults_on_and_preserves_explicit_choices() {
@@ -1217,7 +1264,7 @@ mod tests {
             .bind(serde_json::to_string(&next).unwrap()).execute(&pool).await.unwrap();
         let mut rows = [("row", "Keep this text"), ("next", "Next row")].map(|(id, text)| MeetingTranscript {
             id: id.into(), text: text.into(), timestamp: "now".into(),
-            audio_start_time: None, audio_end_time: None, duration: None, speaker_text: None,
+            audio_start_time: None, audio_end_time: None, duration: None, speaker_text: None, speaker_word_starts: None,
         });
 
         decorate(&pool, "m", &mut rows).await.unwrap();
@@ -1254,7 +1301,7 @@ mod tests {
             ("ambiguous", 1.9, 2.1), ("already-assigned", 0.5, 1.5),
         ].map(|(id, start, end)| MeetingTranscript {
             id: id.into(), text: "Test text".into(), timestamp: "now".into(),
-            audio_start_time: Some(start), audio_end_time: Some(end), duration: Some(end - start), speaker_text: None,
+            audio_start_time: Some(start), audio_end_time: Some(end), duration: Some(end - start), speaker_text: None, speaker_word_starts: None,
         });
         for row in &rows {
             sqlx::query("INSERT INTO transcripts (id, meeting_id, transcript, timestamp, audio_start_time, audio_end_time) VALUES (?, 'm', ?, 'now', ?, ?)")
@@ -1344,7 +1391,7 @@ mod tests {
             .bind(original).bind(word_times(original)).execute(&pool).await.unwrap();
         let mut rows = [MeetingTranscript {
             id: "row".into(), text: original.into(), timestamp: "now".into(),
-            audio_start_time: Some(0.0), audio_end_time: Some(3.0), duration: Some(3.0), speaker_text: None,
+            audio_start_time: Some(0.0), audio_end_time: Some(3.0), duration: Some(3.0), speaker_text: None, speaker_word_starts: None,
         }];
         decorate(&pool, "m", &mut rows).await.unwrap();
         let groups = rows[0].speaker_text.as_ref().unwrap();
@@ -1488,7 +1535,7 @@ mod tests {
             sqlx::query("INSERT OR REPLACE INTO meeting_speaker_analysis (meeting_id, analysis) VALUES ('m', ?)")
                 .bind(&saved).execute(&pool).await.unwrap();
             let mut row = [MeetingTranscript { id: "t".into(), text: "Keep this transcript".into(), timestamp: "now".into(),
-                audio_start_time: Some(3.0), audio_end_time: Some(4.0), duration: Some(1.0), speaker_text: None }];
+                audio_start_time: Some(3.0), audio_end_time: Some(4.0), duration: Some(1.0), speaker_text: None, speaker_word_starts: None }];
             decorate(&pool, "m", &mut row).await.unwrap();
             let group = &row[0].speaker_text.as_ref().unwrap()[0];
             assert_eq!(group.kind, SpeakerKind::Unknown);
@@ -1609,7 +1656,7 @@ mod tests {
             .bind(&id).bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
         let mut rows: Vec<_> = stored.iter().map(|r| MeetingTranscript {
             id: r.0.clone(), text: r.1.clone(), timestamp: r.2.clone(),
-            audio_start_time: Some(r.3), audio_end_time: Some(r.4), duration: Some(r.5), speaker_text: None,
+            audio_start_time: Some(r.3), audio_end_time: Some(r.4), duration: Some(r.5), speaker_text: None, speaker_word_starts: None,
         }).collect();
         decorate(&pool, &id, &mut rows).await.unwrap();
         let parts = |row: &MeetingTranscript| row.speaker_text.as_ref().unwrap().iter()

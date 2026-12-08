@@ -97,6 +97,7 @@ export function TranscriptPanel({
       endTime: t.audio_end_time,
       text: t.text,
       speakerText: t.speaker_text,
+      speakerWordStarts: t.speaker_word_starts,
       confidence: t.confidence,
     }));
     return rows.map(row => {
@@ -106,7 +107,10 @@ export function TranscriptPanel({
       const manual = groups?.length === 1 && groups[0].manual ? groups[0] : undefined;
       const speakerText = manual ? [{ ...manual, text }]
         : groups?.map(group => group.text).join('') === text ? groups : undefined;
-      return { ...row, text, speakerText };
+      return {
+        ...row, text, speakerText,
+        speakerWordStarts: text === row.text ? row.speakerWordStarts : undefined,
+      };
     });
   }, [transcripts, usePagination, segments, edits, speakerEdits]);
 

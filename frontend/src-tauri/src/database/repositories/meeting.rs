@@ -94,6 +94,7 @@ impl MeetingsRepository {
                     audio_end_time: t.audio_end_time,
                     duration: t.duration,
                     speaker_text: None,
+                    speaker_word_starts: None,
                 })
                 .collect::<Vec<_>>();
 

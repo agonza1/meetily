@@ -14,6 +14,8 @@ export interface SpeakerText {
   speaker_id?: string;
 }
 
+export type TranscriptWordStart = [offset: number, time: number, openingSpeaker: string | null];
+
 export interface Transcript {
   id: string;
   text: string;
@@ -27,6 +29,7 @@ export interface Transcript {
   audio_end_time?: number;   // Seconds from recording start (e.g., 128.6)
   duration?: number;          // Segment duration in seconds (e.g., 3.3)
   speaker_text?: SpeakerText[];
+  speaker_word_starts?: TranscriptWordStart[];
 }
 
 export interface TranscriptUpdate {
@@ -153,4 +156,5 @@ export interface TranscriptSegmentData {
   text: string;
   confidence?: number;
   speakerText?: SpeakerText[];
+  speakerWordStarts?: TranscriptWordStart[];
 }
