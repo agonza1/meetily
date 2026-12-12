@@ -16,6 +16,7 @@ const HALF_RETRY: usize = 15 * RATE;
 const LONG_LOOKBACK: usize = 18 * RATE;
 const MATCH_SLOP: usize = RATE * 2 / 5;
 const MAX_CORROBORATION_GAP: usize = RATE;
+const MAX_CORROBORATION_DRIFT: usize = 175 * RATE / 1000;
 const MIN_FALLBACK_PHRASE: usize = 3;
 const STRONG_EVIDENCE: usize = 4;
 const MIN_ADDITIONAL_WORDS: usize = 8;
@@ -349,12 +350,17 @@ fn stitch<'a>(
             let (Some(a), Some(b)) = (i.checked_add_signed(di), j.checked_add_signed(dj)) else {
                 return false;
             };
+            if left_matches.get(a) != Some(&Some(b)) {
+                return false;
+            }
+            // Compare intervals so a shared clock shift cancels out.
+            let left_gap = left[a].sample.abs_diff(left[i].sample);
+            let right_gap = right[b].sample.abs_diff(right[j].sample);
             let left_between = i.min(a) + 1;
             let right_between = j.min(b) + 1;
-            left_matches.get(a) == Some(&Some(b))
-                && left[a].key != left[i].key
-                && left[a].sample.abs_diff(left[i].sample) <= MAX_CORROBORATION_GAP
-                && right[b].sample.abs_diff(right[j].sample) <= MAX_CORROBORATION_GAP
+            left[a].key != left[i].key
+                && left_gap.max(right_gap) <= MAX_CORROBORATION_GAP
+                && left_gap.abs_diff(right_gap) <= MAX_CORROBORATION_DRIFT
                 && (di.abs() == 1
                     || (left_between >= owned_left && left_matches[left_between].is_none()))
                 && (dj.abs() == 1
@@ -708,6 +714,28 @@ mod tests {
             .iter()
             .flat_map(|row| row.3.iter().map(|word| word.sample))
             .eq([376_000, 382_080, 386_560, 392_800]));
+    }
+
+    #[test]
+    fn shared_neighbor_requires_consistent_timing_to_deduplicate_core_words() {
+        for (right_yes, expected) in [
+            (3.16, "say yes yes please"), // 280 ms disagreement: two occurrences.
+            (3.03, "say yes please"),     // 150 ms jitter: one occurrence.
+        ] {
+            let (output, attempted, accepted) = run(41 * RATE, |kind, start, len| {
+                assert!(matches!(kind, SavedWindow::Core));
+                Ok(if start == 0 {
+                    assert_eq!(len, 27 * RATE);
+                    reply(&[("say", 23.50), ("yes", 23.88)])
+                } else {
+                    assert_eq!((start, len), (21 * RATE, 20 * RATE));
+                    reply(&[("say", 2.50), ("yes", right_yes), ("please", 3.55)])
+                })
+            })
+            .unwrap();
+            assert_eq!(text(&output), expected, "right yes at {right_yes}s");
+            assert_eq!((attempted, accepted), (0, 0));
+        }
     }
 
     #[test]
