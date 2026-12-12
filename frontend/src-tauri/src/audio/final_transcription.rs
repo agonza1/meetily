@@ -15,6 +15,7 @@ const CORE: usize = 24 * RATE;
 const HALF_RETRY: usize = 15 * RATE;
 const LONG_LOOKBACK: usize = 18 * RATE;
 const MATCH_SLOP: usize = RATE * 2 / 5;
+const MIN_FALLBACK_PHRASE: usize = 3;
 const STRONG_EVIDENCE: usize = 4;
 const MIN_ADDITIONAL_WORDS: usize = 8;
 const PRIORITY_RUN: usize = 8;
@@ -366,7 +367,20 @@ fn stitch<'a>(
                 Some((l, r, (discarded, left[i].sample.abs_diff(boundary))))
             })
             .min_by_key(|&(_, _, score)| score)
-            .map_or((owned_left, owned_right), |(l, r, _)| (l, r))
+            .map_or_else(
+                || {
+                    // A left-only core word can block every matched-pair cut.
+                    // Keep the full left core and skip only a corroborated right prefix.
+                    let skip = duplicate_core_prefix(
+                        &left[first..],
+                        owned_left - first,
+                        &right[..right_end],
+                        owned_right,
+                    );
+                    (owned_left, owned_right + skip)
+                },
+                |(l, r, _)| (l, r),
+            )
     } else {
         (owned_left, owned_right)
     };
@@ -391,6 +405,37 @@ fn stitch<'a>(
         .collect();
     evidence.sort_by_key(|w| w.sample);
     (l, r, evidence, priority)
+}
+
+fn duplicate_core_prefix(
+    left: &[Word],
+    owned_left: usize,
+    right: &[Word],
+    owned_right: usize,
+) -> usize {
+    let mut previous = None;
+    let mut count = 0;
+    for (j, word) in right.iter().enumerate().skip(owned_right) {
+        let Some(i) = unique(nearby(left, word.sample).filter(|&i| matches(word, &left[i]))) else {
+            break;
+        };
+        // Require uniqueness without neighboring disambiguation here: the
+        // removed prefix is entirely core-owned.
+        if i >= owned_left
+            || previous.is_some_and(|p| p + 1 != i)
+            || unique(nearby(right, left[i].sample).filter(|&k| matches(&left[i], &right[k])))
+                != Some(j)
+        {
+            break;
+        }
+        previous = Some(i);
+        count += 1;
+    }
+    if count >= MIN_FALLBACK_PHRASE {
+        count
+    } else {
+        0
+    }
 }
 
 fn pair_match(pair: &[Word], words: &[Word]) -> Option<usize> {
@@ -608,6 +653,70 @@ mod tests {
         })
         .unwrap();
         assert_eq!(text(&output), "before common omitted tail after");
+        assert_eq!(attempts, 0);
+    }
+
+    #[test]
+    fn deduplicates_a_core_owned_phrase_without_dropping_the_left_only_word() {
+        for (repeat_blue, expected) in [
+            (false, "red green blue yellow purple"),
+            (true, "red green blue yellow blue purple"),
+        ] {
+            let mut cores = 0;
+            let (output, attempted, accepted) = run(41 * RATE, |kind, start, _| {
+                assert!(matches!(kind, SavedWindow::Core));
+                cores += 1;
+                Ok(if start == 0 {
+                    reply(&[
+                        ("red", 23.64),
+                        ("green", 23.73),
+                        ("blue", 23.84),
+                        ("yellow", 23.96),
+                    ])
+                } else {
+                    assert_eq!(start, 21 * RATE);
+                    let mut words = vec![("red", 3.01), ("green", 3.08), ("blue", 3.18)];
+                    if repeat_blue {
+                        words.push(("blue", 3.55));
+                    }
+                    words.push(("purple", 4.25));
+                    reply(&words)
+                })
+            })
+            .unwrap();
+            assert_eq!((cores, attempted, accepted), (2, 0, 0));
+            assert_eq!(text(&output), expected);
+            let samples = output.iter().flat_map(|row| row.3.iter().map(|w| w.sample));
+            assert!(samples.clone().zip(samples.skip(1)).all(|(a, b)| a <= b));
+        }
+    }
+
+    #[test]
+    fn keeps_both_core_copies_when_an_overlap_word_has_a_nearby_repeat() {
+        let (output, attempts, _) = run(41 * RATE, |kind, start, _| {
+            assert!(matches!(kind, SavedWindow::Core));
+            Ok(if start == 0 {
+                reply(&[
+                    ("red", 23.64),
+                    ("green", 23.73),
+                    ("blue", 23.84),
+                    ("yellow", 23.96),
+                ])
+            } else {
+                reply(&[
+                    ("red", 3.01),
+                    ("green", 3.08),
+                    ("blue", 3.18),
+                    ("blue", 3.23),
+                    ("purple", 4.25),
+                ])
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            text(&output),
+            "red green blue yellow red green blue blue purple"
+        );
         assert_eq!(attempts, 0);
     }
 
