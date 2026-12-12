@@ -181,8 +181,9 @@ impl RecordingSaver {
         self.accumulation = self.incremental_saver.clone().map(|saver| tokio::task::spawn_blocking(move || {
             while let Some(window) = receiver.blocking_recv() {
                 if saver.blocking_lock().add_window(window).is_err() {
-                    error!("Failed to save recording checkpoint");
-                    break;
+                    // The saver retains the failed window and can retry it with
+                    // later audio. A transient checkpoint error must not end capture.
+                    error!("Failed to save recording checkpoint; continuing to collect audio");
                 }
             }
         }));

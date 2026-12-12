@@ -521,6 +521,34 @@ mod tests {
         assert!(!meeting_folder.join(".checkpoints").exists());
     }
 
+    #[tokio::test]
+    async fn failed_checkpoint_can_retry_with_the_following_audio_intact() {
+        let dir = tempdir().unwrap();
+        let checkpoints = dir.path().join(".checkpoints");
+        std::fs::create_dir(&checkpoints).unwrap();
+        let obstruction = checkpoints.join("audio_chunk_000.mp4");
+        std::fs::create_dir(&obstruction).unwrap();
+        let mut saver = IncrementalAudioSaver::new(dir.path().to_owned(), 48_000).unwrap();
+        saver.checkpoint_interval_samples = 24_000;
+        let window = |value| RecordingWindow {
+            mixed: vec![value; 24_000],
+            sources: None,
+        };
+        assert!(saver.add_window(window(0.25)).is_err());
+        assert_eq!(saver.checkpoint_buffer[0].data.len(), 24_000);
+        assert_eq!(saver.get_checkpoint_count(), 0);
+
+        std::fs::remove_dir(obstruction).unwrap();
+        saver.add_window(window(0.50)).unwrap();
+        assert_eq!(saver.get_checkpoint_count(), 1);
+        let output = saver.finalize().await.unwrap();
+        let decoded = tokio::process::Command::new(find_ffmpeg_path().unwrap())
+            .args(["-v", "error", "-i"]).arg(output)
+            .args(["-ac", "1", "-ar", "48000", "-f", "f32le", "-"]).output().await.unwrap();
+        assert!(decoded.status.success());
+        assert!((decoded.stdout.len() / 4).abs_diff(48_000) <= 1_200);
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn saves_aligned_source_audio_across_a_checkpoint_seam() {

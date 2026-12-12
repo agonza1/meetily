@@ -568,7 +568,7 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
         publish(app, id, "analyzing", elapsed.as_secs(), None, None);
     }).await.map_err(worker_error)?;
     ensure!(!timeline.turns().is_empty(), "No speakers were detected. Existing labels were kept.");
-    let source_path = audio.with_file_name(source_tracks::FILE_NAME);
+    let source_path = source_tracks::capture_clock_path(&audio);
     let source_cancel = cancel.clone();
     let source = if audio.file_name().is_some_and(|name| name == "audio.mp4") {
         tokio::task::spawn_blocking(move || {
@@ -1012,9 +1012,10 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
             for (i, word) in words.iter().enumerate() {
                 let at = word.sample as f64 / 16000.0;
                 let word_end = words.get(i + 1).map_or(text.len(), |w| w.byte);
-                // The next onset bounds this word, but a long pause is not word evidence.
+                // MLX reports word starts. Probe near the onset and bound the right
+                // edge by the next word so trailing silence cannot dilute attribution.
                 let until = words.get(i + 1).map_or(end, |next| next.sample as f64 / 16000.0);
-                let attr = timeline.word(at, until.min(at + 0.4));
+                let attr = timeline.word((at - 0.04).max(start), until.min(at + 0.08));
                 let part = &text[word.byte..word_end];
                 if let Some(last) = groups.last_mut().filter(|_| previous == Some(attr)) { last.text.push_str(part); }
                 else { groups.push(group(attr, part)); }
@@ -1029,6 +1030,22 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_mono_word_keeps_its_speaker_before_a_long_pause() {
+        use crate::audio::diarization::Turn;
+
+        let timeline = Timeline::from_turns(vec![
+            Turn {start: 16_000, end: 17_600, speaker: "local".into()},
+            Turn {start: 27_200, end: 30_400, speaker: "remote".into()},
+        ]);
+        let words = [
+            WordTime { byte: 0, sample: 16_640 },
+            WordTime { byte: 3, sample: 27_200 },
+        ];
+        let result = annotate(&timeline, &BTreeMap::new(), "Yes okay", Some((1.0, 1.9)), Some(&words));
+        assert_eq!(result[0].speaker_id.as_deref(), Some("local"));
+    }
 
     #[test]
     fn display_word_starts_use_client_offsets_and_skip_leading_spaces() {

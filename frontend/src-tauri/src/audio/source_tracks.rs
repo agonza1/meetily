@@ -2,7 +2,13 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-pub(super) const FILE_NAME: &str = "source_tracks.wav";
+const CAPTURE_CLOCK_FILE: &str = "source_tracks.wav";
+#[cfg(target_os = "macos")]
+const MIXER_CLOCK_FILE: &str = "source_tracks_mixer_clock.wav";
+#[cfg(target_os = "macos")]
+pub(super) const FILE_NAME: &str = MIXER_CLOCK_FILE;
+#[cfg(not(target_os = "macos"))]
+pub(super) const FILE_NAME: &str = CAPTURE_CLOCK_FILE;
 pub(super) const RATE: u32 = 48_000;
 pub(super) const HEADER_BYTES: usize = 44;
 const FRAME_BYTES: u32 = 8;
@@ -10,6 +16,12 @@ pub(super) const BLOCK_SAMPLES_16K: u64 = 320;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Activity { Mic, System, Both, Quiet }
+
+pub(super) fn capture_clock_path(audio: &Path) -> std::path::PathBuf {
+    // macOS preserves the channels fed to its mixer. Variable callback delivery
+    // makes their relative capture times unsuitable for speaker identity decisions.
+    audio.with_file_name(CAPTURE_CLOCK_FILE)
+}
 
 pub(super) fn activity(path: &Path, mixed_seconds: f64, cancelled: impl Fn() -> bool) -> Option<Vec<Activity>> {
     let file = File::open(path).ok()?;
@@ -100,6 +112,20 @@ impl SourceTracks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mixer_clock_tracks_are_saved_but_not_used_as_speaker_identity_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let mut writer = SourceTracks::new(&path).unwrap();
+        writer.append(&[0.25; 960], &[0.0; 960]).unwrap();
+        writer.append(&[0.0; 960], &[0.50; 960]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(activity(&path, 0.04, || false).unwrap(), [Activity::Mic, Activity::System]);
+        let capture_clock = capture_clock_path(&dir.path().join("audio.mp4"));
+        assert!(activity(&capture_clock, 0.04, || false).is_none());
+    }
 
     #[test]
     fn source_file_round_trips_and_rejects_misaligned_or_interrupted_writes() {

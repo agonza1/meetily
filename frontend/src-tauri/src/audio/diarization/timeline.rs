@@ -224,8 +224,12 @@ impl Timeline {
         if !switched && covered >= (end - start) * 0.75 && weak <= BLIP + SAMPLE_DURATION {
             return speaker.map_or(Attribution::Unknown, Attribution::Speaker);
         }
-        if overlap <= SAMPLE_DURATION && consistent && exclusive >= 960 && exclusive * 4 >= (b - a) * 3 {
-            if let Some(id) = source { return Attribution::Speaker(id); }
+        if overlap <= SAMPLE_DURATION && consistent && !switched && exclusive >= 960 && exclusive * 4 >= (b - a) * 3 {
+            // A channel can contain more than one person. Source activity can fill a
+            // gap, but cannot identify a word when its mono evidence disagrees.
+            if let Some(id) = source.filter(|id| speaker.is_none_or(|mono| mono == *id)) {
+                return Attribution::Speaker(id);
+            }
         }
         Attribution::Unknown
     }
@@ -316,6 +320,23 @@ mod tests {
         let timeline = timeline.with_source_spans(spans);
         assert_eq!(timeline.word(2.0, 2.2), Attribution::Speaker("local"));
         assert_eq!(timeline.word(2.4, 2.56), Attribution::Unknown);
+    }
+
+    #[test]
+    fn microphone_activity_does_not_override_another_voice_near_the_mic() {
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 0.50 1.00 <NA> <NA> local <NA> <NA>\n",
+            "SPEAKER meeting 1 2.00 1.00 <NA> <NA> remote <NA> <NA>\n",
+            "SPEAKER meeting 1 4.00 0.05 <NA> <NA> guest <NA> <NA>\n",
+        ), "meeting").unwrap();
+        let mut activity = vec![Activity::Quiet; 210];
+        activity[25..75].fill(Activity::Mic);
+        activity[100..150].fill(Activity::System);
+        activity[200..205].fill(Activity::Mic);
+        let spans = timeline.source_spans(&activity);
+        let timeline = timeline.with_source_spans(spans);
+        assert_eq!(timeline.word(4.0, 4.10), Attribution::Unknown);
+        assert_eq!(timeline.word(4.0, 4.05), Attribution::Speaker("guest"));
     }
 
     #[test]
