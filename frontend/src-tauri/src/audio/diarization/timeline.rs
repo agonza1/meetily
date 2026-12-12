@@ -136,24 +136,22 @@ impl Timeline {
             let (&id, &count) = votes.iter().max_by_key(|(_, count)| *count)?;
             (count >= 25 && count * 10 >= votes.values().sum::<usize>() * 9).then(|| id.to_owned())
         };
-        let Some(mic) = anchor(&votes[0]) else { return Vec::new(); };
         let system_samples = votes[1].values().sum::<usize>();
-        if system_samples < 25 || votes[1].get(mic.as_str()).copied().unwrap_or(0) * 10 > system_samples {
-            return Vec::new();
-        }
+        let mic = anchor(&votes[0]).filter(|id| {
+            system_samples >= 25 && votes[1].get(id.as_str()).copied().unwrap_or(0) * 10 <= system_samples
+        });
         // A stable microphone identity does not require a single remote speaker.
-        let system = anchor(&votes[1]);
+        let system = mic.as_ref().and_then(|_| anchor(&votes[1]));
         let mut spans: Vec<SourceSpan> = Vec::new();
         for (i, role) in activity.iter().enumerate() {
             let speaker = match role {
-                Activity::Mic => Some(&mic),
-                Activity::System => match system.as_ref() {
-                    Some(id) => Some(id),
-                    None => continue,
-                },
+                Activity::Mic => mic.as_ref(),
+                Activity::System => system.as_ref(),
                 Activity::Both => None,
                 Activity::Quiet => continue,
             };
+            // Concurrent energy still warrants uncertainty when no speaker anchor can be trusted.
+            if speaker.is_none() && *role != Activity::Both { continue; }
             let start = i as u64 * BLOCK_SAMPLES_16K;
             let end = start + BLOCK_SAMPLES_16K;
             if let Some(last) = spans.last_mut().filter(|s| s.end == start && s.speaker.as_ref() == speaker) {
@@ -318,6 +316,19 @@ mod tests {
         let timeline = timeline.with_source_spans(spans);
         assert_eq!(timeline.word(2.0, 2.2), Attribution::Speaker("local"));
         assert_eq!(timeline.word(2.4, 2.56), Attribution::Unknown);
+    }
+
+    #[test]
+    fn marks_concurrent_sources_uncertain_even_when_the_mono_model_misses_an_interruption() {
+        let timeline = Timeline::from_rttm(
+            "SPEAKER meeting 1 0.00 2.20 <NA> <NA> local <NA> <NA>", "meeting",
+        ).unwrap();
+        let activity = [vec![Activity::Mic; 98], vec![Activity::Both; 7], vec![Activity::System; 12]].concat();
+        assert_eq!(timeline.word(1.96, 2.1), Attribution::Speaker("local"));
+        let spans = timeline.source_spans(&activity);
+        let timeline = timeline.with_source_spans(spans);
+        assert_eq!(timeline.word(1.96, 2.1), Attribution::Unknown);
+        assert_eq!(timeline.word(0.4, 0.6), Attribution::Speaker("local"));
     }
 
     #[test]
