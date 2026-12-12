@@ -349,6 +349,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             sequence_id: update.sequence_id,
             chunk_start_time: update.chunk_start_time,
             is_partial: update.is_partial,
+            caption_continues: update.caption_continues,
             confidence: update.confidence,
             // NEW: Recording-relative timestamps for playback sync
             audio_start_time: update.audio_start_time,

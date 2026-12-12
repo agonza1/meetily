@@ -28,6 +28,8 @@ struct Pending {
     commits: VecDeque<Window>,
     draft: Option<Window>,
     closed: bool,
+    consumer_gone: bool,
+    in_flight_commit: Option<usize>,
     rejected: u64,
 }
 
@@ -35,9 +37,19 @@ struct Pending {
 pub(crate) struct Mailbox {
     pending: Mutex<Pending>,
     ready: Notify,
+    space: Notify,
 }
 
 pub(crate) struct Producer(pub Arc<Mailbox>);
+pub(crate) struct Consumer(pub Arc<Mailbox>);
+
+impl Drop for Consumer {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap();
+        pending.consumer_gone = true;
+        self.0.space.notify_one();
+    }
+}
 
 impl Drop for Producer {
     fn drop(&mut self) {
@@ -51,6 +63,9 @@ impl Drop for Producer {
 impl Producer {
     pub fn send(&self, window: Window) -> bool {
         let mut pending = self.0.pending.lock().unwrap();
+        if pending.consumer_gone {
+            return false;
+        }
         if window.draft {
             pending.draft = Some(window);
         } else {
@@ -65,6 +80,27 @@ impl Producer {
         true
     }
 
+    // During shutdown capture has stopped. Wait for capacity without dropping the
+    // last phrase or growing the queue. Consumer teardown wakes a waiting flush.
+    pub async fn send_final(&self, window: Window) -> bool {
+        debug_assert!(!window.draft);
+        loop {
+            {
+                let mut pending = self.0.pending.lock().unwrap();
+                if pending.consumer_gone {
+                    return false;
+                }
+                pending.draft = None;
+                if pending.commits.len() < MAX_COMMITS {
+                    pending.commits.push_back(window);
+                    self.0.ready.notify_one();
+                    return true;
+                }
+            }
+            self.0.space.notified().await;
+        }
+    }
+
     pub fn discard_draft(&self) {
         self.0.pending.lock().unwrap().draft = None;
     }
@@ -75,7 +111,13 @@ impl Mailbox {
         loop {
             {
                 let mut pending = self.pending.lock().unwrap();
-                if let Some(window) = pending.commits.pop_front().or_else(|| pending.draft.take()) {
+                pending.in_flight_commit = None;
+                if let Some(window) = pending.commits.pop_front() {
+                    pending.in_flight_commit = Some(window.core);
+                    self.space.notify_one();
+                    return Some(window);
+                }
+                if let Some(window) = pending.draft.take() {
                     return Some(window);
                 }
                 if pending.closed {
@@ -84,6 +126,11 @@ impl Mailbox {
             }
             self.ready.notified().await;
         }
+    }
+
+    pub fn oldest_commit(&self) -> Option<usize> {
+        let pending = self.pending.lock().unwrap();
+        pending.in_flight_commit.or_else(|| pending.commits.front().map(|window| window.core))
     }
 
     pub fn rejected(&self) -> u64 {
@@ -225,7 +272,13 @@ pub(crate) struct Delay {
 }
 
 impl Delay {
-    pub fn update(&mut self, now: Instant, lag: Option<usize>, healthy: bool) -> bool {
+    pub fn update(
+        &mut self,
+        now: Instant,
+        lag: Option<usize>,
+        healthy: bool,
+        speaking: bool,
+    ) -> bool {
         if !healthy || lag.is_none_or(|lag| lag < if self.shown { RATE } else { 4 * RATE }) {
             self.since = None;
             self.shown = false;
@@ -233,7 +286,7 @@ impl Delay {
             let since = *self.since.get_or_insert(now);
             self.shown = now.duration_since(since) >= Duration::from_secs(2);
         }
-        self.shown
+        self.shown && speaking
     }
 }
 
@@ -312,18 +365,66 @@ mod tests {
         assert_eq!(mailbox.rejected(), 1);
     }
 
-    #[test]
-    fn delay_requires_sustained_live_speech_and_healthy_capture() {
+    #[tokio::test]
+    async fn full_mailbox_keeps_the_final_phrase_and_wakes_on_consumer_exit() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let mailbox = Arc::new(Mailbox::default());
+        let producer = Producer(mailbox.clone());
+        let consumer = Consumer(mailbox.clone());
+        let window = |core| Window { samples: Vec::new(), origin: core, core, epoch: 0, draft: false };
+        for i in 0..MAX_COMMITS {
+            assert!(producer.send(window(i)));
+        }
+        {
+            let mut flush = std::pin::pin!(producer.send_final(window(MAX_COMMITS)));
+            poll_fn(|cx| {
+                assert!(flush.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            }).await;
+            assert_eq!(mailbox.next().await.unwrap().core, 0);
+            assert!(flush.await);
+        }
+        assert_eq!(mailbox.rejected(), 0);
+        let mut flush = std::pin::pin!(producer.send_final(window(MAX_COMMITS + 1)));
+        poll_fn(|cx| {
+            assert!(flush.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        drop(consumer);
+        assert!(!flush.await);
+        for i in 1..=MAX_COMMITS {
+            assert_eq!(mailbox.next().await.unwrap().core, i);
+        }
+    }
+
+    #[tokio::test]
+    async fn sustained_commit_lag_survives_short_vad_gaps_and_clears_after_recovery() {
+        let mailbox = Arc::new(Mailbox::default());
+        let producer = Producer(mailbox.clone());
+        let window = |core| Window { samples: Vec::new(), origin: core, core, epoch: 0, draft: false };
+        assert!(producer.send(window(RATE)));
+        assert_eq!(mailbox.next().await.unwrap().core, RATE);
+        assert!(producer.send(window(3 * RATE)));
+
         let start = Instant::now();
-        let later = start + Duration::from_secs(3);
         let mut delay = Delay::default();
-        assert!(!delay.update(start, Some(7 * RATE), true));
-        assert!(!delay.update(start + Duration::from_secs(1), Some(RATE / 2), true));
-        assert!(!delay.update(start, Some(7 * RATE), true));
-        assert!(delay.update(later, Some(7 * RATE), true));
-        assert!(!delay.update(later, Some(RATE / 2), true));
-        assert!(!delay.update(later, Some(7 * RATE), true));
-        assert!(!delay.update(later, None, true));
-        assert!(!delay.update(later, Some(7 * RATE), false));
+        let lag = || mailbox.oldest_commit().map(|core| 7 * RATE - core);
+        assert_eq!(lag(), Some(6 * RATE));
+        assert!(!delay.update(start, lag(), true, true));
+        assert!(!delay.update(start + Duration::from_secs(1), lag(), true, false));
+        let later = start + Duration::from_secs(3);
+        assert!(delay.update(later, lag(), true, true));
+        assert!(!delay.update(later, lag(), true, false));
+        assert!(delay.update(later, lag(), true, true));
+        assert!(!delay.update(later, lag(), false, true));
+        assert!(!delay.update(later, lag(), true, true));
+
+        assert_eq!(mailbox.next().await.unwrap().core, 3 * RATE);
+        assert_eq!(lag(), Some(4 * RATE));
+        drop(producer);
+        assert!(mailbox.next().await.is_none());
+        assert!(!delay.update(later, lag(), true, true));
     }
 }

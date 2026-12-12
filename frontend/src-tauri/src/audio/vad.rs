@@ -169,8 +169,12 @@ impl ContinuousVadProcessor {
         Ok(())
     }
 
-    pub(crate) fn live_speech_range(&self) -> Option<(usize, usize)> {
-        self.in_speech.then_some((self.speech_start_sample, self.processed_samples))
+    pub(crate) fn live_speech_start(&self) -> Option<usize> {
+        self.in_speech.then_some(self.speech_start_sample)
+    }
+
+    pub(crate) fn processed_samples(&self) -> usize {
+        self.processed_samples
     }
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing

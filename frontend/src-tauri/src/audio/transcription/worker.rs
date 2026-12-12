@@ -198,7 +198,7 @@ pub struct TranscriptUpdate {
 
 pub(crate) enum TranscriptionChunk {
     Legacy(AudioChunk),
-    Live(Arc<Mailbox>),
+    Live(live_caption::Consumer),
 }
 
 fn caption_text(words: &[Word]) -> String {
@@ -371,8 +371,8 @@ pub(crate) fn start_transcription_task<R: Runtime>(
         };
 
         let first = match transcription_receiver.recv().await {
-            Some(TranscriptionChunk::Live(mailbox)) => {
-                live_captions(&app, transcription_engine, mailbox, &state).await;
+            Some(TranscriptionChunk::Live(consumer)) => {
+                live_captions(&app, transcription_engine, consumer.0.clone(), &state).await;
                 return;
             }
             Some(TranscriptionChunk::Legacy(audio)) => audio,
