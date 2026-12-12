@@ -189,6 +189,8 @@ struct AudioMixerRingBuffer {
     #[cfg(target_os = "linux")]
     system_buffer: VecDeque<PositionedAudio>,
     window_size_samples: usize,
+    #[cfg(target_os = "macos")]
+    mix_headroom_samples: usize,
     max_buffer_size: usize,
     mic_dropped_samples: u64,
     system_dropped_samples: u64,
@@ -235,6 +237,8 @@ impl AudioMixerRingBuffer {
             #[cfg(target_os = "linux")]
             system_buffer: VecDeque::new(),
             window_size_samples,
+            #[cfg(target_os = "macos")]
+            mix_headroom_samples: sample_rate as usize / 10,
             max_buffer_size,
             mic_dropped_samples: 0,
             system_dropped_samples: 0,
@@ -336,7 +340,17 @@ impl AudioMixerRingBuffer {
         dropped
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn can_mix(&self) -> bool {
+        let mic = self.mic_buffer.len();
+        let system = self.system_buffer.len();
+        // Normal callback skew needs time to settle. If a source is missing,
+        // the leading source can still advance after 100 ms of extra audio.
+        mic.min(system) >= self.window_size_samples
+            || mic.max(system) >= self.window_size_samples + self.mix_headroom_samples
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn can_mix(&self) -> bool {
         self.mic_buffer.len() >= self.window_size_samples ||
         self.system_buffer.len() >= self.window_size_samples
@@ -1500,6 +1514,45 @@ impl AudioPipelineManager {
 #[cfg(test)]
 mod tests {
     use super::{PipelineLogStats, VadOperation};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn alternating_mac_packets_do_not_add_silence_to_either_channel() {
+        use super::*;
+
+        let mut ring = AudioMixerRingBuffer::new(48_000);
+        let mut mic = Vec::new();
+        let mut system = Vec::new();
+        for _ in 0..17 {
+            for (role, value) in [(DeviceType::Microphone, 0.25), (DeviceType::System, 0.5)] {
+                ring.add_samples(role, vec![value; 4_800]);
+                while let Some((m, s)) = ring.extract_window(false) {
+                    mic.extend(m);
+                    system.extend(s);
+                }
+            }
+        }
+        while let Some((m, s)) = ring.extract_window(true) {
+            mic.extend(m);
+            system.extend(s);
+        }
+        assert_eq!(mic, vec![0.25; 17 * 4_800]);
+        assert_eq!(system, vec![0.5; 17 * 4_800]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_mac_source_gets_silence_after_bounded_headroom() {
+        use super::*;
+
+        let mut ring = AudioMixerRingBuffer::new(48_000);
+        ring.add_samples(DeviceType::System, vec![0.5; 28_800]);
+        assert!(ring.extract_window(false).is_none());
+        ring.add_samples(DeviceType::System, vec![0.5; 4_800]);
+        let (mic, system) = ring.extract_window(false).unwrap();
+        assert_eq!(mic, vec![0.0; 28_800]);
+        assert_eq!(system, vec![0.5; 28_800]);
+    }
 
     #[tokio::test]
     async fn caption_delay_survives_repeated_overflow_seams_until_the_decoder_catches_up() {
