@@ -1012,10 +1012,8 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
             for (i, word) in words.iter().enumerate() {
                 let at = word.sample as f64 / 16000.0;
                 let word_end = words.get(i + 1).map_or(text.len(), |w| w.byte);
-                // MLX reports word starts. Probe near the onset and bound the right
-                // edge by the next word so trailing silence cannot dilute attribution.
                 let until = words.get(i + 1).map_or(end, |next| next.sample as f64 / 16000.0);
-                let attr = timeline.word((at - 0.04).max(start), until.min(at + 0.08));
+                let attr = timeline.word_from_onset(start, at, until);
                 let part = &text[word.byte..word_end];
                 if let Some(last) = groups.last_mut().filter(|_| previous == Some(attr)) { last.text.push_str(part); }
                 else { groups.push(group(attr, part)); }

@@ -234,6 +234,16 @@ impl Timeline {
         Attribution::Unknown
     }
 
+    pub(super) fn word_from_onset(&self, row_start: f64, onset: f64, next: f64) -> Attribution<'_> {
+        // Start times give a local probe. Use the bounded forward interval only
+        // when the onset is inconclusive, for example when the speaker turn lags.
+        let near = self.word((onset - 0.04).max(row_start), next.min(onset + 0.08));
+        match near {
+            Attribution::Unknown => self.word(onset, next.min(onset + 0.4)),
+            definite => definite,
+        }
+    }
+
     /// Evidence for rendering a short opening gap with its sentence.
     pub(super) fn opening_hint(&self, onset: f64, segment_end: f64) -> Option<&str> {
         let start = (onset - 0.04).max(0.0);
