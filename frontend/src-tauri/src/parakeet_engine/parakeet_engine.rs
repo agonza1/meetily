@@ -618,7 +618,10 @@ impl ParakeetEngine {
         &self,
         path: PathBuf,
     ) -> Result<crate::audio::final_transcription::Transcript> {
-        use crate::audio::{final_transcription::transcribe_saved_audio_with_context, mlx_final_transcription::EDGE_SECONDS};
+        use crate::audio::{
+            final_transcription::{transcribe_saved_audio_with_context, SavedWindow},
+            mlx_final_transcription::EDGE_SECONDS,
+        };
         let runtime = tokio::runtime::Handle::current();
         let mut model = self.current_model.clone().write_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -626,8 +629,13 @@ impl ParakeetEngine {
                 return Err(anyhow!("Parakeet MLX is not loaded"));
             };
             decoder.prepare_final_pass()?;
-            transcribe_saved_audio_with_context(&path, EDGE_SECONDS, |samples| {
-                runtime.block_on(decoder.decode(samples))
+            transcribe_saved_audio_with_context(&path, EDGE_SECONDS, |samples, window| {
+                runtime.block_on(async {
+                    match window {
+                        SavedWindow::Core => decoder.decode(samples).await,
+                        SavedWindow::Shifted => decoder.decode_shifted(samples).await,
+                    }
+                })
             })
         }).await?
     }

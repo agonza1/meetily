@@ -136,6 +136,14 @@ impl MlxDecoder {
         }
     }
 
+    pub(crate) async fn decode_shifted(&mut self, samples: Vec<f32>) -> Result<TimestampedResult> {
+        ensure!((1..=MAX_SAMPLES).contains(&samples.len()), "Invalid Parakeet MLX audio window");
+        // An optional request may break the pipe. Only attempt it if the next
+        // required window could still recover, and leave that restart to decode.
+        ensure!(self.restart_available, "No recovery available for a shifted MLX window");
+        self.request(&samples).await
+    }
+
     pub(crate) async fn text(&mut self, samples: Vec<f32>) -> Result<String> {
         if samples.len() <= MAX_SAMPLES {
             return Ok(self.decode(samples).await?.text);
@@ -190,6 +198,13 @@ while (read(STDIN, my $length, 4) == 4) {
         decoder.prepare_final_pass().unwrap();
         assert!(decoder.decode(audio).await.is_ok());
         assert!(decoder.is_running());
+
+        decoder.prepare_final_pass().unwrap();
+        decoder.process.as_mut().unwrap().child.kill().await.unwrap();
+        let audio = vec![0.0; RATE / 10];
+        assert!(decoder.decode_shifted(audio.clone()).await.is_err());
+        assert!(decoder.restart_available);
+        assert!(decoder.decode(audio).await.is_ok());
         decoder.process.as_mut().unwrap().child.kill().await.unwrap();
     }
 }
