@@ -1,8 +1,11 @@
 use std::path::PathBuf;
+use std::io::{BufWriter, Write};
 use anyhow::{Result, anyhow};
 use log::{info, warn, error};
 use super::encode::encode_single_audio;
 use super::recording_state::AudioChunk;
+use super::pipeline::RecordingWindow;
+use super::source_tracks::{SourceTracks, FILE_NAME};
 use serde::{Serialize, Deserialize};
 
 use super::ffmpeg::find_ffmpeg_path;
@@ -23,6 +26,9 @@ pub struct IncrementalAudioSaver {
     checkpoints_dir: PathBuf,
     meeting_folder: PathBuf,
     sample_rate: u32,
+    sources: Option<SourceTracks>,
+    continuous_mix: Option<BufWriter<std::fs::File>>,
+    sources_failed: bool,
 }
 
 impl IncrementalAudioSaver {
@@ -46,15 +52,51 @@ impl IncrementalAudioSaver {
             checkpoints_dir,
             meeting_folder,
             sample_rate,
+            sources: None,
+            continuous_mix: None,
+            sources_failed: false,
         })
     }
 
     /// Add an audio chunk to the buffer
     /// Automatically saves a checkpoint when buffer reaches 30 seconds
     pub fn add_chunk(&mut self, chunk: AudioChunk) -> Result<()> {
+        self.add_mixed(chunk.data)
+    }
+
+    pub(super) fn add_window(&mut self, window: RecordingWindow) -> Result<()> {
+        if !self.sources_failed {
+            let stage = self.checkpoints_dir.join(FILE_NAME);
+            let saved = if let Some((mic, system)) = window.sources.filter(|(mic, system)| {
+                mic.len() == window.mixed.len() && system.len() == window.mixed.len()
+                    && self.sample_rate == super::source_tracks::RATE
+            }) {
+                (|| -> std::io::Result<()> {
+                    if self.sources.is_none() { self.sources = Some(SourceTracks::new(&stage)?); }
+                    if self.continuous_mix.is_none() {
+                        self.continuous_mix = Some(BufWriter::new(std::fs::File::create(self.checkpoints_dir.join("mixed.f32le"))?));
+                    }
+                    self.continuous_mix.as_mut().unwrap().write_all(bytemuck::cast_slice(&window.mixed))?;
+                    self.sources.as_mut().unwrap().append(&mic, &system)
+                })().is_ok()
+            } else { false };
+            if !saved {
+                self.sources_failed = true;
+                self.sources = None;
+                self.continuous_mix = None;
+                let _ = std::fs::remove_file(stage);
+                let _ = std::fs::remove_file(self.checkpoints_dir.join("mixed.f32le"));
+                if cfg!(any(target_os = "macos", target_os = "linux")) {
+                    warn!("Optional source audio was disabled; continuing to save mixed audio");
+                }
+            }
+        }
+        self.add_mixed(window.mixed)
+    }
+
+    fn add_mixed(&mut self, data: Vec<f32>) -> Result<()> {
         let audio_data = AudioData {
-            data: chunk.data,
-            // sample_rate: chunk.sample_rate,
+            data,
         };
 
         self.checkpoint_buffer.push(audio_data);
@@ -92,13 +134,17 @@ impl IncrementalAudioSaver {
         let checkpoint_path = self.checkpoints_dir
             .join(format!("audio_chunk_{:03}.mp4", self.checkpoint_count));
 
-        // Encode and save checkpoint
+        // Encode to a new file so a retry never gets an FFmpeg overwrite prompt
+        // or exposes an incomplete checkpoint to recovery.
+        let stage = tempfile::tempdir_in(&self.checkpoints_dir)?;
+        let staged_checkpoint = stage.path().join("audio.mp4");
         encode_single_audio(
             bytemuck::cast_slice(&audio_data),
             self.sample_rate,
             1,  // mono
-            &checkpoint_path
+            &staged_checkpoint,
         )?;
+        std::fs::rename(staged_checkpoint, checkpoint_path)?;
 
         let duration_seconds = audio_data.len() as f32 / self.sample_rate as f32;
         self.checkpoint_count += 1;
@@ -130,7 +176,21 @@ impl IncrementalAudioSaver {
 
         // Merge all checkpoints using FFmpeg concat
         let final_audio_path = self.meeting_folder.join("audio.mp4");
-        self.merge_checkpoints(&final_audio_path).await?;
+        // Independently encoded AAC checkpoints have encoder priming and padding at
+        // each seam. Keep them for recovery, but encode the uninterrupted mix when
+        // saving aligned tracks so the shared clock has only one codec boundary.
+        let aligned = self.finalize_continuous_mix(&final_audio_path).await;
+        if !aligned {
+            self.merge_checkpoints(&final_audio_path).await?;
+        }
+
+        if let Some(sources) = self.sources.take().filter(|_| aligned) {
+            if sources.finish().and_then(|_| std::fs::rename(
+                self.checkpoints_dir.join(FILE_NAME), self.meeting_folder.join(FILE_NAME),
+            )).is_err() {
+                warn!("Could not finalize optional source audio; mixed recording was saved");
+            }
+        }
 
         // Clean up checkpoints directory
         info!("Cleaning up {} checkpoint files", self.checkpoint_count);
@@ -142,6 +202,22 @@ impl IncrementalAudioSaver {
         info!("Finalized recording");
 
         Ok(final_audio_path)
+    }
+
+    async fn finalize_continuous_mix(&mut self, output: &std::path::Path) -> bool {
+        let Some(mut mix) = self.continuous_mix.take() else { return false; };
+        if mix.flush().is_err() { return false; }
+        drop(mix);
+        let Some(ffmpeg) = find_ffmpeg_path() else { return false; };
+        let temporary = self.checkpoints_dir.join("mixed-final.partial");
+        let mut command = tokio::process::Command::new(ffmpeg);
+        command.kill_on_drop(true)
+            .args(["-nostdin", "-v", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "1", "-i"])
+            .arg(self.checkpoints_dir.join("mixed.f32le"))
+            .args(["-c:a", "aac", "-b:a", "192k", "-profile:a", "aac_low", "-movflags", "+faststart", "-f", "mp4"])
+            .arg(&temporary);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(180), command.output()).await;
+        matches!(status, Ok(Ok(result)) if result.status.success()) && std::fs::rename(temporary, output).is_ok()
     }
 
     /// Merge all checkpoint files into final audio.mp4 using FFmpeg concat
@@ -447,6 +523,70 @@ mod tests {
 
         // Verify checkpoints directory deleted
         assert!(!meeting_folder.join(".checkpoints").exists());
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_can_retry_with_the_following_audio_intact() {
+        let dir = tempdir().unwrap();
+        let checkpoints = dir.path().join(".checkpoints");
+        std::fs::create_dir(&checkpoints).unwrap();
+        let obstruction = checkpoints.join("audio_chunk_000.mp4");
+        std::fs::create_dir(&obstruction).unwrap();
+        let mut saver = IncrementalAudioSaver::new(dir.path().to_owned(), 48_000).unwrap();
+        saver.checkpoint_interval_samples = 24_000;
+        let window = |value| RecordingWindow {
+            mixed: vec![value; 24_000],
+            sources: None,
+        };
+        assert!(saver.add_window(window(0.25)).is_err());
+        assert_eq!(saver.checkpoint_buffer[0].data.len(), 24_000);
+        assert_eq!(saver.get_checkpoint_count(), 0);
+
+        std::fs::remove_dir(obstruction).unwrap();
+        saver.add_window(window(0.50)).unwrap();
+        assert_eq!(saver.get_checkpoint_count(), 1);
+        let output = saver.finalize().await.unwrap();
+        let decoded = tokio::process::Command::new(find_ffmpeg_path().unwrap())
+            .args(["-v", "error", "-i"]).arg(output)
+            .args(["-ac", "1", "-ar", "48000", "-f", "f32le", "-"]).output().await.unwrap();
+        assert!(decoded.status.success());
+        assert!((decoded.stdout.len() / 4).abs_diff(48_000) <= 1_200);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn saves_aligned_source_audio_across_a_checkpoint_seam() {
+        let dir = tempdir().unwrap();
+        let checkpoints = dir.path().join(".checkpoints");
+        std::fs::create_dir(&checkpoints).unwrap();
+        let mut saver = IncrementalAudioSaver::new(dir.path().to_owned(), 48_000).unwrap();
+        let boundary = 30 * 48_000;
+        let frames = boundary + 9_600;
+        for start in (0..frames).step_by(28_800) {
+            let end = (start + 28_800).min(frames);
+            let mic: Vec<f32> = (start..end).map(|i| if i < boundary { 0.25 } else { 0.0 }).collect();
+            let system: Vec<f32> = (start..end).map(|i| if i >= boundary - 240 { 0.5 } else { 0.0 }).collect();
+            let mixed = mic.iter().zip(&system).map(|(m, s)| (m + s) * 0.5).collect();
+            saver.add_window(RecordingWindow { mixed, sources: Some((mic, system)) }).unwrap();
+        }
+        let output = saver.finalize().await.unwrap();
+        assert_eq!(output, dir.path().join("audio.mp4"));
+        assert!(!checkpoints.exists());
+        let tracks = std::fs::read(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(tracks.len(), 44 + frames * 8);
+        let sample = |i: usize, channel: usize| {
+            let offset = 44 + i * 8 + channel * 4;
+            f32::from_le_bytes(tracks[offset..offset + 4].try_into().unwrap())
+        };
+        assert_eq!(sample(boundary - 241, 1), 0.0);
+        assert_eq!(sample(boundary - 240, 1), 0.5);
+        assert_eq!(sample(boundary - 1, 0), 0.25);
+        assert_eq!(sample(boundary, 0), 0.0);
+        let decoded = tokio::process::Command::new(find_ffmpeg_path().unwrap())
+            .args(["-v", "error", "-i"]).arg(output)
+            .args(["-ac", "1", "-ar", "48000", "-f", "f32le", "-"]).output().await.unwrap();
+        assert!(decoded.status.success());
+        assert!((decoded.stdout.len() / 4).abs_diff(frames) <= 1_200);
     }
 
     #[tokio::test]

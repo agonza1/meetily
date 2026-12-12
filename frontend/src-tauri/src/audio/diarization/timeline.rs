@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use super::super::source_tracks::{Activity, BLOCK_SAMPLES_16K};
+use serde::{Deserialize, Serialize};
 
 const MAX_TURNS: usize = 200_000;
 const SAMPLE_DURATION: f64 = 1.0 / 16000.0;
@@ -18,7 +20,14 @@ struct Span {
 }
 
 #[derive(Debug)]
-pub(super) struct Timeline(Vec<Span>, Vec<Turn>);
+pub(super) struct Timeline(Vec<Span>, Vec<Turn>, Vec<SourceSpan>);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SourceSpan {
+    start: u64,
+    end: u64,
+    speaker: Option<String>,
+}
 
 use super::Turn;
 
@@ -75,17 +84,17 @@ impl Timeline {
         events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
         let mut active = BTreeMap::<&str, i32>::new();
-        let mut spans = Vec::new();
+        let mut spans: Vec<Span> = Vec::new();
         let mut previous = 0.0;
         let mut events = events.into_iter().peekable();
         while let Some((at, speaker, delta)) = events.next() {
             if previous < at && !active.is_empty() {
-                spans.push(Span {
-                    start: previous,
-                    end: at,
-                    speaker: (active.len() == 1)
-                        .then(|| (*active.first_key_value().unwrap().0).to_owned()),
-                });
+                let speaker = (active.len() == 1).then(|| *active.first_key_value().unwrap().0);
+                if let Some(last) = spans.last_mut().filter(|s| s.end == previous && s.speaker.as_deref() == speaker) {
+                    last.end = at;
+                } else {
+                    spans.push(Span { start: previous, end: at, speaker: speaker.map(str::to_owned) });
+                }
             }
             for (speaker, delta) in std::iter::once((speaker, delta)).chain(
                 std::iter::from_fn(|| events.next_if(|(time, _, _)| *time == at))
@@ -99,7 +108,59 @@ impl Timeline {
             }
             previous = at;
         }
-        Self(spans, turns)
+        Self(spans, turns, Vec::new())
+    }
+
+    pub(super) fn with_source_spans(mut self, source: Vec<SourceSpan>) -> Self {
+        self.2 = source;
+        self
+    }
+
+    pub(super) fn source_spans(&self, activity: &[Activity]) -> Vec<SourceSpan> {
+        let mut votes = [BTreeMap::<&str, usize>::new(), BTreeMap::new()];
+        for (i, role) in activity.iter().enumerate() {
+            let (channel, other) = match role {
+                Activity::Mic => (0, Activity::System),
+                Activity::System => (1, Activity::Mic),
+                _ => continue,
+            };
+            // Do not learn identity near a handoff or a possibly delayed copy of the other lane.
+            if activity[i.saturating_sub(12)..(i + 13).min(activity.len())]
+                .iter().any(|a| *a == other || *a == Activity::Both) { continue; }
+            let start = i as f64 * 0.02;
+            if let Attribution::Speaker(id) = self.attribute(start, start + 0.02) {
+                *votes[channel].entry(id).or_default() += 1;
+            }
+        }
+        let anchor = |votes: &BTreeMap<&str, usize>| {
+            let (&id, &count) = votes.iter().max_by_key(|(_, count)| *count)?;
+            (count >= 25 && count * 10 >= votes.values().sum::<usize>() * 9).then(|| id.to_owned())
+        };
+        let system_samples = votes[1].values().sum::<usize>();
+        let mic = anchor(&votes[0]).filter(|id| {
+            system_samples >= 25 && votes[1].get(id.as_str()).copied().unwrap_or(0) * 10 <= system_samples
+        });
+        // A stable microphone identity does not require a single remote speaker.
+        let system = mic.as_ref().and_then(|_| anchor(&votes[1]));
+        let mut spans: Vec<SourceSpan> = Vec::new();
+        for (i, role) in activity.iter().enumerate() {
+            let speaker = match role {
+                Activity::Mic => mic.as_ref(),
+                Activity::System => system.as_ref(),
+                Activity::Both => None,
+                Activity::Quiet => continue,
+            };
+            // Concurrent energy still warrants uncertainty when no speaker anchor can be trusted.
+            if speaker.is_none() && *role != Activity::Both { continue; }
+            let start = i as u64 * BLOCK_SAMPLES_16K;
+            let end = start + BLOCK_SAMPLES_16K;
+            if let Some(last) = spans.last_mut().filter(|s| s.end == start && s.speaker.as_ref() == speaker) {
+                last.end = end;
+            } else {
+                spans.push(SourceSpan { start, end, speaker: speaker.cloned() });
+            }
+        }
+        spans
     }
 
     /// Uses a real word or row interval in the saved audio clock. A broad row
@@ -118,6 +179,69 @@ impl Timeline {
             }
         }
         Attribution::Unknown
+    }
+
+    pub(super) fn word(&self, start: f64, end: f64) -> Attribution<'_> {
+        const BLIP: f64 = 0.025;
+        if !start.is_finite() || !end.is_finite() || end <= start || start < 0.0 { return Attribution::Unknown; }
+        let first = self.0.partition_point(|span| span.end <= start);
+        let mut speaker = None;
+        let mut covered = 0.0;
+        let mut weak = 0.0;
+        let mut switched = false;
+        let mut overlap = 0.0;
+        for span in self.0[first..].iter().take_while(|span| span.start < end) {
+            let intersection = span.end.min(end) - span.start.max(start);
+            let Some(id) = span.speaker.as_deref() else { overlap += intersection; continue; };
+            // Measure the acoustic fragment, not just the part clipped by this word.
+            if span.end - span.start <= BLIP + SAMPLE_DURATION {
+                weak += intersection;
+            } else if speaker.is_none_or(|current| current == id) {
+                speaker = Some(id);
+                covered += intersection;
+            } else {
+                switched = true;
+            }
+        }
+        if overlap >= 0.020 || overlap >= (end - start) * 0.25 { return Attribution::Overlap; }
+        let a = (start * 16000.0).round() as u64;
+        let b = (end * 16000.0).round() as u64;
+        let mut source = None;
+        let mut consistent = true;
+        let mut exclusive = 0;
+        let mut both = 0;
+        let first = self.2.partition_point(|span| span.end <= a);
+        for span in self.2[first..].iter().take_while(|span| span.start < b) {
+            let count = span.end.min(b) - span.start.max(a);
+            match span.speaker.as_deref() {
+                None => both += count,
+                Some(id) if source.is_none_or(|s| s == id) => { source = Some(id); exclusive += count; }
+                Some(_) => consistent = false,
+            }
+        }
+        // Concurrent energy may be bleed. It is not enough to name a speaker, or to prove overlap.
+        if both >= 640 { return Attribution::Unknown; }
+        if !switched && covered >= (end - start) * 0.75 && weak <= BLIP + SAMPLE_DURATION {
+            return speaker.map_or(Attribution::Unknown, Attribution::Speaker);
+        }
+        if overlap <= SAMPLE_DURATION && consistent && !switched && exclusive >= 960 && exclusive * 4 >= (b - a) * 3 {
+            // A channel can contain more than one person. Source activity can fill a
+            // gap, but cannot identify a word when its mono evidence disagrees.
+            if let Some(id) = source.filter(|id| speaker.is_none_or(|mono| mono == *id)) {
+                return Attribution::Speaker(id);
+            }
+        }
+        Attribution::Unknown
+    }
+
+    pub(super) fn word_from_onset(&self, row_start: f64, onset: f64, next: f64) -> Attribution<'_> {
+        // Start times give a local probe. Use the bounded forward interval only
+        // when the onset is inconclusive, for example when the speaker turn lags.
+        let near = self.word((onset - 0.04).max(row_start), next.min(onset + 0.08));
+        match near {
+            Attribution::Unknown => self.word(onset, next.min(onset + 0.4)),
+            definite => definite,
+        }
     }
 
     /// Evidence for rendering a short opening gap with its sentence.
@@ -163,6 +287,96 @@ fn parse_seconds(value: &str) -> Result<f64, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_evidence_rejects_a_blip_without_erasing_a_real_interruption() {
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 0.98 0.020 <NA> <NA> blip <NA> <NA>\n",
+            "SPEAKER meeting 1 1.00 0.800 <NA> <NA> local <NA> <NA>\n",
+            "SPEAKER meeting 1 1.80 0.160 <NA> <NA> remote <NA> <NA>\n",
+            "SPEAKER meeting 1 1.96 1.000 <NA> <NA> local <NA> <NA>\n",
+            "SPEAKER meeting 1 2.40 0.250 <NA> <NA> remote <NA> <NA>\n",
+        ), "meeting").unwrap();
+        assert_eq!(timeline.word(0.98, 1.18), Attribution::Speaker("local"));
+        assert_eq!(timeline.word(0.98, 1.0), Attribution::Unknown);
+        assert_eq!(timeline.word(1.80, 1.96), Attribution::Speaker("remote"));
+        assert_eq!(timeline.word(1.75, 1.96), Attribution::Unknown);
+        assert_eq!(timeline.word(2.4, 2.65), Attribution::Overlap);
+        assert_eq!(timeline.turns().len(), 5);
+    }
+
+    #[test]
+    fn attaches_words_on_each_side_of_a_five_millisecond_handoff() {
+        for remote_start in [15_920, 16_080] {
+            let timeline = Timeline::from_turns(vec![
+                Turn { start: 0, end: 16_000, speaker: "local".into() },
+                Turn { start: remote_start, end: 32_000, speaker: "remote".into() },
+            ]);
+            assert_eq!(timeline.word(0.8, 1.0), Attribution::Speaker("local"));
+            assert_eq!(timeline.word(1.0, 1.2), Attribution::Speaker("remote"));
+        }
+    }
+
+    #[test]
+    fn independently_anchored_sources_resolve_a_gap_but_not_concurrent_energy() {
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 0.00 1.00 <NA> <NA> local <NA> <NA>\n",
+            "SPEAKER meeting 1 1.00 1.00 <NA> <NA> remote <NA> <NA>\n",
+        ), "meeting").unwrap();
+        let activity = [vec![Activity::Mic; 50], vec![Activity::System; 50],
+            vec![Activity::Mic; 20], vec![Activity::Both; 8]].concat();
+        assert_eq!(timeline.word(2.0, 2.2), Attribution::Unknown);
+        let spans = timeline.source_spans(&activity);
+        let timeline = timeline.with_source_spans(spans);
+        assert_eq!(timeline.word(2.0, 2.2), Attribution::Speaker("local"));
+        assert_eq!(timeline.word(2.4, 2.56), Attribution::Unknown);
+    }
+
+    #[test]
+    fn microphone_activity_does_not_override_another_voice_near_the_mic() {
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 0.50 1.00 <NA> <NA> local <NA> <NA>\n",
+            "SPEAKER meeting 1 2.00 1.00 <NA> <NA> remote <NA> <NA>\n",
+            "SPEAKER meeting 1 4.00 0.05 <NA> <NA> guest <NA> <NA>\n",
+        ), "meeting").unwrap();
+        let mut activity = vec![Activity::Quiet; 210];
+        activity[25..75].fill(Activity::Mic);
+        activity[100..150].fill(Activity::System);
+        activity[200..205].fill(Activity::Mic);
+        let spans = timeline.source_spans(&activity);
+        let timeline = timeline.with_source_spans(spans);
+        assert_eq!(timeline.word(4.0, 4.10), Attribution::Unknown);
+        assert_eq!(timeline.word(4.0, 4.05), Attribution::Speaker("guest"));
+    }
+
+    #[test]
+    fn marks_concurrent_sources_uncertain_even_when_the_mono_model_misses_an_interruption() {
+        let timeline = Timeline::from_rttm(
+            "SPEAKER meeting 1 0.00 2.20 <NA> <NA> local <NA> <NA>", "meeting",
+        ).unwrap();
+        let activity = [vec![Activity::Mic; 98], vec![Activity::Both; 7], vec![Activity::System; 12]].concat();
+        assert_eq!(timeline.word(1.96, 2.1), Attribution::Speaker("local"));
+        let spans = timeline.source_spans(&activity);
+        let timeline = timeline.with_source_spans(spans);
+        assert_eq!(timeline.word(1.96, 2.1), Attribution::Unknown);
+        assert_eq!(timeline.word(0.4, 0.6), Attribution::Speaker("local"));
+    }
+
+    #[test]
+    fn retains_the_microphone_anchor_when_the_system_track_has_multiple_speakers() {
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 0.00 1.60 <NA> <NA> local <NA> <NA>\n",
+            "SPEAKER meeting 1 2.00 0.80 <NA> <NA> remote1 <NA> <NA>\n",
+            "SPEAKER meeting 1 2.80 0.80 <NA> <NA> remote2 <NA> <NA>\n",
+        ), "meeting").unwrap();
+        let activity = [vec![Activity::Mic; 80], vec![Activity::Quiet; 20],
+            vec![Activity::System; 80], vec![Activity::Quiet; 20], vec![Activity::Mic; 20]].concat();
+        let spans = timeline.source_spans(&activity);
+        let timeline = timeline.with_source_spans(spans);
+        assert_eq!(timeline.word(2.1, 2.4), Attribution::Speaker("remote1"));
+        assert_eq!(timeline.word(3.0, 3.3), Attribution::Speaker("remote2"));
+        assert_eq!(timeline.word(4.0, 4.2), Attribution::Speaker("local"));
+    }
 
     #[test]
     fn hints_at_a_delayed_speaker_onset_and_rejects_competing_voices() {

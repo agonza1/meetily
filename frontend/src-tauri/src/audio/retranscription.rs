@@ -163,6 +163,7 @@ pub(super) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
             let path = entry.path();
+            if entry.file_name() == super::source_tracks::FILE_NAME { continue; }
             if let Some(ext) = path.extension() {
                 let ext = ext.to_string_lossy().to_lowercase();
                 if AUDIO_EXTENSIONS.contains(&ext.as_str()) {

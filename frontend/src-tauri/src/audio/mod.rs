@@ -29,6 +29,7 @@ pub mod recording_commands;
 pub mod recording_preferences;
 pub mod recording_saver;
 pub mod incremental_saver;  // NEW: Incremental audio saving with checkpoints
+mod source_tracks;
 pub mod level_monitor;
 pub mod simple_level_monitor;
 pub mod buffer_pool;
