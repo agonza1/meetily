@@ -15,6 +15,7 @@ const CORE: usize = 24 * RATE;
 const HALF_RETRY: usize = 15 * RATE;
 const LONG_LOOKBACK: usize = 18 * RATE;
 const MATCH_SLOP: usize = RATE * 2 / 5;
+const MAX_CORROBORATION_GAP: usize = RATE;
 const MIN_FALLBACK_PHRASE: usize = 3;
 const STRONG_EVIDENCE: usize = 4;
 const MIN_ADDITIONAL_WORDS: usize = 8;
@@ -339,8 +340,30 @@ fn stitch<'a>(
             }
         }
     }
+    let corroborated = |i: usize, j: usize| {
+        // Require a distinct matched neighbor close in both decodes. Allow
+        // one unmatched context word, but do not bridge intervening core speech.
+        let offsets: [(isize, isize); 6] =
+            [(-1, -1), (1, 1), (-2, -1), (2, 1), (-1, -2), (1, 2)];
+        offsets.into_iter().any(|(di, dj)| {
+            let (Some(a), Some(b)) = (i.checked_add_signed(di), j.checked_add_signed(dj)) else {
+                return false;
+            };
+            let left_between = i.min(a) + 1;
+            let right_between = j.min(b) + 1;
+            left_matches.get(a) == Some(&Some(b))
+                && left[a].key != left[i].key
+                && left[a].sample.abs_diff(left[i].sample) <= MAX_CORROBORATION_GAP
+                && right[b].sample.abs_diff(right[j].sample) <= MAX_CORROBORATION_GAP
+                && (di.abs() == 1
+                    || (left_between >= owned_left && left_matches[left_between].is_none()))
+                && (dj.abs() == 1
+                    || (right_between < owned_right && right_matches[right_between].is_none()))
+        })
+    };
     // Use a single ordered splice rather than interleaving contradictory decodes.
-    // Never drop a core-owned word unless its counterpart survives the splice.
+    // Each dropped core word needs a surviving counterpart. If both copies
+    // are core-owned, their match also needs local corroboration.
     let (l, r) = if ordered {
         left_matches
             .iter()
@@ -351,8 +374,16 @@ fn stitch<'a>(
                 let r = j + 1;
                 let monotonic = right.get(r).is_none_or(|w| w.sample >= left[i].sample);
                 let safe = monotonic
-                    && (l..owned_left).all(|k| left_matches[k].is_some_and(|other| other >= r))
-                    && (owned_right..r).all(|k| right_matches[k].is_some_and(|other| other < l));
+                    && (l..owned_left).all(|k| {
+                        left_matches[k].is_some_and(|other| {
+                            other >= r && (other < owned_right || corroborated(k, other))
+                        })
+                    })
+                    && (owned_right..r).all(|k| {
+                        right_matches[k].is_some_and(|other| {
+                            other < l && (other >= owned_left || corroborated(other, k))
+                        })
+                    });
                 if !safe {
                     return None;
                 }
@@ -654,6 +685,63 @@ mod tests {
         .unwrap();
         assert_eq!(text(&output), "before common omitted tail after");
         assert_eq!(attempts, 0);
+    }
+
+    #[test]
+    fn keeps_both_core_occurrences_of_an_isolated_cross_core_match() {
+        let mut cores = 0;
+        let (output, attempted, accepted) = run(41 * RATE, |kind, start, len| {
+            assert!(matches!(kind, SavedWindow::Core));
+            cores += 1;
+            Ok(match (start, len) {
+                (0, len) if len == 27 * RATE => reply(&[("say", 23.50), ("yes", 23.88)]),
+                (start, len) if (start, len) == (21 * RATE, 20 * RATE) => {
+                    reply(&[("yes", 3.16), ("please", 3.55)])
+                }
+                _ => panic!("unexpected core range: {start} + {len}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(text(&output), "say yes yes please");
+        assert_eq!((cores, attempted, accepted), (2, 0, 0));
+        assert!(output
+            .iter()
+            .flat_map(|row| row.3.iter().map(|word| word.sample))
+            .eq([376_000, 382_080, 386_560, 392_800]));
+    }
+
+    #[test]
+    fn unrelated_splice_anchors_cannot_drop_an_isolated_core_occurrence() {
+        for (left, right, expected) in [
+            (
+                &[
+                    ("say", 23.50),
+                    ("yes", 23.88),
+                    ("later", 24.67),
+                    ("match", 24.88),
+                ][..],
+                &[
+                    ("yes", 3.16),
+                    ("please", 3.55),
+                    ("later", 3.67),
+                    ("match", 3.88),
+                ][..],
+                "say yes yes please later match",
+            ),
+            (
+                &[("intro", 22.30), ("cue", 23.10), ("yes", 23.88)][..],
+                &[("intro", 1.30), ("cue", 2.10), ("please", 3.01), ("yes", 3.16)][..],
+                "intro cue yes please yes",
+            ),
+        ] {
+            let (output, attempted, accepted) = run(41 * RATE, |kind, start, _| {
+                assert!(matches!(kind, SavedWindow::Core));
+                Ok(reply(if start == 0 { left } else { right }))
+            })
+            .unwrap();
+            assert_eq!(text(&output), expected);
+            assert_eq!((attempted, accepted), (0, 0));
+        }
     }
 
     #[test]
