@@ -586,6 +586,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
+    let caption_segments = buffered_mlx.then(|| manager.transcript_buffer());
 
     // Store the manager globally to keep it alive
     {
@@ -595,7 +596,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
 
     // Spawn background device event processor (mic-disconnect fallback).
     if let Some(receiver) = device_event_receiver {
-        spawn_device_event_processor(app.clone(), receiver, session, (preferred_mic_name.is_none(), preferred_system_name.is_none()));
+        spawn_device_event_processor(app.clone(), receiver, session.clone(), (preferred_mic_name.is_none(), preferred_system_name.is_none()));
     }
 
     // Flip recording live + reset per-session flags (speech-detected latch,
@@ -604,7 +605,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     drop(engine_lifecycle_guard);
 
     // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
+    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver, session);
     {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         *global_task = Some(task_handle);
@@ -634,6 +635,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
                 if let Ok(manager_guard) = RECORDING_MANAGER.lock() {
                     if let Some(manager) = manager_guard.as_ref() {
                         manager.add_transcript_segment(segment);
+                    } else if let Some(segments) = &caption_segments {
+                        super::recording_saver::upsert_transcript_segment(segments, segment);
                     }
                 }
             }
@@ -647,6 +650,7 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app.emit("recording-started", serde_json::json!({
         "message": "Recording started successfully with parallel processing",
         "devices": ["Default Microphone", "Default System Audio"],
+        "refines_captions": buffered_mlx && auto_save,
         "workers": 3
     })).map_err(|e| e.to_string())?;
 
@@ -854,7 +858,8 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
-    let tail_segments = session.automatic_call_owner.get().map(|_| manager.transcript_buffer());
+    let tail_segments = (buffered_mlx || session.automatic_call_owner.get().is_some())
+        .then(|| manager.transcript_buffer());
     // Snapshot recovery fields from this session before publishing the manager.
     let recovery = session.automatic_call_owner.get().map(|_| {
         serde_json::json!({
@@ -880,7 +885,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     drop(engine_lifecycle_guard);
 
     // Start optimized parallel transcription task and store handle
-    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver);
+    let task_handle = transcription::start_transcription_task(app.clone(), transcription_receiver, session.clone());
     {
         let mut global_task = TRANSCRIPTION_TASK.lock().unwrap();
         *global_task = Some(task_handle);
@@ -927,6 +932,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
         "message": "Recording started with custom devices and parallel processing",
         "automatic_call_id": session.automatic_call_owner.get().map(|(_, id)| id),
         "recovery": recovery,
+        "refines_captions": buffered_mlx && auto_save,
         "devices": [
             mic_device_name.unwrap_or_else(|| "Default Microphone".to_string()),
             system_device_name.unwrap_or_else(|| "Default System Audio".to_string())
@@ -1268,6 +1274,7 @@ async fn stop_recording_for_session<R: Runtime>(
     let live_segment_count = drained_segments.len() as u64;
     let drained_segments = automatic_end.is_some().then_some(drained_segments);
     let use_mlx = manager_for_cleanup.as_ref().is_some_and(|manager| manager.buffered_mlx);
+    let refines = manager_for_cleanup.as_ref().is_some_and(|manager| manager.get_state().refines_captions.load(Ordering::Relaxed));
     let provider = if use_mlx { Some("parakeet") } else { config.as_ref().map(|config| config.provider.as_str()) };
     let saved_before_unload = if automatic_end.is_some() || use_mlx {
         Some(save_stopped_recording(&app, manager_for_cleanup.as_mut()).await)
@@ -1279,11 +1286,14 @@ async fn stop_recording_for_session<R: Runtime>(
     let mut final_transcript = None::<serde_json::Value>;
     #[allow(unused_mut)]
     let mut mlx_final_receipt = None::<uuid::Uuid>;
+    #[allow(unused_mut)]
+    let mut caption_refinement = refines.then_some("unavailable");
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if let Some((Some(folder), Some(_), Some(audio))) = saved_before_unload.as_ref().filter(|_| use_mlx) {
         use crate::database::repositories::transcript::{MlxFinalizedRecording, PENDING_MLX_FINAL};
         let engine = crate::parakeet_engine::commands::PARAKEET_ENGINE.lock().unwrap().clone();
         if let Some(engine) = engine {
+            caption_refinement = Some("failed");
             let _ = app.emit("recording-shutdown-progress", serde_json::json!({
                 "stage": "final_transcription",
                 "message": "Preparing the final transcript from saved audio…",
@@ -1300,13 +1310,17 @@ async fn stop_recording_for_session<R: Runtime>(
                     let state = app.state::<crate::state::AppState>();
                     match MlxFinalizedRecording::persist(state.db_manager.pool(), folder, segments).await {
                         Ok(Some(final_recording)) => {
+                            caption_refinement = Some("saved");
                             info!("Final transcript prepared and saved with Parakeet MLX");
                             let (receipt, segments) = final_recording.handoff();
                             final_transcript = Some(serde_json::json!(segments));
                             mlx_final_receipt = Some(receipt);
                             PENDING_MLX_FINAL.publish(final_recording);
                         }
-                        Ok(None) => info!("Final transcription was empty; keeping the live transcript"),
+                        Ok(None) => {
+                            caption_refinement = Some("empty");
+                            info!("Final transcription was empty; keeping the live transcript");
+                        }
                         Err(_) => warn!("Could not save the final transcript; keeping the live transcript"),
                     }
                 }
@@ -1556,6 +1570,7 @@ async fn stop_recording_for_session<R: Runtime>(
             "saved_natively": automatic_end.is_some(),
             "automatic_call_id": automatic_end.map(|(id, _)| id),
             "final_transcript": if automatic_end.is_none() { final_transcript } else { None },
+            "caption_refinement": caption_refinement,
             "mlx_final_receipt": mlx_final_receipt.filter(|_| automatic_end.is_none())
         }),
     );
@@ -1566,7 +1581,7 @@ async fn stop_recording_for_session<R: Runtime>(
     // Update tray menu to reflect stopped state
     crate::tray::update_tray_menu(&app);
 
-    info!("🎉 Recording stopped successfully with ZERO transcript chunks lost");
+    info!("Recording shutdown completed");
     Ok(StopOutcome::Stopped)
 }
 
@@ -1712,6 +1727,9 @@ pub async fn get_recording_state() -> serde_json::Value {
             "microphone_available": manager.source_open(true),
             "system_available": manager.source_open(false),
             "audio_warning": manager.get_state().get_last_error().map(|error| error.user_message().to_owned()),
+            "refines_captions": manager.get_state().refines_captions.load(Ordering::Relaxed),
+            "caption_epoch": manager.get_state().caption_epoch.load(Ordering::Relaxed),
+            "captions_delayed": manager.is_active() && manager.get_state().captions_delayed.load(Ordering::Relaxed),
             "total_pause_duration": manager.get_total_pause_duration(),
             "current_pause_duration": manager.get_current_pause_duration()
         })

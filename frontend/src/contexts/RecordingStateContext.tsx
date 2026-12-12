@@ -37,6 +37,9 @@ interface RecordingState {
   microphoneAvailable?: boolean;
   systemAvailable?: boolean;
   audioWarning?: string | null;
+  refinesCaptions?: boolean;
+  captionEpoch?: number;
+  captionsDelayed?: boolean;
 
   // NEW: Lifecycle status
   status: RecordingStatus;
@@ -107,6 +110,9 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         microphoneAvailable: backendState.microphone_available,
         systemAvailable: backendState.system_available,
         audioWarning: backendState.audio_warning,
+        refinesCaptions: backendState.refines_captions,
+        captionEpoch: backendState.caption_epoch,
+        captionsDelayed: backendState.captions_delayed && !backendState.audio_warning,
         ...(backendState.native_call_stop_completed && (prev.isRecording || prev.status === RecordingStatus.STOPPING)
           ? { status: RecordingStatus.IDLE, statusMessage: undefined } : {}),
       }));
@@ -152,13 +158,16 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
     const setupListeners = async () => {
       try {
         // Recording started
-        const unlistenStarted = await recordingService.onRecordingStarted(() => {
+        const unlistenStarted = await recordingService.onRecordingStarted(payload => {
           console.log('[RecordingStateContext] Recording started event');
           setState(prev => ({
             ...prev,
             isRecording: true,
             isPaused: false,
             isActive: true,
+            refinesCaptions: payload?.refines_captions,
+            captionEpoch: 0,
+            captionsDelayed: false,
             automaticCallOwner: undefined,
             status: RecordingStatus.RECORDING,  // NEW: Set status to RECORDING
           }));
@@ -229,6 +238,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
             ...prev,
             isPaused: true,
             isActive: false,
+            captionsDelayed: false,
           }));
         });
         unsubscribers.push(unlistenPaused);
@@ -240,6 +250,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
             ...prev,
             isPaused: false,
             isActive: true,
+            captionsDelayed: false,
           }));
         });
         unsubscribers.push(unlistenResumed);

@@ -4,7 +4,8 @@
 
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
-use crate::{audio::AudioChunk, parakeet_engine::PARAKEET_MLX_MODEL_NAME};
+use crate::audio::{recording_state::RecordingState, AudioChunk};
+use super::live_caption::{self, Mailbox, Tail, Word, RATE};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,13 +30,17 @@ fn should_emit_transcript(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
-fn take_mlx_caption_failure_notice(uses_mlx: bool, reported: &mut bool) -> Option<serde_json::Value> {
+fn take_mlx_caption_failure_notice(uses_mlx: bool, reported: &mut bool, refines: bool) -> Option<serde_json::Value> {
     if !uses_mlx || std::mem::replace(reported, true) {
         return None;
     }
     Some(serde_json::json!({
         "error": "Lightning (MLX) decoder stopped",
-        "userMessage": "Live captions stopped. Meetily will try again from the saved audio when you stop recording.",
+        "userMessage": if refines {
+            "Live captions stopped. Meetily will try again from saved audio when you stop recording."
+        } else {
+            "Live captions stopped. Recording continues."
+        },
         "actionable": false,
         "phase": "recoverable"
     }))
@@ -184,20 +189,169 @@ pub struct TranscriptUpdate {
     pub audio_start_time: f64, // Seconds from recording start (e.g., 125.3)
     pub audio_end_time: f64,   // Seconds from recording start (e.g., 128.6)
     pub duration: f64,          // Segment duration in seconds (e.g., 3.3)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption_continues: Option<bool>,
 }
 
 // NOTE: get_transcript_history and get_recording_meeting_name functions
 // have been moved to recording_commands.rs where they have access to RECORDING_MANAGER
 
-pub struct TranscriptionChunk {
-    pub(crate) audio: AudioChunk,
-    pub(crate) draft: bool,
+pub(crate) enum TranscriptionChunk {
+    Legacy(AudioChunk),
+    Live(live_caption::Consumer),
+}
+
+fn caption_text(words: &[Word]) -> String {
+    let mut text = String::new();
+    for word in words {
+        if !text.is_empty() { text.push(if word.together { ' ' } else { '\n' }); }
+        text.push_str(&word.text);
+    }
+    text
+}
+
+fn emit_caption<R: Runtime>(app: &AppHandle<R>, words: &[Word], end: usize) {
+    let mut remaining = words;
+    while let Some(first) = remaining.first() {
+        let len = 1 + remaining[1..].iter().take_while(|word| word.together).count();
+        let start = first.at as f64 / RATE as f64;
+        let end = remaining.get(len).map_or(end, |word| word.at).max(first.at) as f64 / RATE as f64;
+        if !SPEECH_DETECTED_EMITTED.swap(true, Ordering::SeqCst) {
+            let _ = app.emit("speech-detected", serde_json::json!({ "message": "Speech activity detected" }));
+        }
+        let _ = app.emit("transcript-update", TranscriptUpdate {
+            text: caption_text(&remaining[..len]),
+            timestamp: format_current_timestamp(),
+            source: "Audio".into(),
+            sequence_id: SEQUENCE_COUNTER.fetch_add(1, Ordering::SeqCst),
+            chunk_start_time: start,
+            is_partial: false,
+            confidence: 0.85,
+            audio_start_time: start,
+            audio_end_time: end,
+            duration: end - start,
+            caption_continues: Some(first.together),
+        });
+        remaining = &remaining[len..];
+    }
+}
+
+async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngine, mailbox: Arc<Mailbox>, state: &RecordingState) {
+    let TranscriptionEngine::Parakeet(engine) = engine else { return; };
+    let mut tail = Tail::default();
+    let mut epoch = 0;
+    let mut last_end = 0;
+    let mut preview = None::<(usize, Vec<Word>)>;
+    let mut reported = false;
+    let mut rejected = 0;
+    let mut stats = WorkerLogStats::default();
+    let mut summary = Instant::now();
+    let mut resources = sysinfo::System::new();
+    while let Some(window) = mailbox.next().await {
+        if mailbox.rejected() > 0 && rejected == 0 {
+            rejected = mailbox.rejected();
+            let _ = app.emit("transcription-error", serde_json::json!({
+                "error": "Live caption queue full",
+                "userMessage": "Some live captions were skipped. Recording continues.",
+                "phase": "recoverable", "actionable": false
+            }));
+        }
+        if window.epoch != epoch {
+            emit_caption(app, &tail.words, last_end);
+            tail = Tail::default();
+            preview = None;
+            epoch = window.epoch;
+        }
+        if window.draft && (!state.is_active() || state.caption_epoch.load(Ordering::Relaxed) != epoch) {
+            continue;
+        }
+        let started = Instant::now();
+        let end = window.origin + window.samples.len();
+        let offset = window.core - window.origin;
+        let fallback = (offset > 0).then(|| window.samples[offset..].to_vec());
+        stats.queued += 1;
+        let words = match engine.transcribe_live_window(window.samples).await {
+            Ok(result) => {
+                state.caption_decoded.fetch_max(end, Ordering::Relaxed);
+                match live_caption::timed_words(&result, window.origin, end - window.origin) {
+                    Some(words) => Some(tail.revised(words, window.core, window.origin)),
+                    None => {
+                        // Without times, decode only new audio; text matching can erase repetitions.
+                        let text = match fallback {
+                            Some(core) => engine.transcribe_live_window(core).await.ok().map(|r| r.text),
+                            None => Some(result.text),
+                        };
+                        text.map(|text| {
+                            let mut words = tail.words.clone();
+                            if !text.trim().is_empty() {
+                                words.push(Word { text, at: window.core, together: false });
+                            }
+                            words
+                        })
+                    }
+                }
+            }
+            Err(_) => {
+                stats.record_failure(WorkerFailureCategory::EngineFailed);
+                if let Some(notice) = take_mlx_caption_failure_notice(true, &mut reported, state.refines_captions.load(Ordering::Relaxed)) {
+                    let _ = app.emit("transcription-error", notice);
+                }
+                None
+            }
+        };
+        stats.completed += 1;
+        stats.total_processing_duration += started.elapsed();
+        if window.draft {
+            if let Some(words) = words { preview = Some((window.core, words)); }
+        } else {
+            let draft = preview.take().filter(|(core, _)| *core == window.core).map(|(_, words)| words);
+            let revision = match words {
+                Some(words) if words.len() > tail.words.len() => Some(words),
+                words => draft.or(words),
+            };
+            if let Some(words) = revision {
+                let stable = tail.commit(words, end);
+                emit_caption(app, &stable, stable.last().map_or(end, |word| word.at + RATE / 4)
+                    .min(tail.words.first().map_or(end, |word| word.at)));
+                stats.emitted += u64::from(!stable.is_empty());
+            }
+            last_end = end;
+        }
+        let draft_words = preview.as_ref().map_or(tail.words.as_slice(), |(_, words)| words);
+        if state.is_active() && state.caption_epoch.load(Ordering::Relaxed) == epoch {
+            let text = caption_text(draft_words);
+            let _ = app.emit("transcript-draft", &text);
+            let _ = app.emit("live-caption-tail", serde_json::json!({
+                "text": text,
+                "continues": draft_words.first().is_some_and(|word| word.together),
+                "start": draft_words.first().map_or(0.0, |word| word.at as f64 / RATE as f64),
+                "nextSequence": SEQUENCE_COUNTER.load(Ordering::Relaxed),
+                "epoch": epoch
+            }));
+        }
+        if summary.elapsed() >= Duration::from_secs(60) {
+            resources.refresh_cpu_usage();
+            resources.refresh_memory();
+            info!("Live caption resource snapshot cpu_percent={:.1} available_memory_mib={} total_memory_mib={}",
+                resources.global_cpu_usage(), resources.available_memory() / 1_048_576,
+                resources.total_memory() / 1_048_576);
+            emit_worker_log_snapshot(stats.snapshot_and_reset(), false);
+            summary = Instant::now();
+        }
+    }
+    emit_caption(app, &tail.words, last_end);
+    let _ = app.emit("transcript-draft", "");
+    let _ = app.emit("live-caption-tail", serde_json::json!({"text": "", "continues": false, "epoch": epoch, "start": 0,
+        "nextSequence": SEQUENCE_COUNTER.load(Ordering::Relaxed)}));
+    info!("Live captions drained; committed_windows_rejected={}", mailbox.rejected());
+    emit_worker_log_snapshot(stats, true);
 }
 
 /// Optimized parallel transcription task ensuring ZERO chunk loss
-pub fn start_transcription_task<R: Runtime>(
+pub(crate) fn start_transcription_task<R: Runtime>(
     app: AppHandle<R>,
-    transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<TranscriptionChunk>,
+    mut transcription_receiver: tokio::sync::mpsc::UnboundedReceiver<TranscriptionChunk>,
+    state: Arc<RecordingState>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         info!("Starting transcription worker task");
@@ -216,15 +370,17 @@ pub fn start_transcription_task<R: Runtime>(
             }
         };
 
-        let uses_mlx = match &transcription_engine {
-            TranscriptionEngine::Parakeet(engine) => {
-                engine.get_current_model().await.as_deref() == Some(PARAKEET_MLX_MODEL_NAME)
+        let first = match transcription_receiver.recv().await {
+            Some(TranscriptionChunk::Live(consumer)) => {
+                live_captions(&app, transcription_engine, consumer.0.clone(), &state).await;
+                return;
             }
-            _ => false,
+            Some(TranscriptionChunk::Legacy(audio)) => audio,
+            None => return,
         };
 
         const NUM_WORKERS: usize = 1;
-        let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<TranscriptionChunk>();
+        let (work_sender, work_receiver) = tokio::sync::mpsc::unbounded_channel::<AudioChunk>();
         let work_receiver = Arc::new(tokio::sync::Mutex::new(work_receiver));
         let chunks_queued = Arc::new(AtomicU64::new(0));
         let chunks_completed = Arc::new(AtomicU64::new(0));
@@ -243,13 +399,6 @@ pub fn start_transcription_task<R: Runtime>(
 
             worker_handles.push(tokio::spawn(async move {
                 let mut stats = WorkerLogStats::default();
-                let mut visible_draft = false;
-                let mut mlx_failure_reported = false;
-                let mut notify_mlx_failure = || {
-                    if let Some(notice) = take_mlx_caption_failure_notice(uses_mlx, &mut mlx_failure_reported) {
-                        let _ = app_clone.emit("transcription-error", notice);
-                    }
-                };
                 let mut last_summary = Instant::now();
 
                 while let Some(chunk) = {
@@ -263,44 +412,14 @@ pub fn start_transcription_task<R: Runtime>(
                         .max_queue_depth
                         .max(queued.saturating_sub(completed_before));
 
-                    let TranscriptionChunk { audio: chunk, draft } = chunk;
-                    if draft {
-                        // An older draft is expendable when newer audio is already waiting.
-                        if queued.saturating_sub(completed_before) <= 1 {
-                            if let TranscriptionEngine::Parakeet(engine) = &engine_clone {
-                                if engine.is_model_loaded().await {
-                                    match engine.transcribe_audio(chunk.data).await {
-                                        Ok(text) => {
-                                            visible_draft = !text.is_empty();
-                                            let _ = app_clone.emit("transcript-draft", text);
-                                        }
-                                        Err(error) => {
-                                            stats.record_failure(WorkerFailureCategory::EngineFailed);
-                                            warn!("Transcription engine failed: {}", error);
-                                            notify_mlx_failure();
-                                            let _ = app_clone.emit("transcript-draft", "");
-                                            visible_draft = false;
-                                        }
-                                    }
-                                } else {
-                                    notify_mlx_failure();
-                                }
-                            }
-                        }
-                        stats.completed += 1;
-                        chunks_completed_clone.fetch_add(1, Ordering::SeqCst);
-                        continue;
-                    }
-
                     let chunk_timestamp = chunk.timestamp;
                     let chunk_duration = chunk.data.len() as f64 / chunk.sample_rate as f64;
                     let processing_started = Instant::now();
 
                     if !engine_clone.is_model_loaded().await {
                         stats.record_failure(WorkerFailureCategory::ModelNotLoaded);
-                        notify_mlx_failure();
                     } else {
-                        match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone, uses_mlx).await {
+                        match transcribe_chunk_with_provider(&engine_clone, chunk, &app_clone, false).await {
                             Ok((transcript, confidence_opt, is_partial)) => {
                                 if let Some(confidence) = confidence_opt {
                                     stats.confidence_total += confidence as f64;
@@ -341,6 +460,7 @@ pub fn start_transcription_task<R: Runtime>(
                                         audio_start_time: chunk_timestamp,
                                         audio_end_time: chunk_timestamp + chunk_duration,
                                         duration: chunk_duration,
+                                        caption_continues: None,
                                     };
 
                                     if app_clone.emit("transcript-update", &update).is_ok() {
@@ -369,7 +489,6 @@ pub fn start_transcription_task<R: Runtime>(
                             Err(error @ TranscriptionError::EngineFailed(_)) => {
                                 stats.record_failure(WorkerFailureCategory::EngineFailed);
                                 warn!("Transcription engine failed: {}", error);
-                                notify_mlx_failure();
                                 let _ = app_clone.emit("transcription-warning", error.to_string());
                             }
                             Err(error @ TranscriptionError::UnsupportedLanguage(_)) => {
@@ -380,10 +499,6 @@ pub fn start_transcription_task<R: Runtime>(
                         }
                     }
 
-                    if visible_draft {
-                        let _ = app_clone.emit("transcript-draft", "");
-                        visible_draft = false;
-                    }
                     stats.total_processing_duration += processing_started.elapsed();
                     stats.completed += 1;
                     let completed = chunks_completed_clone.fetch_add(1, Ordering::SeqCst) + 1;
@@ -411,7 +526,9 @@ pub fn start_transcription_task<R: Runtime>(
         }
 
         let mut receiver = transcription_receiver;
-        while let Some(chunk) = receiver.recv().await {
+        chunks_queued.fetch_add(1, Ordering::SeqCst);
+        let _ = work_sender.send(first);
+        while let Some(TranscriptionChunk::Legacy(chunk)) = receiver.recv().await {
             chunks_queued.fetch_add(1, Ordering::SeqCst);
             if work_sender.send(chunk).is_err() {
                 error!("Failed to send transcription chunk to worker");
@@ -586,11 +703,11 @@ fn format_recording_time(seconds: f64) -> String {
         #[test]
         fn mlx_failure_notifies_once_without_stopping_the_recording() {
             let mut reported = false;
-            assert!(take_mlx_caption_failure_notice(false, &mut reported).is_none());
-            let notice = take_mlx_caption_failure_notice(true, &mut reported).unwrap();
+            assert!(take_mlx_caption_failure_notice(false, &mut reported, true).is_none());
+            let notice = take_mlx_caption_failure_notice(true, &mut reported, true).unwrap();
             assert_eq!(notice["phase"], "recoverable");
             assert_eq!(notice["actionable"], false);
-            assert!(take_mlx_caption_failure_notice(true, &mut reported).is_none());
+            assert!(take_mlx_caption_failure_notice(true, &mut reported, true).is_none());
         }
 
         #[test]

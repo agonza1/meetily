@@ -10,6 +10,7 @@ import { usePermissionCheck } from '@/hooks/usePermissionCheck';
 import { ModalType } from '@/hooks/useModalState';
 import { useIsLinux } from '@/hooks/usePlatform';
 import { useMemo } from 'react';
+import { captionSegments } from '@/lib/live-captions';
 
 /**
  * TranscriptPanel Component
@@ -33,21 +34,14 @@ export function TranscriptPanel({
   // Contexts
   const { transcripts, liveDraft, transcriptContainerRef, copyTranscript } = useTranscripts();
   const { transcriptModelConfig } = useConfig();
-  const { isRecording, isPaused } = useRecordingState();
+  const { isRecording, isPaused, captionEpoch, refinesCaptions, captionsDelayed, statusMessage } = useRecordingState();
   const { checkPermissions, isChecking, hasSystemAudio, hasMicrophone } = usePermissionCheck();
   const isLinux = useIsLinux();
 
-  // Convert transcripts to segments for virtualized view
-  const segments = useMemo(() =>
-    transcripts.map(t => ({
-      id: t.id,
-      timestamp: t.audio_start_time ?? 0,
-      endTime: t.audio_end_time,
-      text: t.text,
-      confidence: t.confidence,
-    })),
-    [transcripts]
-  );
+  const live = isRecording && !isStopping && !isProcessingStop;
+  const tail = live && !isPaused && liveDraft?.epoch === captionEpoch ? liveDraft : null;
+  const segments = useMemo(() => captionSegments(transcripts, tail), [transcripts, tail]);
+  const preparingFinal = statusMessage === 'Preparing the final transcript from saved audio…';
 
   return (
     <div ref={transcriptContainerRef} className="w-full border-r border-gray-200 bg-white flex flex-col overflow-y-auto">
@@ -88,6 +82,15 @@ export function TranscriptPanel({
           </div>
         </div>
       </div>
+      <div role="status" aria-atomic="true" className="px-4 text-center text-sm text-gray-600">
+        {live && <>
+          <strong className="font-medium">Live captions</strong>
+          <p>Live captions may change.</p>
+          {refinesCaptions && <p>Meetily refines the transcript from saved audio when you stop.</p>}
+          {!isPaused && captionsDelayed && <p>Captions delayed · Recording continues</p>}
+        </>}
+        {preparingFinal && <p>{statusMessage}</p>}
+      </div>
 
       {/* Permission Warning - Not needed on Linux */}
       {!isRecording && !isChecking && !isLinux && (
@@ -111,14 +114,9 @@ export function TranscriptPanel({
               isPaused={isPaused}
               isProcessing={isProcessingStop}
               isStopping={isStopping}
-              enableStreaming={isRecording}
+              enableStreaming={isRecording && !tail && !segments.at(-1)?.liveCaption}
               showConfidence={true}
             />
-            {isRecording && !isPaused && !isStopping && liveDraft && (
-              <p aria-label="Provisional caption" className="px-4 py-2 text-sm text-gray-500">
-                {liveDraft}
-              </p>
-            )}
           </div>
         </div>
       </div>
