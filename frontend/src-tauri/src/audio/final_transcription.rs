@@ -17,6 +17,8 @@ const LONG_LOOKBACK: usize = 18 * RATE;
 const MATCH_SLOP: usize = RATE * 2 / 5;
 const STRONG_EVIDENCE: usize = 4;
 const MIN_ADDITIONAL_WORDS: usize = 8;
+const PRIORITY_RUN: usize = 8;
+const PRIORITY_COOLDOWN: usize = 8 * CORE;
 
 use super::diarization::WordTime;
 
@@ -87,6 +89,7 @@ fn transcribe_pcm(
     let mut recovered = 0;
     let mut retry_credit = 2;
     let mut alternate_credit = 1;
+    let mut next_priority = CORE;
     let mut retry_available = true;
     loop {
         let origin = core_start.saturating_sub(edge);
@@ -114,7 +117,7 @@ fn transcribe_pcm(
         )?;
         if core_start != 0 {
             let overlap_end = core_start + edge; // The previous window was full.
-            let (left, right, evidence) =
+            let (left, right, evidence, priority) =
                 stitch(&pending, &current, origin, core_start, overlap_end);
             // Protect the last centered request and all alternate requests from minor disagreements.
             if (core_start / CORE) % 8 == 0 {
@@ -124,10 +127,18 @@ fn transcribe_pcm(
             let mut cut = (left, right);
             let mut insert = Vec::new();
             let strong = evidence.len() >= STRONG_EVIDENCE;
-            for (lookback, credit, reserved) in [
-                (HALF_RETRY, &mut retry_credit, usize::from(!strong)),
-                (LONG_LOOKBACK, &mut alternate_credit, usize::from(!strong)),
-            ] {
+            // A sustained omission gets one long-lookback request on its own
+            // rolling cooldown, not the first-come quota for ordinary seams.
+            let mut priority_credit = usize::from(core_start >= next_priority);
+            let requests = if priority {
+                [Some((LONG_LOOKBACK, &mut priority_credit, 0)), None]
+            } else {
+                [
+                    Some((HALF_RETRY, &mut retry_credit, usize::from(!strong))),
+                    Some((LONG_LOOKBACK, &mut alternate_credit, usize::from(!strong))),
+                ]
+            };
+            for (lookback, credit, reserved) in requests.into_iter().flatten() {
                 if !retry_available || evidence.is_empty() || *credit <= reserved {
                     continue;
                 }
@@ -158,6 +169,9 @@ fn transcribe_pcm(
                 {
                     retries += 1;
                     *credit -= 1;
+                    if priority {
+                        next_priority = core_start + PRIORITY_COOLDOWN;
+                    }
                     let mut shifted = Vec::with_capacity(retry_end - retry_origin);
                     shifted.extend_from_slice(&retry_prefix[LONG_LOOKBACK - lookback..]);
                     shifted.extend_from_slice(&samples[..retry_end - origin]);
@@ -303,7 +317,7 @@ fn stitch<'a>(
     origin: usize,
     boundary: usize,
     end: usize,
-) -> (usize, usize, Vec<&'a Word>) {
+) -> (usize, usize, Vec<&'a Word>, bool) {
     let owned_left = left.partition_point(|w| w.sample < boundary);
     let owned_right = right.partition_point(|w| w.sample < boundary);
     let first = left.partition_point(|w| w.sample < origin);
@@ -354,6 +368,15 @@ fn stitch<'a>(
     } else {
         (owned_left, owned_right)
     };
+    let discarded_right = &right[..r.min(owned_right)];
+    // An ambiguous alignment or a repeated word with a plausible left match
+    // is not evidence of a sustained omission.
+    let priority = discarded_right.windows(PRIORITY_RUN).any(|run| {
+        run.iter().all(|word| {
+            !word.key.is_empty()
+                && !nearby(&left[first..], word.sample).any(|i| matches(word, &left[first + i]))
+        })
+    });
     let mut evidence: Vec<_> = (l.max(owned_left)..left.len())
         .filter(|&i| !ordered || left_matches[i].is_none_or(|j| j < r))
         .map(|i| &left[i])
@@ -365,7 +388,7 @@ fn stitch<'a>(
         .filter(|w| !w.key.is_empty())
         .collect();
     evidence.sort_by_key(|w| w.sample);
-    (l, r, evidence)
+    (l, r, evidence, priority)
 }
 
 fn pair_match(pair: &[Word], words: &[Word]) -> Option<usize> {
@@ -789,6 +812,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sustained_omission_gets_one_retry_after_ordinary_quotas_are_spent() {
+        let lookback = [
+            "one", "two", "three", "four", "five", "six", "seven", "eight",
+        ];
+        let mut requests = Vec::new();
+        let (output, attempted, accepted) = run(5 * CORE, |kind, start, len| {
+            Ok(match kind {
+                SavedWindow::Core => {
+                    let join = (start + 3 * RATE) / CORE;
+                    let mut words = vec![];
+                    if join > 0 {
+                        let count = match join {
+                            1 | 2 => 4,
+                            3 | 4 => 8,
+                            _ => unreachable!(),
+                        };
+                        words.extend(
+                            lookback[..count]
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &w)| (w, 0.25 + i as f32 * 0.3)),
+                        );
+                        words.extend([("closing", 4.0), ("anchor", 5.0)]);
+                    }
+                    let edge = if join == 0 { 0.0 } else { 3.0 };
+                    words.extend([("opening", 14.0 + edge), ("anchor", 15.0 + edge)]);
+                    reply(&words)
+                }
+                SavedWindow::Shifted => {
+                    assert_eq!(len, 30 * RATE);
+                    requests.push(start);
+                    if start == 3 * CORE - LONG_LOOKBACK {
+                        let mut words = vec![("opening", 8.0), ("anchor", 9.0), ("restored", 11.0)];
+                        words.extend(
+                            lookback
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &w)| (w, 15.25 + i as f32 * 0.3)),
+                        );
+                        words.extend([("closing", 19.0), ("anchor", 20.0)]);
+                        reply(&words)
+                    } else {
+                        reply(&[])
+                    }
+                }
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            requests,
+            [
+                CORE - HALF_RETRY,
+                CORE - LONG_LOOKBACK,
+                2 * CORE - HALF_RETRY,
+                3 * CORE - LONG_LOOKBACK
+            ]
+        );
+        assert_eq!((attempted, accepted), (4, 1));
+        assert_eq!(
+            text(&output)
+                .matches("restored one two three four five six seven eight closing anchor")
+                .count(),
+            1
+        );
     }
 
     #[test]
