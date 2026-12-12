@@ -7,6 +7,7 @@ pub mod whisper_provider;
 pub mod parakeet_provider;
 pub mod engine;
 pub mod worker;
+pub(crate) mod live_caption;
 
 // Re-export commonly used types
 pub use provider::{TranscriptionError, TranscriptionProvider, TranscriptResult};
@@ -18,8 +19,8 @@ pub use engine::{
     get_or_init_transcription_engine,
     get_or_init_whisper
 };
+pub(crate) use worker::start_transcription_task;
 pub use worker::{
-    start_transcription_task,
     reset_speech_detected_flag,
     TranscriptUpdate
 };

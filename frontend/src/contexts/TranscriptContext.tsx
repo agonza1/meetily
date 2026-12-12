@@ -8,10 +8,11 @@ import { useRecordingState } from './RecordingStateContext';
 import { transcriptService } from '@/services/transcriptService';
 import { recordingService } from '@/services/recordingService';
 import { indexedDBService } from '@/services/indexedDBService';
+import type { CaptionTail } from '@/lib/live-captions';
 
 interface TranscriptContextType {
   transcripts: Transcript[];
-  liveDraft: string;
+  liveDraft: CaptionTail | null;
   transcriptsRef: MutableRefObject<Transcript[]>
   addTranscript: (update: TranscriptUpdate) => void;
   copyTranscript: () => void;
@@ -27,7 +28,7 @@ interface TranscriptContextType {
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
 
 export function TranscriptProvider({ children }: { children: ReactNode }) {
-  const [liveDraft, setLiveDraft] = useState('');
+  const [liveDraft, setLiveDraft] = useState<CaptionTail | null>(null);
   const [transcripts, setTranscripts] = useState<Transcript[]>([]);
   const [meetingTitle, setMeetingTitle] = useState('+ New Call');
   const [currentMeetingId, setCurrentMeetingId] = useState<string | null>(null);
@@ -39,7 +40,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     let unlisten: (() => void) | undefined;
-    void listen<string>('transcript-draft', event => {
+    void listen<CaptionTail>('live-caption-tail', event => {
       if (active) setLiveDraft(event.payload);
     }).then(remove => {
       if (active) unlisten = remove;
@@ -111,6 +112,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         // Listen for recording-started event
         unlistenRecordingStarted = await recordingService.onRecordingStarted(async ({ automatic_call_id: automaticCallId, recovery }) => {
           if (disposed) return;
+          setLiveDraft(null);
           try {
             // Generate unique meeting ID
             const startTime = Date.now();
@@ -172,6 +174,16 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         // Listen for recording-stopped event
         unlistenRecordingStopped = await recordingService.onRecordingStopped(async (payload) => {
           if (disposed) return;
+          setLiveDraft(null);
+          if (payload.final_transcript?.length && payload.caption_refinement === 'saved') {
+            setTranscripts(payload.final_transcript);
+          } else if (payload.caption_refinement === 'empty') {
+            toast.info('No speech was found in saved audio. Keeping any available live captions.');
+          } else if (payload.caption_refinement === 'failed') {
+            toast.warning('Could not prepare the final transcript. Keeping any available live captions.');
+          } else if (payload.caption_refinement === 'unavailable') {
+            toast.warning('Transcript refinement was unavailable. Keeping any available live captions.');
+          }
           try {
             if (!payload.folder_path) return;
             if (payload.automatic_call_id) {
@@ -316,9 +328,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           const now = Date.now();
           console.log('🎯 MAIN LISTENER: Received transcript update:', {
             sequence_id: update.sequence_id,
-            text: update.text.substring(0, 50) + '...',
             timestamp: update.timestamp,
             is_partial: update.is_partial,
+            caption_continues: update.caption_continues,
             received_at: new Date(now).toISOString(),
             buffer_size_before: transcriptBuffer.size
           });
@@ -360,7 +372,8 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           }
 
           // Process buffer with minimal delay for immediate UI updates (serial workers = sequential order)
-          processingTimer = setTimeout(processBufferedTranscripts, 10);
+          if (update.caption_continues !== undefined) processBufferedTranscripts();
+          else processingTimer = setTimeout(processBufferedTranscripts, 10);
         });
         console.log('✅ MAIN transcript listener setup complete');
       } catch (error) {
@@ -435,7 +448,6 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   const addTranscript = useCallback((update: TranscriptUpdate) => {
     console.log('🎯 addTranscript called with:', {
       sequence_id: update.sequence_id,
-      text: update.text.substring(0, 50) + '...',
       timestamp: update.timestamp,
       is_partial: update.is_partial
     });
@@ -461,7 +473,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         t => t.text === update.text && t.timestamp === update.timestamp
       );
       if (exists) {
-        console.log('🚫 Duplicate transcript detected, skipping:', update.text.substring(0, 30) + '...');
+        console.log('🚫 Duplicate transcript detected, skipping');
         return prev;
       }
 
@@ -509,7 +521,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
   // Clear transcripts (used when starting new recording)
   const clearTranscripts = useCallback(() => {
-    setLiveDraft('');
+    setLiveDraft(null);
     setTranscripts([]);
     // Don't clear currentMeetingId here - it will be set by recording-started event
   }, []);
