@@ -272,7 +272,9 @@ fn emit(output: &mut Transcript, words: &[Word], end: usize) {
         });
         text.push_str(&word.text);
     }
-    let end = end.max(words[words.len() - 1].sample);
+    // Diarization treats the end as exclusive. Equal starts across a splice
+    // can overlap by one sample rather than moving either word's timestamp.
+    let end = end.max(words[words.len() - 1].sample + 1);
     output.push((text, milliseconds(first.sample), milliseconds(end), times));
 }
 
@@ -558,7 +560,7 @@ mod tests {
             }
         }
         let pcm = Stream((0..total).flat_map(|i| (i as f32).to_le_bytes()));
-        transcribe_pcm(pcm, 3 * RATE, &mut |samples, kind| {
+        let result = transcribe_pcm(pcm, 3 * RATE, &mut |samples, kind| {
             let start = samples[0] as usize;
             assert!(samples.len() <= 30 * RATE && start + samples.len() <= total);
             assert!(samples
@@ -566,7 +568,19 @@ mod tests {
                 .enumerate()
                 .all(|(i, s)| *s == (start + i) as f32));
             decode(kind, start, samples.len())
-        })
+        })?;
+        for (text, start_ms, end_ms, words) in &result.0 {
+            // Match create_transcript_segments and diarization's valid_word_starts.
+            let seconds = start_ms / 1000.0..end_ms / 1000.0;
+            assert!(*end_ms <= milliseconds(total));
+            assert!(
+                words
+                    .iter()
+                    .all(|word| seconds.contains(&(word.sample as f64 / RATE as f64))),
+                "word start outside {seconds:?} in {text:?}"
+            );
+        }
+        Ok(result)
     }
 
     fn text(output: &Transcript) -> String {
@@ -595,6 +609,25 @@ mod tests {
         .unwrap();
         assert_eq!(text(&output), "before common omitted tail after");
         assert_eq!(attempts, 0);
+    }
+
+    #[test]
+    fn keeps_equal_word_starts_across_a_splice() {
+        let (output, attempts, _) = run(29 * RATE, |kind, start, _| {
+            assert!(matches!(kind, SavedWindow::Core));
+            Ok(if start == 0 {
+                reply(&[("common", 24.75)])
+            } else {
+                reply(&[("common", 3.75), ("after", 3.75)])
+            })
+        })
+        .unwrap();
+        assert_eq!(text(&output), "common after");
+        assert_eq!(attempts, 0);
+        assert_eq!(output.len(), 2);
+        let shared_start = output[0].3.last().unwrap().sample;
+        assert_eq!(shared_start, output[1].3[0].sample);
+        assert_eq!(output[0].2, milliseconds(shared_start + 1));
     }
 
     #[test]
@@ -642,7 +675,7 @@ mod tests {
         assert_eq!(text(&output), "caf\u{e9} yes yes go \u{6771}\u{4eac}");
         assert_eq!(attempts, 0);
         let mut last = 0;
-        for (text, start, end, words) in &output {
+        for (text, start, _, words) in &output {
             assert_eq!(*start, milliseconds(words[0].sample));
             assert!(words
                 .iter()
@@ -650,7 +683,7 @@ mod tests {
                 .eq(std::iter::once(0).chain(text.match_indices(' ').map(|(i, _)| i + 1))));
             for word in words {
                 assert!(text.is_char_boundary(word.byte));
-                assert!(word.sample >= last && milliseconds(word.sample) <= *end);
+                assert!(word.sample >= last);
                 last = word.sample;
             }
         }
