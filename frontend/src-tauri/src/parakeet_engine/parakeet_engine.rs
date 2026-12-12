@@ -1,4 +1,4 @@
-use crate::parakeet_engine::model::ParakeetModel;
+use crate::parakeet_engine::model::{ParakeetModel, TimestampedResult};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -611,6 +611,15 @@ impl ParakeetEngine {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             LoadedModel::Mlx(model) => model.text(audio_data).await,
         }
+    }
+
+    pub(crate) async fn transcribe_live_window(&self, samples: Vec<f32>) -> Result<TimestampedResult> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(LoadedModel::Mlx(decoder)) = self.current_model.write().await.as_mut() {
+            return decoder.decode_live(samples).await;
+        }
+        let _ = samples;
+        Err(anyhow!("Parakeet MLX is not loaded"))
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

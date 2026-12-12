@@ -123,6 +123,10 @@ pub struct RecordingState {
     is_recording: AtomicBool,
     is_paused: AtomicBool,
     capture_levels: Mutex<[CaptureLevel; 2]>,
+    pub(crate) caption_epoch: std::sync::atomic::AtomicU64,
+    pub(crate) caption_decoded: std::sync::atomic::AtomicUsize,
+    pub(crate) captions_delayed: AtomicBool,
+    pub(crate) refines_captions: AtomicBool,
 
     // Audio devices
     microphone_device: Mutex<Option<Arc<AudioDevice>>>,
@@ -159,6 +163,10 @@ impl RecordingState {
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             capture_levels: Mutex::new([CaptureLevel::default(); 2]),
+            caption_epoch: Default::default(),
+            caption_decoded: Default::default(),
+            captions_delayed: Default::default(),
+            refines_captions: Default::default(),
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),
@@ -208,6 +216,7 @@ impl RecordingState {
         }
 
         self.is_paused.store(true, Ordering::SeqCst);
+        self.reset_caption_continuity();
         *self.capture_levels.lock().unwrap() = [CaptureLevel::default(); 2];
         *self.pause_start.lock().unwrap() = Some(Instant::now());
         log::info!("Recording paused");
@@ -229,6 +238,7 @@ impl RecordingState {
             log::info!("Recording resumed after pause of {:.2}s", pause_duration.as_secs_f64());
         }
 
+        self.reset_caption_continuity();
         self.is_paused.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -274,6 +284,18 @@ impl RecordingState {
 
     pub fn is_active(&self) -> bool {
         self.is_recording() && !self.is_paused()
+    }
+
+    fn reset_caption_continuity(&self) {
+        self.caption_epoch.fetch_add(1, Ordering::Relaxed);
+        self.captions_delayed.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn caption_capture_healthy(&self, now: Instant) -> bool {
+        self.is_active() && self.get_last_error().is_none() &&
+            self.capture_levels.lock().unwrap().iter().all(|level| {
+                level.observed.is_some_and(|at| now.saturating_duration_since(at) < std::time::Duration::from_secs(1))
+            })
     }
 
     // Device management
@@ -327,6 +349,7 @@ impl RecordingState {
     }
 
     pub fn report_error(&self, error: AudioError) {
+        self.reset_caption_continuity();
         #[cfg(target_os = "linux")]
         let supervisor_managed = matches!(&error, AudioError::LinuxCapture(_));
         #[cfg(not(target_os = "linux"))]
@@ -469,6 +492,10 @@ impl Default for RecordingState {
             is_recording: AtomicBool::new(false),
             is_paused: AtomicBool::new(false),
             capture_levels: Mutex::new([CaptureLevel::default(); 2]),
+            caption_epoch: Default::default(),
+            caption_decoded: Default::default(),
+            captions_delayed: Default::default(),
+            refines_captions: Default::default(),
             microphone_device: Mutex::new(None),
             system_device: Mutex::new(None),
             audio_sender: Mutex::new(None),

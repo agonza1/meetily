@@ -144,17 +144,37 @@ impl ContinuousVadProcessor {
             return Ok(Some((segment, true)));
         }
 
-        self.rotate_live_session()?;
+        // Align the seed to full VAD frames so the sample clock does not shift.
+        let overlap = super::transcription::live_caption::OVERLAP.min(speech.len());
+        let overlap = overlap / self.chunk_size * self.chunk_size;
+        let seed = speech[speech.len() - overlap..].to_vec();
+        self.rotate_live_session(&seed)?;
         Ok(Some((segment, false)))
     }
 
-    fn rotate_live_session(&mut self) -> Result<()> {
+    pub(crate) fn rotate_live_session(&mut self, seed: &[f32]) -> Result<()> {
         let mut next = Self::new(self.sample_rate, self.redemption_time_ms)?;
-        next.processed_samples = self.processed_samples;
-        next.session_origin_samples = self.processed_samples;
+        let origin = self.processed_samples.saturating_sub(seed.len());
+        next.processed_samples = origin;
+        next.session_origin_samples = origin;
+        for frame in seed.chunks_exact(next.chunk_size) {
+            next.process_chunk(frame)?;
+        }
+        next.speech_segments.clear();
         next.buffer = std::mem::take(&mut self.buffer);
+        if !seed.is_empty() {
+            next.draft_after_samples = next.session.get_current_speech().len() + FIRST_DRAFT;
+        }
         *self = next;
         Ok(())
+    }
+
+    pub(crate) fn live_speech_start(&self) -> Option<usize> {
+        self.in_speech.then_some(self.speech_start_sample)
+    }
+
+    pub(crate) fn processed_samples(&self) -> usize {
+        self.processed_samples
     }
 
     /// Improved resampling from input sample rate to 16kHz with anti-aliasing
@@ -489,7 +509,7 @@ mod tests {
         processor.in_speech = true;
         processor.buffer = vec![0.125; 13];
 
-        processor.rotate_live_session().unwrap();
+        processor.rotate_live_session(&[]).unwrap();
 
         assert_eq!(processor.session_origin_samples, LIVE_WINDOW + 480);
         assert_eq!(processor.processed_samples, LIVE_WINDOW + 480);

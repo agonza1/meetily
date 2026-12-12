@@ -19,6 +19,7 @@ const MAX_RESPONSE_BYTES: u32 = 1024 * 1024;
 #[derive(Deserialize)]
 struct WindowTranscript {
     tokens: Vec<String>,
+    #[serde(default)]
     timestamps: Vec<f32>,
 }
 
@@ -50,7 +51,7 @@ impl DecoderProcess {
         Ok(Self { child, input, output })
     }
 
-    async fn request(&mut self, samples: &[f32]) -> Result<TimestampedResult> {
+    async fn request(&mut self, samples: &[f32], require_times: bool) -> Result<TimestampedResult> {
         let bytes: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
         let reply: WindowTranscript = timeout(Duration::from_secs(15), async {
             self.input.write_u32_le(samples.len() as u32).await?;
@@ -61,9 +62,11 @@ impl DecoderProcess {
             self.output.read_exact(&mut reply).await?;
             Ok::<_, anyhow::Error>(serde_json::from_slice(&reply)?)
         }).await.context("Parakeet MLX window timed out")??;
-        ensure!(reply.tokens.len() == reply.timestamps.len(), "Unmatched Parakeet MLX token times");
-        ensure!(reply.timestamps.iter().all(|seconds| seconds.is_finite() && *seconds >= 0.0),
-            "Invalid Parakeet MLX token time");
+        if require_times {
+            ensure!(reply.tokens.len() == reply.timestamps.len(), "Unmatched Parakeet MLX token times");
+            ensure!(reply.timestamps.iter().all(|seconds| seconds.is_finite() && *seconds >= 0.0),
+                "Invalid Parakeet MLX token time");
+        }
         Ok(TimestampedResult {
             text: reply.tokens.concat().trim().to_owned(),
             tokens: reply.tokens,
@@ -84,7 +87,7 @@ impl MlxDecoder {
     pub(crate) async fn start(helper: &Path, model: &Path) -> Result<Self> {
         let mut process = DecoderProcess::spawn(helper, model)?;
         // The reply confirms that the local model can actually load and run on Metal.
-        process.request(&vec![0.0; RATE / 10]).await?;
+        process.request(&vec![0.0; RATE / 10], true).await?;
         Ok(Self {
             helper: helper.to_owned(),
             model: model.to_owned(),
@@ -112,9 +115,9 @@ impl MlxDecoder {
         Ok(())
     }
 
-    async fn request(&mut self, samples: &[f32]) -> Result<TimestampedResult> {
+    async fn request(&mut self, samples: &[f32], require_times: bool) -> Result<TimestampedResult> {
         let process = self.process.as_mut().context("Parakeet MLX decoder is unavailable")?;
-        let result = process.request(samples).await;
+        let result = process.request(samples, require_times).await;
         if result.is_err() {
             if let Some(mut failed) = self.process.take() {
                 // An interrupted request may have desynchronized the pipe.
@@ -125,12 +128,20 @@ impl MlxDecoder {
     }
 
     pub(crate) async fn decode(&mut self, samples: Vec<f32>) -> Result<TimestampedResult> {
+        self.decode_window(samples, true).await
+    }
+
+    pub(crate) async fn decode_live(&mut self, samples: Vec<f32>) -> Result<TimestampedResult> {
+        self.decode_window(samples, false).await
+    }
+
+    async fn decode_window(&mut self, samples: Vec<f32>, require_times: bool) -> Result<TimestampedResult> {
         ensure!((1..=MAX_SAMPLES).contains(&samples.len()), "Invalid Parakeet MLX audio window");
-        match self.request(&samples).await {
+        match self.request(&samples, require_times).await {
             Err(error) if self.restart_available => {
                 log::warn!("Restarting Parakeet MLX after a decoder failure: {error}");
                 self.restart()?;
-                self.request(&samples).await.context("Parakeet MLX retry failed")
+                self.request(&samples, require_times).await.context("Parakeet MLX retry failed")
             }
             result => result,
         }
@@ -141,7 +152,7 @@ impl MlxDecoder {
         // An optional request may break the pipe. Only attempt it if the next
         // required window could still recover, and leave that restart to decode.
         ensure!(self.restart_available, "No recovery available for a shifted MLX window");
-        self.request(&samples).await
+        self.request(&samples, true).await
     }
 
     pub(crate) async fn text(&mut self, samples: Vec<f32>) -> Result<String> {
@@ -179,7 +190,7 @@ $| = 1;
 while (read(STDIN, my $length, 4) == 4) {
   my $bytes = unpack('V', $length) * 4;
   read(STDIN, my $audio, $bytes) == $bytes or exit 1;
-  my $reply = '{"tokens":[],"timestamps":[]}';
+  my $reply = $bytes == 400 ? '{"tokens":["text"],"timestamps":[]}' : '{"tokens":[],"timestamps":[]}';
   print pack('V', length($reply)), $reply;
 }
 "#).unwrap();
@@ -198,6 +209,13 @@ while (read(STDIN, my $length, 4) == 4) {
         decoder.prepare_final_pass().unwrap();
         assert!(decoder.decode(audio).await.is_ok());
         assert!(decoder.is_running());
+
+        decoder.prepare_final_pass().unwrap();
+        let unpaired_times = vec![0.0; 100];
+        assert_eq!(decoder.decode_live(unpaired_times.clone()).await.unwrap().text, "text");
+        assert!(decoder.decode_shifted(unpaired_times).await.is_err());
+        assert!(decoder.restart_available);
+        assert!(decoder.decode(vec![0.0; RATE / 10]).await.is_ok());
 
         decoder.prepare_final_pass().unwrap();
         decoder.process.as_mut().unwrap().child.kill().await.unwrap();

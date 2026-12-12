@@ -75,6 +75,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     id,
     timestamp,
     text,
+    liveCaption,
+    provisionalText,
     speakerText,
     speakerWordStarts,
     confidence,
@@ -87,6 +89,8 @@ const TranscriptSegment = memo(function TranscriptSegment({
     id: string;
     timestamp: number;
     text: string;
+    liveCaption?: boolean;
+    provisionalText?: string;
     speakerText?: TranscriptSegmentData['speakerText'];
     speakerWordStarts?: TranscriptSegmentData['speakerWordStarts'];
     confidence?: number;
@@ -123,7 +127,7 @@ const TranscriptSegment = memo(function TranscriptSegment({
         );
     }
 
-    const displayText = onEdit ? text : cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
+    const displayText = onEdit || liveCaption ? text : cleanStopWords(text) || (text.trim() === '' ? '[Silence]' : text);
 
     return (
         <div id={`segment-${id}`} className="mb-3">
@@ -137,7 +141,10 @@ const TranscriptSegment = memo(function TranscriptSegment({
                     ) : speakerText?.length ? (
                         <SpeakerPassages groups={speakerText} transcriptId={id} assignment={speakerAssignment} />
                     ) : (
-                        <p className="text-base text-gray-800 leading-relaxed">{displayText}</p>
+                        <p className="text-base text-gray-800 leading-relaxed">
+                            {displayText}{displayText && provisionalText && ' '}
+                            {provisionalText && <span className="text-gray-600">{provisionalText}</span>}
+                        </p>
                     )}
                 </div>
                 {editControl}
@@ -331,7 +338,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                     <TranscriptSegment
                                         id={segment.id}
                                         timestamp={segment.timestamp}
-                                        text={savedMeetingLayout ? segment.text : getDisplayText(segment)}
+                                        text={savedMeetingLayout || segment.liveCaption ? segment.text : getDisplayText(segment)}
+                                        liveCaption={segment.liveCaption}
+                                        provisionalText={segment.provisionalText}
                                         speakerText={segment.speakerText}
                                         speakerWordStarts={segment.speakerWordStarts}
                                         speakerAssignment={speakerAssignment}
@@ -392,7 +401,9 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                     <TranscriptSegment
                                         id={segment.id}
                                         timestamp={segment.timestamp}
-                                        text={savedMeetingLayout ? segment.text : getDisplayText(segment)}
+                                        text={savedMeetingLayout || segment.liveCaption ? segment.text : getDisplayText(segment)}
+                                        liveCaption={segment.liveCaption}
+                                        provisionalText={segment.provisionalText}
                                         speakerText={segment.speakerText}
                                         speakerWordStarts={segment.speakerWordStarts}
                                         speakerAssignment={speakerAssignment}

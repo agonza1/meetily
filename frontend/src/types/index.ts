@@ -23,6 +23,7 @@ export interface Transcript {
   sequence_id?: number;
   chunk_start_time?: number; // Legacy field
   is_partial?: boolean;
+  caption_continues?: boolean;
   confidence?: number;
   // NEW: Recording-relative timestamps for playback sync
   audio_start_time?: number; // Seconds from recording start (e.g., 125.3)
@@ -39,6 +40,7 @@ export interface TranscriptUpdate {
   sequence_id: number;
   chunk_start_time: number; // Legacy field
   is_partial: boolean;
+  caption_continues?: boolean;
   confidence: number;
   // NEW: Recording-relative timestamps for playback sync
   audio_start_time: number; // Seconds from recording start
@@ -150,6 +152,8 @@ export interface PaginatedTranscriptsResponse {
 
 // Transcript segment data for virtualized display
 export interface TranscriptSegmentData {
+  liveCaption?: boolean;
+  provisionalText?: string;
   id: string;
   timestamp: number; // audio_start_time in seconds
   endTime?: number; // audio_end_time in seconds

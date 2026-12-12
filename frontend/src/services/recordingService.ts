@@ -7,6 +7,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import type { Transcript } from '@/types';
 
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 export type AutomaticCallOwner = [family: number, recordingId: string];
@@ -21,10 +22,14 @@ export interface RecordingState {
   microphone_available?: boolean;
   system_available?: boolean;
   audio_warning?: string | null;
+  refines_captions?: boolean;
+  caption_epoch?: number;
+  captions_delayed?: boolean;
   native_call_stop_completed?: boolean;
 }
 
 interface RecordingStartedPayload {
+  refines_captions?: boolean;
   automatic_call_id?: string | null;
   recovery?: { title: string | null; folder_path: string | null } | null;
 }
@@ -35,6 +40,8 @@ export interface RecordingStoppedPayload {
   meeting_name?: string | null;
   saved_natively?: boolean;
   automatic_call_id?: string | null;
+  final_transcript?: Transcript[] | null;
+  caption_refinement?: 'saved' | 'empty' | 'failed' | 'unavailable' | null;
 }
 
 // Bound the start invoke: > ~40s Bluetooth mic cold-start and ~90s worst-case
