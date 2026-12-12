@@ -9,7 +9,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use super::devices::AudioDevice;
 
-use super::recording_state::{RecordingState, AudioChunk};
+use super::recording_state::RecordingState;
+#[cfg(all(test, target_os = "linux"))]
+use super::recording_state::AudioChunk;
 use super::pipeline::AudioPipelineManager;
 use super::stream::AudioStreamManager;
 use super::recording_saver::RecordingSaver;
@@ -239,7 +241,7 @@ impl RecordingManager {
         // Set up transcription channel
         self.buffered_mlx = buffered_mlx;
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel();
-        let (recording_sender, recording_receiver) = mpsc::unbounded_channel::<AudioChunk>();
+        let (recording_sender, recording_receiver) = mpsc::unbounded_channel();
 
         // Start recording state first
         self.state.start_recording()?;
@@ -271,7 +273,7 @@ impl RecordingManager {
             buffered_mlx,
             0, // Ignored - using dynamic sizing internally
             48000, // 48kHz sample rate
-            Some(recording_sender), // CRITICAL: Pass recording sender to receive pre-mixed audio
+            auto_save.then_some(recording_sender),
             mic_name,
             mic_kind,
             sys_name,

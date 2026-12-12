@@ -1,4 +1,5 @@
-use super::{assets, timeline::{Attribution, Timeline}, worker, SpeakerKind, SpeakerText, Turn, WordTime};
+use super::{assets, timeline::{Attribution, SourceSpan, Timeline}, worker, SpeakerKind, SpeakerText, Turn, WordTime};
+use super::super::source_tracks;
 use crate::{api::api::MeetingTranscript, state::AppState};
 use anyhow::{anyhow, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -119,6 +120,18 @@ struct Analysis {
     stream: Option<SpeechStream>,
     #[serde(default)]
     clock: Option<AudioClock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<(AudioIdentity, Vec<SourceSpan>)>,
+}
+
+impl Analysis {
+    fn attachment_timeline(&self, folder: Option<&str>) -> Timeline {
+        let spans = self.source.as_ref().filter(|(identity, _)| {
+            folder.and_then(|dir| identify_file(&Path::new(dir).join(source_tracks::FILE_NAME)).ok())
+                .as_ref() == Some(identity)
+        }).map_or_else(Vec::new, |(_, spans)| spans.clone());
+        Timeline::from_turns(self.turns.clone()).with_source_spans(spans)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,6 +568,15 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
         publish(app, id, "analyzing", elapsed.as_secs(), None, None);
     }).await.map_err(worker_error)?;
     ensure!(!timeline.turns().is_empty(), "No speakers were detected. Existing labels were kept.");
+    let source_path = audio.with_file_name(source_tracks::FILE_NAME);
+    let source_cancel = cancel.clone();
+    let source = if audio.file_name().is_some_and(|name| name == "audio.mp4") {
+        tokio::task::spawn_blocking(move || {
+            let identity = identify_file(&source_path).ok()?;
+            let activity = source_tracks::activity(&source_path, duration, || source_cancel.is_cancelled())?;
+            (identify_file(&source_path).ok()? == identity).then_some((identity, activity))
+        }).await.ok().flatten()
+    } else { None };
     ensure!(!cancel.is_cancelled(), "Speaker analysis cancelled");
 
     // Obtain the write lock before reading names. A rename that completed while
@@ -564,6 +586,10 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
         .bind(id).fetch_one(&mut *tx).await?;
     ensure!(current_folder == folder && current_clock == clock && audio_path(current_folder.as_deref()).and_then(|p| identify_file(&p)).ok().as_ref() == Some(&identity), "Saved audio changed. Reopen the meeting and retry.");
     let mut analysis = stabilize(identity, timeline.turns(), read_analysis(prev.as_deref()));
+    if let Some((identity, activity)) = source {
+        let spans = Timeline::from_turns(analysis.turns.clone()).source_spans(&activity);
+        if !spans.is_empty() { analysis.source = Some((identity, spans)); }
+    }
     analysis.stream = Some(stream);
     analysis.clock = Some(AudioClock::new(clock.as_deref(), legacy));
     sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES (?, ?) ON CONFLICT(meeting_id) DO UPDATE SET analysis = excluded.analysis")
@@ -636,7 +662,7 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
         });
         turns.push(Turn { speaker: id.clone(), ..t.clone() });
     }
-    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None, clock: None }
+    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None, clock: None, source: None }
 }
 
 fn speaker_name(name: &str) -> Result<&str> {
@@ -705,7 +731,7 @@ async fn assign(
     let bounds = start.zip(end);
     let times = read_word_times(word_times.as_deref());
     let words = times.as_ref().and_then(|times| times.for_text(&text));
-    let timeline = Timeline::from_turns(analysis.turns.clone());
+    let timeline = analysis.attachment_timeline(folder.as_deref());
     let automatic = |names: &BTreeMap<String, String>| annotate(&timeline, names, &text, verified.then_some(bounds).flatten(), words);
     let mut groups = automatic(&names);
     label_passages(&mut groups, &text, &names, analysis.passage_assignments.get(transcript_id));
@@ -860,7 +886,7 @@ pub(crate) async fn decorate(pool: &SqlitePool, id: &str, rows: &mut [MeetingTra
     let legacy = clock.is_none() && legacy_batch(folder.as_deref());
     let aligned = aligned(&analysis, clock.as_deref(), legacy);
     let allow_suggestion = supports_speaker_suggestions(&analysis, clock.as_deref(), legacy);
-    let timeline = Timeline::from_turns(analysis.turns);
+    let timeline = analysis.attachment_timeline(folder.as_deref());
     let times: BTreeMap<String, String> = if aligned {
         let ids = serde_json::to_string(&rows.iter().map(|row| &row.id).collect::<Vec<_>>())?;
         sqlx::query_as("SELECT id, speaker_word_times FROM transcripts WHERE meeting_id = ? AND speaker_word_times IS NOT NULL AND id IN (SELECT value FROM json_each(?))")
@@ -986,8 +1012,9 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
             for (i, word) in words.iter().enumerate() {
                 let at = word.sample as f64 / 16000.0;
                 let word_end = words.get(i + 1).map_or(text.len(), |w| w.byte);
-                // Start-only clocks are uncertain around a turn; this is a probe, not a word end.
-                let attr = timeline.attribute((at - 0.04).max(0.0), (at + 0.08).min(end));
+                // The next onset bounds this word, but a long pause is not word evidence.
+                let until = words.get(i + 1).map_or(end, |next| next.sample as f64 / 16000.0);
+                let attr = timeline.word(at, until.min(at + 0.4));
                 let part = &text[word.byte..word_end];
                 if let Some(last) = groups.last_mut().filter(|_| previous == Some(attr)) { last.text.push_str(part); }
                 else { groups.push(group(attr, part)); }
@@ -1716,6 +1743,23 @@ mod tests {
         assert_eq!(groups[0].label, "Overlap");
         assert_eq!(groups[0].text, edited);
         assert_eq!(annotate(&timeline, &names, edited, None, None)[0].label, "Unknown");
+    }
+
+    #[test]
+    fn a_twenty_millisecond_opening_blip_does_not_split_a_sentence() {
+        let timeline = Timeline::from_rttm(concat!(
+            "SPEAKER meeting 1 31.98 0.020 <NA> <NA> speaker-3 <NA> <NA>\n",
+            "SPEAKER meeting 1 32.00 0.800 <NA> <NA> speaker-4 <NA> <NA>\n",
+        ), "meeting").unwrap();
+        let text = "A small example.";
+        let words = [WordTime { byte: 0, sample: 511_680 }, WordTime { byte: 1, sample: 514_400 },
+            WordTime { byte: 7, sample: 518_400 }];
+        let names = BTreeMap::from([("speaker-4".into(), "Named speaker".into())]);
+        let groups = annotate(&timeline, &names, text, Some((31.9, 32.75)), Some(&words));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].speaker_id.as_deref(), Some("speaker-4"));
+        assert_eq!(groups[0].label, "Named speaker");
+        assert_eq!(groups[0].text, text);
     }
 
     #[test]
