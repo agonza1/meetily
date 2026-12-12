@@ -1,0 +1,15 @@
+[package]
+name = "saved-mlx-module-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+anyhow = "1"
+log = "0.4"
+
+[lib]
+path = "harness.rs"
+doctest = false
