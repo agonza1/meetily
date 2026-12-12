@@ -240,6 +240,7 @@ impl RecordingManager {
 
         // Set up transcription channel
         self.buffered_mlx = buffered_mlx;
+        self.state.refines_captions.store(buffered_mlx && auto_save, std::sync::atomic::Ordering::Relaxed);
         let (transcription_sender, transcription_receiver) = mpsc::unbounded_channel();
         let (recording_sender, recording_receiver) = mpsc::unbounded_channel();
 
