@@ -134,13 +134,17 @@ impl IncrementalAudioSaver {
         let checkpoint_path = self.checkpoints_dir
             .join(format!("audio_chunk_{:03}.mp4", self.checkpoint_count));
 
-        // Encode and save checkpoint
+        // Encode to a new file so a retry never gets an FFmpeg overwrite prompt
+        // or exposes an incomplete checkpoint to recovery.
+        let stage = tempfile::tempdir_in(&self.checkpoints_dir)?;
+        let staged_checkpoint = stage.path().join("audio.mp4");
         encode_single_audio(
             bytemuck::cast_slice(&audio_data),
             self.sample_rate,
             1,  // mono
-            &checkpoint_path
+            &staged_checkpoint,
         )?;
+        std::fs::rename(staged_checkpoint, checkpoint_path)?;
 
         let duration_seconds = audio_data.len() as f32 / self.sample_rate as f32;
         self.checkpoint_count += 1;
