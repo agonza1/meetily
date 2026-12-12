@@ -1340,7 +1340,7 @@ impl AudioPipeline {
         #[cfg(target_os = "linux")]
         self.mix_ready(true, draining).await;
         #[cfg(not(target_os = "linux"))]
-        if self.buffered_mlx {
+        if self.buffered_mlx || (cfg!(target_os = "macos") && draining) {
             self.mix_ready(true, draining).await;
         }
         match self.vad_processor.flush() {
@@ -1552,6 +1552,45 @@ mod tests {
         let (mic, system) = ring.extract_window(false).unwrap();
         assert_eq!(mic, vec![0.0; 28_800]);
         assert_eq!(system, vec![0.5; 28_800]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stop_flushes_mac_headroom_without_mlx_or_system_audio() {
+        use super::*;
+        use crate::audio::device_detection::InputDeviceKind;
+
+        let (audio_sender, receiver) = mpsc::unbounded_channel();
+        let (transcription_sender, _transcription_receiver) = mpsc::unbounded_channel();
+        let (recording_sender, mut recording_receiver) = mpsc::unbounded_channel();
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let mut pipeline = AudioPipeline::new(
+            receiver, transcription_sender, false, state.clone(), 0, 48_000,
+            "Synthetic mic".into(), InputDeviceKind::Wired,
+            "Unavailable system audio".into(), InputDeviceKind::Unknown,
+        ).unwrap();
+        pipeline.recording_sender = Some(recording_sender);
+
+        // One window and 4,799 samples are still just below the pairing threshold.
+        for (chunk_id, frames) in [(0, 28_800), (1, 4_799), (u64::MAX, 0)] {
+            audio_sender.send(AudioChunk {
+                data: vec![0.25; frames], sample_rate: 48_000,
+                timestamp: 0.0, chunk_id, device_type: DeviceType::Microphone,
+            }).unwrap();
+        }
+        state.stop_recording();
+        drop(audio_sender);
+        pipeline.run().await.unwrap();
+
+        let mut saved_frames = 0;
+        while let Ok(window) = recording_receiver.try_recv() {
+            let (mic, system) = window.sources.unwrap();
+            assert_eq!(mic, vec![0.25; window.mixed.len()]);
+            assert_eq!(system, vec![0.0; window.mixed.len()]);
+            saved_frames += window.mixed.len();
+        }
+        assert_eq!(saved_frames, 33_599);
     }
 
     #[tokio::test]
