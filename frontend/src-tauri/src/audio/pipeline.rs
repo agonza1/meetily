@@ -1284,7 +1284,8 @@ impl AudioPipeline {
             }
             self.caption_overlap = None;
             self.caption_epoch = epoch;
-            self.caption_delay = Delay::default();
+            // A decoding seam does not discard the outstanding committed speech.
+            // The delay clears when that backlog drains or capture becomes unhealthy.
         }
         let decoded = self.state.caption_decoded.load(Ordering::Relaxed);
         let live_start = self.vad_processor.live_speech_start();
@@ -1515,6 +1516,59 @@ impl AudioPipelineManager {
 #[cfg(test)]
 mod tests {
     use super::{PipelineLogStats, VadOperation};
+
+    #[tokio::test]
+    async fn caption_delay_survives_repeated_overflow_seams_until_the_decoder_catches_up() {
+        use std::time::{Duration, Instant};
+
+        use super::*;
+        use crate::audio::device_detection::InputDeviceKind;
+
+        let (_audio_sender, receiver) = mpsc::unbounded_channel();
+        let (transcription_sender, mut transcription_receiver) = mpsc::unbounded_channel();
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let mut pipeline = AudioPipeline::new(
+            receiver, transcription_sender, true, state.clone(), 1_000, 16_000,
+            "Synthetic mic".into(), InputDeviceKind::Wired,
+            "Synthetic system audio".into(), InputDeviceKind::Wired,
+        ).unwrap();
+        let Some(TranscriptionChunk::Live(consumer)) = transcription_receiver.recv().await else {
+            panic!("expected buffered caption worker");
+        };
+
+        let empty_window = || Window { samples: vec![], core: 0, origin: 0, epoch: 0, draft: false };
+        assert!(pipeline.captions.as_ref().unwrap().send(empty_window()));
+        assert!(consumer.0.next().await.is_some()); // Decoder is stalled on this window.
+        while pipeline.captions.as_ref().unwrap().send(empty_window()) {}
+        let rate = live_caption::RATE;
+        pipeline.vad_processor.process_audio(&vec![0.0; 7 * rate]).unwrap();
+        for device_type in [DeviceType::Microphone, DeviceType::System] {
+            state.observe_capture_level(&AudioChunk {
+                data: vec![0.01; 128], sample_rate: 16_000, timestamp: 7.0, chunk_id: 0, device_type,
+            });
+        }
+        let now = Instant::now();
+        assert!(!pipeline.caption_delay.update(now - Duration::from_secs(3), Some(7 * rate), true, true));
+        assert!(pipeline.caption_delay.update(now, Some(7 * rate), true, true));
+
+        for _ in 0..3 {
+            let previous_epoch = pipeline.caption_epoch;
+            pipeline.send_speech_segment(super::super::vad::SpeechSegment {
+                samples: vec![0.01; 1_600], start_timestamp_ms: 7_000.0, end_timestamp_ms: 7_100.0,
+                confidence: 0.9,
+            }, false, false).await;
+            pipeline.refresh_caption_state().await;
+            assert_eq!(pipeline.caption_epoch, previous_epoch + 1);
+            assert!(!state.captions_delayed.load(Ordering::Relaxed)); // Still hidden between phrases.
+            assert!(pipeline.caption_delay.update(Instant::now(), Some(7 * rate), true, true));
+        }
+
+        drop(pipeline.captions.take());
+        while consumer.0.next().await.is_some() {}
+        pipeline.refresh_caption_state().await;
+        assert!(!pipeline.caption_delay.update(Instant::now(), Some(7 * rate), true, true));
+    }
 
     #[test]
     fn logging_pipeline_diagnostics_aggregate_and_reset() {
