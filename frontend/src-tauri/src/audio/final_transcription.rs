@@ -13,7 +13,10 @@ use crate::parakeet_engine::TimestampedResult;
 const RATE: usize = 16_000;
 const CORE: usize = 24 * RATE;
 const HALF_RETRY: usize = 15 * RATE;
+const LONG_LOOKBACK: usize = 18 * RATE;
 const MATCH_SLOP: usize = RATE * 2 / 5;
+const STRONG_EVIDENCE: usize = 4;
+const MIN_ADDITIONAL_WORDS: usize = 8;
 
 use super::diarization::WordTime;
 
@@ -83,6 +86,7 @@ fn transcribe_pcm(
     let mut retries = 0;
     let mut recovered = 0;
     let mut retry_credit = 2;
+    let mut alternate_credit = 1;
     let mut retry_available = true;
     loop {
         let origin = core_start.saturating_sub(edge);
@@ -112,19 +116,29 @@ fn transcribe_pcm(
             let overlap_end = core_start + edge; // The previous window was full.
             let (left, right, evidence) =
                 stitch(&pending, &current, origin, core_start, overlap_end);
-            // Allow an initial burst of two, then earn one extra request per eight joins.
+            // Protect the last centered request and all alternate requests from minor disagreements.
             if (core_start / CORE) % 8 == 0 {
                 retry_credit = (retry_credit + 1).min(2);
+                alternate_credit = 1;
             }
             let mut cut = (left, right);
             let mut insert = Vec::new();
-            if retry_available && retry_credit > 0 && !evidence.is_empty() {
-                let retry_origin = core_start - HALF_RETRY;
-                let retry_end = audio_end.min(core_start + HALF_RETRY);
+            let strong = evidence.len() >= STRONG_EVIDENCE;
+            for (lookback, credit, reserved) in [
+                (HALF_RETRY, &mut retry_credit, usize::from(!strong)),
+                (LONG_LOOKBACK, &mut alternate_credit, usize::from(!strong)),
+            ] {
+                if !retry_available || evidence.is_empty() || *credit <= reserved {
+                    continue;
+                }
+                let retry_origin = core_start - lookback;
+                let retry_end = audio_end.min(core_start + 2 * HALF_RETRY - lookback);
                 let lo = core_start.min(evidence[0].sample);
                 let hi = core_start.max(evidence[evidence.len() - 1].sample);
-                let left_candidates = &pending
-                    [pending.partition_point(|w| w.sample < retry_origin + MATCH_SLOP)..left];
+                let left_start = pending
+                    .partition_point(|w| w.sample < retry_origin + MATCH_SLOP)
+                    .min(left);
+                let left_candidates = &pending[left_start..left];
                 let right_end = current
                     .partition_point(|w| w.sample < retry_end.saturating_sub(MATCH_SLOP))
                     .max(right);
@@ -143,8 +157,9 @@ fn transcribe_pcm(
                         == 2
                 {
                     retries += 1;
-                    retry_credit -= 1;
-                    let mut shifted = retry_prefix.clone();
+                    *credit -= 1;
+                    let mut shifted = Vec::with_capacity(retry_end - retry_origin);
+                    shifted.extend_from_slice(&retry_prefix[LONG_LOOKBACK - lookback..]);
                     shifted.extend_from_slice(&samples[..retry_end - origin]);
                     match decode(shifted, SavedWindow::Shifted)
                         .and_then(|r| window_words(r, retry_origin, retry_end))
@@ -158,10 +173,10 @@ fn transcribe_pcm(
                                 lo,
                                 hi,
                             ) {
-                                cut =
-                                    (left - left_candidates.len() + keep_left, right + skip_right);
+                                cut = (left_start + keep_left, right + skip_right);
                                 insert = words[interior].to_vec();
                                 recovered += 1;
+                                break;
                             }
                         }
                         // Do not keep probing a failing decoder. Primary failures still propagate.
@@ -183,7 +198,8 @@ fn transcribe_pcm(
         }
         let next = core_start + CORE;
         retry_prefix.clear();
-        retry_prefix.extend_from_slice(&samples[next - HALF_RETRY - origin..next - edge - origin]);
+        retry_prefix
+            .extend_from_slice(&samples[next - LONG_LOOKBACK - origin..next - edge - origin]);
         samples.drain(..samples.len() - edge * 2);
         core_start = next;
     }
@@ -384,29 +400,65 @@ fn anchored_retry(
     {
         return None;
     }
-    // The shifted result must corroborate discarded speech and retain the already
-    // supported sequence. Keep the original anchor text and its timings.
+    let retained: Vec<_> = left[l..].iter().chain(&right[..r]).collect();
+    let anchors = left[l - 2..l].iter().chain(&right[r..r + 2]);
+    let extra = interior.len() - retained.len();
+    // The exception applies only to a word with no ordinary match anywhere in
+    // the interior, not to reordered or ambiguously repeated speech.
+    let missing = retained
+        .iter()
+        .position(|old| !nearby(interior, old.sample).any(|j| matches(old, &interior[j])));
+    if missing.is_some() && (evidence.len() < STRONG_EVIDENCE || extra < MIN_ADDITIONAL_WORDS) {
+        return None;
+    }
+
     let mut cursor = 0;
-    let mut corroborated = false;
-    let original = left[l - 2..].iter().chain(&right[..r + 2]);
-    let mut check_extra = |extra: &[Word]| {
-        for word in extra {
-            // A shifted window can repeat an anchor or a word already kept.
-            // Do not add another nearby copy without a distinct alignment.
-            if original.clone().any(|old| matches(old, word)) {
+    let mut evidence_cursor = 0;
+    let mut corroborated = 0;
+    let mut check_extra = |words: &[Word], substitute: Option<&Word>| {
+        let mut covered = substitute.is_none();
+        for word in words {
+            // Do not introduce another nearby copy of an original word or anchor.
+            if anchors
+                .clone()
+                .chain(retained.iter().copied())
+                .any(|old| matches(old, word))
+            {
                 return None;
             }
-            corroborated |= evidence.iter().any(|old| matches(old, word));
+            if let Some(old) = substitute {
+                covered |= !word.key.is_empty()
+                    && old.key != word.key
+                    && old.sample.abs_diff(word.sample) <= RATE;
+            }
+            // Count one-to-one: two sightings of the same retry word are not two votes.
+            if let Some(i) = evidence[evidence_cursor..]
+                .iter()
+                .position(|old| matches(old, word))
+            {
+                corroborated += 1;
+                evidence_cursor += i + 1;
+            }
         }
-        Some(())
+        covered.then_some(())
     };
-    for word in left[l..].iter().chain(&right[..r]) {
+    let mut substitute = None;
+    for (i, &word) in retained.iter().enumerate() {
+        if missing == Some(i) {
+            substitute = Some(word);
+            continue;
+        }
         let advance = interior[cursor..].iter().position(|w| matches(word, w))?;
-        check_extra(&interior[cursor..cursor + advance])?;
+        check_extra(&interior[cursor..cursor + advance], substitute.take())?;
         cursor += advance + 1;
     }
-    check_extra(&interior[cursor..])?;
-    corroborated.then_some((l, r, a..b))
+    check_extra(&interior[cursor..], substitute)?;
+    let required = if missing.is_some() {
+        STRONG_EVIDENCE
+    } else {
+        1
+    };
+    (corroborated >= required).then_some((l, r, a..b))
 }
 
 pub(super) fn owned_text(
@@ -658,6 +710,88 @@ mod tests {
     }
 
     #[test]
+    fn left_shift_recovers_a_corroborated_passage_with_one_timing_covered_substitution() {
+        for variant in 0..7 {
+            let mut shifts = 0;
+            let (output, attempts, accepted) = run(41 * RATE, |kind, start, len| {
+                Ok(match kind {
+                    SavedWindow::Core if start == 0 => reply(&[
+                        ("opening", 13.0),
+                        ("anchor", if variant == 6 { 13.1 } else { 14.0 }),
+                        ("retained", 16.0),
+                        ("legacy", 19.0),
+                    ]),
+                    SavedWindow::Core => reply(&[
+                        ("seen", 0.4),
+                        ("in", 0.9),
+                        ("the", 1.4),
+                        ("lookback", 2.4),
+                        ("closing", 4.0),
+                        ("anchor", 5.0),
+                    ]),
+                    SavedWindow::Shifted => {
+                        shifts += 1;
+                        assert_eq!(len, 30 * RATE);
+                        if shifts == 1 {
+                            assert_eq!(start, 9 * RATE);
+                            reply(&[])
+                        } else {
+                            assert_eq!(start, 6 * RATE);
+                            let mut words = vec![
+                                ("opening", 7.0),
+                                ("anchor", 8.0),
+                                ("retained", 10.0),
+                                ("here", 11.0),
+                                ("we", 11.4),
+                                ("go", 11.6),
+                                ("go", 11.9),
+                                ("recovered", 13.76),
+                                ("words", 14.9),
+                                ("seen", 15.4),
+                                ("in", 15.9),
+                                ("the", 16.4),
+                                ("lookback", 17.4),
+                                ("closing", 19.0),
+                                ("anchor", 20.0),
+                            ];
+                            match variant {
+                                1 => words[7].1 = 14.1, // no candidate within one second
+                                2 => words[9].0 = "not-corroborated",
+                                3 => words[2].0 = "second-substitution",
+                                4 => words.insert(3, ("retained", 10.2)),
+                                5 => {
+                                    words.drain(3..6);
+                                } // insufficient net gain
+                                6 => {
+                                    words[1].1 = 7.1;
+                                    words.splice(
+                                        2..2,
+                                        [("opening", 7.2), ("anchor", 7.3), ("gap", 9.0)],
+                                    );
+                                }
+                                _ => {}
+                            }
+                            reply(&words)
+                        }
+                    }
+                })
+            })
+            .unwrap();
+            assert_eq!(attempts, 2, "variant {variant}");
+            if variant == 0 {
+                assert_eq!(accepted, 1);
+                assert_eq!(text(&output), "opening anchor retained here we go go recovered words seen in the lookback closing anchor");
+            } else {
+                assert_eq!(accepted, 0, "variant {variant}");
+                assert_eq!(
+                    text(&output),
+                    "opening anchor retained legacy closing anchor"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bounds_retries_on_a_long_recording_and_never_retries_the_start() {
         let mut primary = 0;
         let (_, attempted, accepted) = run(32 * CORE, |kind, start, len| match kind {
@@ -684,7 +818,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(primary, 32);
-        assert_eq!((attempted, accepted), (2 + 31 / 8, 0));
+        assert_eq!((attempted, accepted), (1 + 31 / 8, 0));
     }
 
     #[test]
