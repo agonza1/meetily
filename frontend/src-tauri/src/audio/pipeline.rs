@@ -27,9 +27,34 @@ use super::vad::{ContinuousVadProcessor};
 /// during continuous speech is tracked separately in #756.
 const VAD_REDEMPTION_TIME_MS: u32 = 500;
 
+pub(super) struct RecordingWindow {
+    pub mixed: Vec<f32>,
+    pub sources: Option<(Vec<f32>, Vec<f32>)>,
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod linux_mixing_tests {
     use super::*;
+
+    #[test]
+    fn five_millisecond_gap_and_overlap_keep_exact_source_positions() {
+        for boundary in [48_000 - 240, 48_000 + 240] {
+            let mut ring = AudioMixerRingBuffer::new(48_000);
+            ring.add_samples_at(DeviceType::System, vec![0.5; 4_800], boundary as u64);
+            ring.add_samples_at(DeviceType::Microphone, vec![0.25; 48_000], 0);
+            let (mut mic, mut system) = (Vec::new(), Vec::new());
+            while let Some((m, s)) = ring.extract_aligned(true) {
+                mic.extend(m);
+                system.extend(s);
+            }
+            assert_eq!(mic.len(), boundary + 4_800);
+            assert_eq!(system.len(), mic.len());
+            assert!(mic[..48_000].iter().all(|s| *s == 0.25));
+            assert!(mic[48_000..].iter().all(|s| *s == 0.0));
+            assert!(system[..boundary].iter().all(|s| *s == 0.0));
+            assert!(system[boundary..].iter().all(|s| *s == 0.5));
+        }
+    }
 
     #[test]
     fn unequal_delivery_boundaries_do_not_expand_the_timeline() {
@@ -164,6 +189,8 @@ struct AudioMixerRingBuffer {
     #[cfg(target_os = "linux")]
     system_buffer: VecDeque<PositionedAudio>,
     window_size_samples: usize,
+    #[cfg(target_os = "macos")]
+    mix_headroom_samples: usize,
     max_buffer_size: usize,
     mic_dropped_samples: u64,
     system_dropped_samples: u64,
@@ -210,6 +237,8 @@ impl AudioMixerRingBuffer {
             #[cfg(target_os = "linux")]
             system_buffer: VecDeque::new(),
             window_size_samples,
+            #[cfg(target_os = "macos")]
+            mix_headroom_samples: sample_rate as usize / 10,
             max_buffer_size,
             mic_dropped_samples: 0,
             system_dropped_samples: 0,
@@ -311,7 +340,17 @@ impl AudioMixerRingBuffer {
         dropped
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn can_mix(&self) -> bool {
+        let mic = self.mic_buffer.len();
+        let system = self.system_buffer.len();
+        // Normal callback skew needs time to settle. If a source is missing,
+        // the leading source can still advance after 100 ms of extra audio.
+        mic.min(system) >= self.window_size_samples
+            || mic.max(system) >= self.window_size_samples + self.mix_headroom_samples
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn can_mix(&self) -> bool {
         self.mic_buffer.len() >= self.window_size_samples ||
         self.system_buffer.len() >= self.window_size_samples
@@ -628,7 +667,7 @@ impl AudioCapture {
 
     fn process_audio_data_with_timestamp(&self, data: &[f32], timestamp: Option<f64>) {
         // Check if still recording
-        if !self.state.is_recording() || (cfg!(target_os = "linux") && self.state.is_paused()) {
+        if !self.state.is_recording() || (cfg!(any(target_os = "linux", target_os = "macos")) && self.state.is_paused()) {
             return;
         }
 
@@ -999,8 +1038,7 @@ pub struct AudioPipeline {
     // PROFESSIONAL AUDIO MIXING: Ring buffer + RMS-based mixer
     ring_buffer: AudioMixerRingBuffer,
     mixer: ProfessionalAudioMixer,
-    // Recording sender for pre-mixed audio
-    recording_sender_for_mixed: Option<mpsc::UnboundedSender<AudioChunk>>,
+    recording_sender: Option<mpsc::UnboundedSender<RecordingWindow>>,
 }
 
 impl AudioPipeline {
@@ -1092,7 +1130,7 @@ impl AudioPipeline {
             // Initialize professional audio mixing
             ring_buffer,
             mixer,
-            recording_sender_for_mixed: None,  // Will be set by manager
+            recording_sender: None,
         })
     }
 
@@ -1135,7 +1173,7 @@ impl AudioPipeline {
                     #[cfg(not(target_os = "linux"))]
                     self.ring_buffer.add_samples(chunk.device_type, chunk.data);
                     let draining = !self.state.is_recording();
-                    self.mix_ready(false, chunk.timestamp, draining).await;
+                    self.mix_ready(false, draining).await;
 
                 }
                 Ok(None) => break,
@@ -1149,16 +1187,14 @@ impl AudioPipeline {
         Ok(())
     }
 
-    async fn mix_ready(&mut self, flush: bool, timestamp: f64, draining: bool) {
+    async fn mix_ready(&mut self, flush: bool, draining: bool) {
         loop {
             #[cfg(target_os = "linux")]
             let window = self.ring_buffer.extract_aligned(flush);
             #[cfg(not(target_os = "linux"))]
             let window = self.ring_buffer.extract_window(flush);
             let Some((mic, system)) = window else { break; };
-            #[cfg(target_os = "linux")]
-            let timestamp = { let _ = timestamp; (self.ring_buffer.position.unwrap() - mic.len() as u64) as f64 / self.sample_rate as f64 };
-            self.emit_mixed_window(&mic, &system, timestamp, draining).await;
+            self.emit_mixed_window(mic, system, draining).await;
         }
     }
 
@@ -1263,9 +1299,7 @@ impl AudioPipeline {
         self.state.captions_delayed.store(delayed, Ordering::Relaxed);
     }
 
-    async fn emit_mixed_window(
-        &mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64, draining: bool,
-    ) {
+    async fn emit_mixed_window(&mut self, mic_window: Vec<f32>, sys_window: Vec<f32>, draining: bool) {
         // Simple mixing without aggressive ducking
         let mixed_clean = self.mixer.mix_window(&mic_window, &sys_window);
 
@@ -1295,25 +1329,19 @@ impl AudioPipeline {
             Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
         }
 
-        // STEP 4: Send mixed audio for recording (WAV file)
-        if let Some(ref sender) = self.recording_sender_for_mixed {
-            let recording_chunk = AudioChunk {
-                data: mixed_with_gain.clone(),
-                sample_rate: self.sample_rate,
-                timestamp,
-                chunk_id: self.chunk_id_counter,
-                device_type: DeviceType::Microphone,  // Mixed audio
-            };
-            let _ = sender.send(recording_chunk);
+        if let Some(ref sender) = self.recording_sender {
+            let sources = cfg!(any(target_os = "linux", target_os = "macos"))
+                .then_some((mic_window, sys_window));
+            let _ = sender.send(RecordingWindow { mixed: mixed_with_gain, sources });
         }
     }
 
     async fn flush_remaining_audio(&mut self, draining: bool) {
         #[cfg(target_os = "linux")]
-        self.mix_ready(true, 0.0, draining).await;
+        self.mix_ready(true, draining).await;
         #[cfg(not(target_os = "linux"))]
-        if self.buffered_mlx {
-            self.mix_ready(true, self.state.get_active_recording_duration().unwrap_or_default(), draining).await;
+        if self.buffered_mlx || (cfg!(target_os = "macos") && draining) {
+            self.mix_ready(true, draining).await;
         }
         match self.vad_processor.flush() {
             Ok(speech_segments) => {
@@ -1366,14 +1394,14 @@ impl AudioPipelineManager {
     }
 
     /// Start the audio pipeline with device information for adaptive buffering
-    pub fn start(
+    pub(super) fn start(
         &mut self,
         state: Arc<RecordingState>,
         transcription_sender: mpsc::UnboundedSender<TranscriptionChunk>,
         buffered_mlx: bool,
         target_chunk_duration_ms: u32,
         sample_rate: u32,
-        recording_sender: Option<mpsc::UnboundedSender<AudioChunk>>,
+        recording_sender: Option<mpsc::UnboundedSender<RecordingWindow>>,
         mic_device_name: String,
         mic_device_kind: super::device_detection::InputDeviceKind,
         system_device_name: String,
@@ -1403,9 +1431,7 @@ impl AudioPipelineManager {
         )?;
         state.set_audio_sender(audio_sender.clone());
 
-        // CRITICAL FIX: Connect recording sender to receive pre-mixed audio
-        // This ensures both mic AND system audio are captured in recordings
-        pipeline.recording_sender_for_mixed = recording_sender;
+        pipeline.recording_sender = recording_sender;
 
         let handle = tokio::spawn(async move {
             pipeline.run().await
@@ -1488,6 +1514,84 @@ impl AudioPipelineManager {
 #[cfg(test)]
 mod tests {
     use super::{PipelineLogStats, VadOperation};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn alternating_mac_packets_do_not_add_silence_to_either_channel() {
+        use super::*;
+
+        let mut ring = AudioMixerRingBuffer::new(48_000);
+        let mut mic = Vec::new();
+        let mut system = Vec::new();
+        for _ in 0..17 {
+            for (role, value) in [(DeviceType::Microphone, 0.25), (DeviceType::System, 0.5)] {
+                ring.add_samples(role, vec![value; 4_800]);
+                while let Some((m, s)) = ring.extract_window(false) {
+                    mic.extend(m);
+                    system.extend(s);
+                }
+            }
+        }
+        while let Some((m, s)) = ring.extract_window(true) {
+            mic.extend(m);
+            system.extend(s);
+        }
+        assert_eq!(mic, vec![0.25; 17 * 4_800]);
+        assert_eq!(system, vec![0.5; 17 * 4_800]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn missing_mac_source_gets_silence_after_bounded_headroom() {
+        use super::*;
+
+        let mut ring = AudioMixerRingBuffer::new(48_000);
+        ring.add_samples(DeviceType::System, vec![0.5; 28_800]);
+        assert!(ring.extract_window(false).is_none());
+        ring.add_samples(DeviceType::System, vec![0.5; 4_800]);
+        let (mic, system) = ring.extract_window(false).unwrap();
+        assert_eq!(mic, vec![0.0; 28_800]);
+        assert_eq!(system, vec![0.5; 28_800]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stop_flushes_mac_headroom_without_mlx_or_system_audio() {
+        use super::*;
+        use crate::audio::device_detection::InputDeviceKind;
+
+        let (audio_sender, receiver) = mpsc::unbounded_channel();
+        let (transcription_sender, _transcription_receiver) = mpsc::unbounded_channel();
+        let (recording_sender, mut recording_receiver) = mpsc::unbounded_channel();
+        let state = RecordingState::new();
+        state.start_recording().unwrap();
+        let mut pipeline = AudioPipeline::new(
+            receiver, transcription_sender, false, state.clone(), 0, 48_000,
+            "Synthetic mic".into(), InputDeviceKind::Wired,
+            "Unavailable system audio".into(), InputDeviceKind::Unknown,
+        ).unwrap();
+        pipeline.recording_sender = Some(recording_sender);
+
+        // One window and 4,799 samples are still just below the pairing threshold.
+        for (chunk_id, frames) in [(0, 28_800), (1, 4_799), (u64::MAX, 0)] {
+            audio_sender.send(AudioChunk {
+                data: vec![0.25; frames], sample_rate: 48_000,
+                timestamp: 0.0, chunk_id, device_type: DeviceType::Microphone,
+            }).unwrap();
+        }
+        state.stop_recording();
+        drop(audio_sender);
+        pipeline.run().await.unwrap();
+
+        let mut saved_frames = 0;
+        while let Ok(window) = recording_receiver.try_recv() {
+            let (mic, system) = window.sources.unwrap();
+            assert_eq!(mic, vec![0.25; window.mixed.len()]);
+            assert_eq!(system, vec![0.0; window.mixed.len()]);
+            saved_frames += window.mixed.len();
+        }
+        assert_eq!(saved_frames, 33_599);
+    }
 
     #[tokio::test]
     async fn caption_delay_survives_repeated_overflow_seams_until_the_decoder_catches_up() {
