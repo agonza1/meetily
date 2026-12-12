@@ -1066,7 +1066,7 @@ impl AudioPipeline {
 
         let captions = if buffered_mlx {
             let mailbox = Arc::new(live_caption::Mailbox::default());
-            transcription_sender.send(TranscriptionChunk::Live(mailbox.clone()))
+            transcription_sender.send(TranscriptionChunk::Live(live_caption::Consumer(mailbox.clone())))
                 .map_err(|_| anyhow::anyhow!("Live caption worker is unavailable"))?;
             Some(Producer(mailbox))
         } else {
@@ -1106,7 +1106,7 @@ impl AudioPipeline {
         // stop_recording() was called, losing flush signals and remaining chunks in the pipeline
         loop {
             if self.buffered_mlx {
-                self.refresh_caption_state();
+                self.refresh_caption_state().await;
             }
             let wait = std::time::Duration::from_millis(50);
             // Receive audio chunks with timeout
@@ -1119,7 +1119,7 @@ impl AudioPipeline {
                     // Multiple flush signals may be sent to ensure processing
                     if chunk.chunk_id >= u64::MAX - 10 {
                         info!("📥 Received FLUSH signal #{} - flushing VAD processor", u64::MAX - chunk.chunk_id);
-                        self.flush_remaining_audio()?;
+                        self.flush_remaining_audio(true).await;
                         // Continue processing to handle any remaining chunks
                         continue;
                     }
@@ -1134,7 +1134,8 @@ impl AudioPipeline {
                         (chunk.timestamp * self.sample_rate as f64).round().max(0.0) as u64);
                     #[cfg(not(target_os = "linux"))]
                     self.ring_buffer.add_samples(chunk.device_type, chunk.data);
-                    self.mix_ready(false, chunk.timestamp);
+                    let draining = !self.state.is_recording();
+                    self.mix_ready(false, chunk.timestamp, draining).await;
 
                 }
                 Ok(None) => break,
@@ -1142,13 +1143,13 @@ impl AudioPipeline {
             }
         }
 
-        self.flush_remaining_audio()?;
+        self.flush_remaining_audio(true).await;
         self.emit_log_summary(true);
         info!("VAD-driven audio pipeline ended");
         Ok(())
     }
 
-    fn mix_ready(&mut self, flush: bool, timestamp: f64) {
+    async fn mix_ready(&mut self, flush: bool, timestamp: f64, draining: bool) {
         loop {
             #[cfg(target_os = "linux")]
             let window = self.ring_buffer.extract_aligned(flush);
@@ -1157,11 +1158,16 @@ impl AudioPipeline {
             let Some((mic, system)) = window else { break; };
             #[cfg(target_os = "linux")]
             let timestamp = { let _ = timestamp; (self.ring_buffer.position.unwrap() - mic.len() as u64) as f64 / self.sample_rate as f64 };
-            self.emit_mixed_window(&mic, &system, timestamp);
+            self.emit_mixed_window(&mic, &system, timestamp, draining).await;
         }
     }
 
-    fn send_speech_segment(&mut self, segment: super::vad::SpeechSegment, draft: bool) {
+    async fn send_speech_segment(
+        &mut self,
+        segment: super::vad::SpeechSegment,
+        draft: bool,
+        draining: bool,
+    ) {
         if segment.samples.len() < 800 {
             self.log_stats.short += 1;
             return;
@@ -1191,7 +1197,13 @@ impl AudioPipeline {
                 }
             }
             let suffix = (!draft).then(|| samples[samples.len().saturating_sub(OVERLAP)..].to_vec());
-            if captions.send(Window { samples, origin, core, epoch: self.caption_epoch, draft }) {
+            let window = Window { samples, origin, core, epoch: self.caption_epoch, draft };
+            let sent = if draining {
+                captions.send_final(window).await
+            } else {
+                captions.send(window)
+            };
+            if sent {
                 if let Some(suffix) = suffix {
                     self.caption_overlap = Some((end, suffix));
                 }
@@ -1216,7 +1228,7 @@ impl AudioPipeline {
         }
     }
 
-    fn refresh_caption_state(&mut self) {
+    async fn refresh_caption_state(&mut self) {
         let now = std::time::Instant::now();
         let drops = self.ring_buffer.mic_dropped_samples + self.ring_buffer.system_dropped_samples;
         if drops > self.caption_drop_count {
@@ -1227,7 +1239,8 @@ impl AudioPipeline {
         let epoch = self.state.caption_epoch.load(Ordering::Relaxed);
         if self.caption_epoch != epoch {
             if let Some(captions) = &self.captions { captions.discard_draft(); }
-            let _ = self.flush_remaining_audio();
+            let draining = !self.state.is_recording();
+            self.flush_remaining_audio(draining).await;
             if let Err(error) = self.vad_processor.rotate_live_session(&[]) {
                 self.log_stats.record_vad_failure(VadOperation::Process, &error);
             }
@@ -1236,16 +1249,22 @@ impl AudioPipeline {
             self.caption_delay = Delay::default();
         }
         let decoded = self.state.caption_decoded.load(Ordering::Relaxed);
-        let lag = self.vad_processor.live_speech_range()
-            .map(|(start, end)| end.saturating_sub(start.max(decoded)));
+        let live_start = self.vad_processor.live_speech_start();
+        let end = self.vad_processor.processed_samples();
+        let live_lag = live_start.map(|start| end.saturating_sub(start.max(decoded)));
+        let commit_lag = self.captions.as_ref().and_then(|captions| captions.0.oldest_commit())
+            .map(|start| end.saturating_sub(start));
+        let lag = live_lag.max(commit_lag);
         self.caption_max_lag = self.caption_max_lag.max(lag.unwrap_or_default());
         let healthy = self.state.caption_capture_healthy(now) && self.capture_dropped_at
             .is_none_or(|at| now.duration_since(at).as_secs() >= 2);
-        let delayed = self.caption_delay.update(now, lag, healthy);
+        let delayed = self.caption_delay.update(now, lag, healthy, live_start.is_some());
         self.state.captions_delayed.store(delayed, Ordering::Relaxed);
     }
 
-    fn emit_mixed_window(&mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64) {
+    async fn emit_mixed_window(
+        &mut self, mic_window: &[f32], sys_window: &[f32], timestamp: f64, draining: bool,
+    ) {
         // Simple mixing without aggressive ducking
         let mixed_clean = self.mixer.mix_window(&mic_window, &sys_window);
 
@@ -1259,11 +1278,14 @@ impl AudioPipeline {
         match self.vad_processor.process_audio(&mixed_with_gain) {
             Ok(speech_segments) => {
                 for segment in speech_segments {
-                    self.send_speech_segment(segment, false);
+                    self.send_speech_segment(segment, false, draining).await;
                 }
                 if self.buffered_mlx {
                     match self.vad_processor.live_caption() {
-                        Ok(Some((segment, draft))) => self.send_speech_segment(segment, draft),
+                        Ok(Some((segment, draft))) if !draft || !draining => {
+                            self.send_speech_segment(segment, draft, draining).await;
+                        }
+                        Ok(Some(_)) => {}
                         Ok(None) => {}
                         Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
                     }
@@ -1285,22 +1307,21 @@ impl AudioPipeline {
         }
     }
 
-    fn flush_remaining_audio(&mut self) -> Result<()> {
+    async fn flush_remaining_audio(&mut self, draining: bool) {
         #[cfg(target_os = "linux")]
-        self.mix_ready(true, 0.0);
+        self.mix_ready(true, 0.0, draining).await;
         #[cfg(not(target_os = "linux"))]
         if self.buffered_mlx {
-            self.mix_ready(true, self.state.get_active_recording_duration().unwrap_or_default());
+            self.mix_ready(true, self.state.get_active_recording_duration().unwrap_or_default(), draining).await;
         }
         match self.vad_processor.flush() {
             Ok(speech_segments) => {
                 for segment in speech_segments {
-                    self.send_speech_segment(segment, false);
+                    self.send_speech_segment(segment, false, draining).await;
                 }
             }
             Err(error) => self.log_stats.record_vad_failure(VadOperation::Flush, &error),
         }
-        Ok(())
     }
 
     fn emit_log_summary(&mut self, final_summary: bool) {

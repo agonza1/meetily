@@ -624,3 +624,26 @@ for (const first of ['stop folder', 'saved marker'] as const) {
     expect(await service.getAllMeetings()).toEqual([]);
   });
 }
+
+test('the live transcript listener joins committed captions and their provisional continuation', async () => {
+  const { captionSegments } = await import('../../src/lib/live-captions');
+  function Captions() {
+    const { transcripts } = useTranscripts();
+    const rows = captionSegments(transcripts, {
+      text: 'verified', continues: true, start: 3, epoch: 0, nextSequence: 2,
+    });
+    return <output>{rows.map(row => [row.text, row.provisionalText].filter(Boolean).join(' ')).join('|')}</output>;
+  }
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(<TranscriptProvider><Captions /></TranscriptProvider>); });
+    await act(async () => {
+      const emit = listeners.get('transcript-update')!;
+      emit({ payload: { sequence_id: 0, text: 'Reference', caption_continues: false, audio_start_time: 1 } });
+      emit({ payload: { sequence_id: 1, text: 'K76', caption_continues: true, audio_start_time: 2 } });
+    });
+    expect(renderer!.root.findByType('output').children).toEqual(['Reference K76 verified']);
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+  }
+});
