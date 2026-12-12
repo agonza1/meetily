@@ -1012,7 +1012,10 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
             for (i, word) in words.iter().enumerate() {
                 let at = word.sample as f64 / 16000.0;
                 let word_end = words.get(i + 1).map_or(text.len(), |w| w.byte);
-                let until = words.get(i + 1).map_or(end, |next| next.sample as f64 / 16000.0);
+                // Several words can share one rounded model timestamp. Give
+                // them the same evidence, bounded by the next later onset.
+                let next_start = words.partition_point(|next| next.sample <= word.sample);
+                let until = words.get(next_start).map_or(end, |next| next.sample as f64 / 16000.0);
                 let attr = timeline.word_from_onset(start, at, until);
                 let part = &text[word.byte..word_end];
                 if let Some(last) = groups.last_mut().filter(|_| previous == Some(attr)) { last.text.push_str(part); }
@@ -1028,6 +1031,21 @@ fn annotate(timeline: &Timeline, names: &BTreeMap<String, String>, text: &str, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_word_starts_share_the_same_passage_at_the_row_boundary() {
+        let timeline = Timeline::from_turns(vec![super::super::Turn {
+            start: 8_000, end: 32_000, speaker: "local".into(),
+        }]);
+        let words = [
+            WordTime { byte: 0, sample: 16_000 },
+            WordTime { byte: 3, sample: 16_000 },
+        ];
+        let result = annotate(&timeline, &BTreeMap::new(), "Go now", Some((1.0, 2.0)), Some(&words));
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].speaker_id.as_deref(), Some("local"));
+        assert_eq!(result[0].text, "Go now");
+    }
 
     #[test]
     fn a_short_mono_word_keeps_its_speaker_before_a_long_pause() {
