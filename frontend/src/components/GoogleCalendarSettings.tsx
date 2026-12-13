@@ -19,17 +19,18 @@ type CalendarView = {
 export function GoogleCalendarSettings() {
   const [view, setView] = useState<CalendarView>();
   const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [operation, setOperation] = useState<'connect' | 'update' | null>(null);
+  const busy = operation !== null;
   const pending = useRef(false);
   const available = typeof navigator !== 'undefined' && navigator.platform.startsWith('Mac') && isTauri();
-  const act = useCallback(async (action: () => Promise<void>) => {
+  const act = useCallback(async (action: () => Promise<void>, kind: 'connect' | 'update' = 'update') => {
     if (pending.current) return;
     pending.current = true;
-    setBusy(true);
+    setOperation(kind);
     setMessage('');
     try { await action(); }
     catch (error) { setMessage(typeof error === 'string' ? error : 'Calendar settings could not be updated.'); }
-    finally { pending.current = false; setBusy(false); }
+    finally { pending.current = false; setOperation(null); }
   }, []);
   const recheck = useCallback(() => act(async () => {
     setView(await invoke<CalendarView>('google_calendar_status'));
@@ -45,6 +46,9 @@ export function GoogleCalendarSettings() {
   }
 
   const missing = view?.problem ? [] : view?.selected.filter(id => !view.calendars.some(calendar => calendar.id === id)) ?? [];
+  const status = operation === 'connect'
+    ? 'Approve read-only Calendar access in your browser, then return to Meetily.'
+    : message || view?.problem;
   return (
     <section aria-label="Google Calendar" className="space-y-3 rounded-lg border bg-background p-4">
       <h4 className="font-medium">Google Calendar</h4>
@@ -52,7 +56,7 @@ export function GoogleCalendarSettings() {
         Use upcoming or in-progress events to name recordings. Google grants read-only access;
         Meetily reads events only from the calendars you select and never edits them.
       </p>
-      {view?.configured === false && <p className="text-sm">This build does not have a Google Calendar OAuth client.</p>}
+      {view?.configured === false && <p className="text-sm">Google Calendar is unavailable in this build.</p>}
       {view?.connected && <p className="break-all text-sm">Connected{view.account ? ` as ${view.account}` : ''}</p>}
       {view?.connected && (
         <>
@@ -83,12 +87,12 @@ export function GoogleCalendarSettings() {
           )}
         </>
       )}
-      {(message || view?.problem) && <p role="status" className="text-sm">{message || view?.problem}</p>}
+      {status && <p role="status" className="text-sm">{status}</p>}
       <div className="flex flex-wrap gap-2">
         {view?.configured && !view.cleanupPending && (!view.connected || view.problem) && (
           <Button disabled={busy} onClick={() => void act(async () => {
             setView(await invoke<CalendarView>('google_calendar_connect'));
-          })}>{view.connected ? 'Reconnect Google Calendar' : 'Connect Google Calendar'}</Button>
+          }, 'connect')}>{view.connected ? 'Reconnect Google Calendar' : 'Connect Google Calendar'}</Button>
         )}
         <Button variant="outline" disabled={busy} onClick={() => void recheck()}>Recheck</Button>
         {(view?.connected || view?.cleanupPending) && <Button variant="outline" disabled={busy} onClick={() => void act(async () => {

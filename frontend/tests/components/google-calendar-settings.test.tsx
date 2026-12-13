@@ -18,10 +18,14 @@ test('Calendar connects only by action, saves multiple calendars, and disconnect
   };
   let current: typeof disconnected | typeof connected = disconnected;
   let failCleanup = true;
+  let approveConsent: (() => void) | undefined;
   const invoke = spyOn(tauri, 'invoke').mockImplementation(async <T,>(command: string): Promise<T> => {
     switch (command) {
       case 'google_calendar_status': return current as T;
-      case 'google_calendar_connect': current = connected; return current as T;
+      case 'google_calendar_connect':
+        return new Promise<T>(resolve => {
+          approveConsent = () => { current = connected; resolve(current as T); };
+        });
       case 'google_calendar_select': return undefined as T;
       case 'google_calendar_disconnect':
         if (failCleanup) {
@@ -45,6 +49,12 @@ test('Calendar connects only by action, saves multiple calendars, and disconnect
     };
     expect(invoke.mock.calls.map(([command]) => command)).toEqual(['google_calendar_status']);
     await click('Connect Google Calendar');
+    const consent = 'Approve read-only Calendar access in your browser, then return to Meetily.';
+    expect(root.findByProps({ role: 'status' }).children).toEqual([consent]);
+    expect(root.findAllByType('input')).toHaveLength(0);
+    expect(approveConsent).toBeDefined();
+    await act(async () => approveConsent!());
+    expect(root.findAllByProps({ role: 'status' })).toHaveLength(0);
     const [primary, shared] = root.findAllByType('input').filter(node => node.props.onChange);
     await act(async () => primary.props.onChange({ currentTarget: { checked: true } }));
     await act(async () => shared.props.onChange({ currentTarget: { checked: true } }));
