@@ -72,7 +72,7 @@ export function useRecordingStop(
   const router = useRouter();
 
   // Guard to prevent duplicate/concurrent stop calls (e.g., from UI and tray simultaneously)
-  const stopInProgressRef = useRef(false);
+  const stopInProgressRef = useRef(new Set<string>());
 
   // Promise to track recording-stopped event data (fixes race condition with recording-stop-complete)
   const recordingStoppedDataRef = useRef<Promise<void> | null>(null);
@@ -139,10 +139,11 @@ export function useRecordingStop(
     }
 
     // Guard: prevent duplicate/concurrent stop calls
-    if (stopInProgressRef.current) {
+    const stopKey = handoff?.recovery_id ?? 'legacy';
+    if (stopInProgressRef.current.has(stopKey)) {
       return;
     }
-    stopInProgressRef.current = true;
+    stopInProgressRef.current.add(stopKey);
     const mlxFinal = handoff
       ? (handoff.folder_path && handoff.mlx_final_receipt && handoff.final_transcript?.length
         ? { folderPath: handoff.folder_path, receipt: handoff.mlx_final_receipt, transcripts: handoff.final_transcript }
@@ -437,7 +438,7 @@ export function useRecordingStop(
       setIsRecordingDisabled(false);
     } finally {
       // Always reset the guard flag when done
-      stopInProgressRef.current = false;
+      stopInProgressRef.current.delete(stopKey);
     }
   }, [
     setIsRecording,

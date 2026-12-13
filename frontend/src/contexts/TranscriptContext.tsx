@@ -176,8 +176,10 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         // Listen for recording-stopped event
         unlistenRecordingStopped = await recordingService.onRecordingStopped(async (payload) => {
           if (disposed) return;
-          setLiveDraft(null);
-          if (payload.final_transcript?.length && payload.caption_refinement === 'saved') {
+          const stoppedMeetingId = payload.recovery_id ? `meeting-${payload.recovery_id}` : currentMeetingIdRef.current;
+          const stillCurrent = currentMeetingIdRef.current === stoppedMeetingId;
+          if (stillCurrent) setLiveDraft(null);
+          if (stillCurrent && payload.final_transcript?.length && payload.caption_refinement === 'saved') {
             setTranscripts(payload.final_transcript);
           } else if (payload.caption_refinement === 'empty') {
             toast.info('No speech was found in saved audio. Keeping any available live captions.');
@@ -190,8 +192,8 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             if (!payload.folder_path) return;
             if (payload.automatic_call_id) {
               await indexedDBService.saveNativeStopFolder(`meeting-${payload.automatic_call_id}`, payload.folder_path, payload.meeting_name);
-            } else if (!payload.saved_natively && currentMeetingIdRef.current) {
-              await indexedDBService.updateMeetingFolder(currentMeetingIdRef.current, payload.folder_path);
+            } else if (!payload.saved_natively && stoppedMeetingId) {
+              await indexedDBService.updateMeetingFolder(stoppedMeetingId, payload.folder_path);
             }
           } catch (error) {
             console.error('Failed to update meeting metadata on stop:', error);
