@@ -1,6 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::{rngs::OsRng, RngCore};
-use sha2::{Digest, Sha256};
 use url::Url;
 
 const LIST_SCOPE: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
@@ -30,7 +29,10 @@ fn random_secret() -> Result<String, &'static str> {
 }
 
 fn challenge(verifier: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+    URL_SAFE_NO_PAD.encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        verifier.as_bytes(),
+    ))
 }
 
 impl Authorization {
