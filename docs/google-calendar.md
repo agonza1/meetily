@@ -1,6 +1,6 @@
 # Google Calendar recording titles on macOS
 
-In **Settings → Recordings → Google Calendar**, click **Connect Google Calendar** and approve read-only access at Google in your browser. Return to Meetily, select the calendars to read, and turn on **Use calendar titles**. Primary, secondary, and shared calendars with event-read access can be selected. Google consent is broader than the selection: Meetily uses read-only scopes and fetches events only on the selected calendars. Disconnect clears the local connection and attempts to revoke Google's grant; if offline, you can also remove access in your Google Account.
+During macOS onboarding, or later in **Settings → Recordings → Google Calendar**, click **Connect Google Calendar** and approve read-only access at Google in your browser. Return to Meetily, select the calendars to read, and turn on **Use calendar titles**. Primary, secondary, and shared calendars with event-read access can be selected. Google consent is broader than the selection: Meetily uses read-only scopes and fetches events only on the selected calendars. Disconnect clears the local connection and attempts to revoke Google's grant; if offline, you can also remove access in your Google Account.
 
 Meetily refreshes a small in-memory event window in the background. Recording never waits for Google. A missing or stale window, unavailable calendar, or overlapping matches leaves the usual title unchanged. Calendar titles are local and protected from summary-generated titles, just like manual edits. Calendar never starts or stops recording.
 

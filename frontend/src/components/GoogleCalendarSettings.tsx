@@ -16,27 +16,35 @@ type CalendarView = {
   problem: string | null;
 };
 
-export function GoogleCalendarSettings() {
+export function GoogleCalendarSettings({
+  onboarding = false,
+  onBusyChange,
+}: { onboarding?: boolean; onBusyChange?: (busy: boolean) => void } = {}) {
   const [view, setView] = useState<CalendarView>();
   const [message, setMessage] = useState('');
-  const [operation, setOperation] = useState<'connect' | 'update' | null>(null);
+  const [operation, setOperation] = useState<'connect' | 'update' | 'status' | null>(null);
   const busy = operation !== null;
   const pending = useRef(false);
   const available = typeof navigator !== 'undefined' && navigator.platform.startsWith('Mac') && isTauri();
-  const act = useCallback(async (action: () => Promise<void>, kind: 'connect' | 'update' = 'update') => {
+  const act = useCallback(async (action: () => Promise<void>, kind: 'connect' | 'update' | 'status' = 'update') => {
     if (pending.current) return;
     pending.current = true;
     setOperation(kind);
+    if (kind !== 'status') onBusyChange?.(true);
     setMessage('');
     try { await action(); }
     catch (error) { setMessage(typeof error === 'string' ? error : 'Calendar settings could not be updated.'); }
-    finally { pending.current = false; setOperation(null); }
-  }, []);
+    finally {
+      pending.current = false;
+      setOperation(null);
+      if (kind !== 'status') onBusyChange?.(false);
+    }
+  }, [onBusyChange]);
   const recheck = useCallback(() => act(async () => {
     setView(await invoke<CalendarView>('google_calendar_status'));
-  }), [act]);
+  }, 'status'), [act]);
   useEffect(() => { if (available) void recheck(); }, [available, recheck]);
-  if (!available) return null;
+  if (!available || (onboarding && !view?.configured)) return null;
 
   function save(enabled: boolean, selected: string[]) {
     void act(async () => {
@@ -51,7 +59,7 @@ export function GoogleCalendarSettings() {
     : message || view?.problem;
   return (
     <section aria-label="Google Calendar" className="space-y-3 rounded-lg border bg-background p-4">
-      <h4 className="font-medium">Google Calendar</h4>
+      <h4 className="font-medium">Google Calendar{onboarding ? " (optional)" : ""}</h4>
       <p className="text-sm text-muted-foreground">
         Use upcoming or in-progress events to name recordings. Google grants read-only access;
         Meetily reads events only from the calendars you select and never edits them.
@@ -64,7 +72,7 @@ export function GoogleCalendarSettings() {
             <Switch checked={view.enabled} disabled={busy} onCheckedChange={enabled => save(enabled, view.selected)} />
             Use calendar titles
           </label>
-          {!view.problem && <fieldset disabled={busy} className="space-y-2">
+          {!view.problem && <fieldset disabled={busy} className={onboarding ? "max-h-40 space-y-2 overflow-y-auto" : "space-y-2"}>
             <legend className="mb-2 text-sm font-medium">Calendars</legend>
             {view.calendars.map(calendar => (
               <label key={calendar.id} className="flex items-center gap-2 text-sm">
