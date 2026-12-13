@@ -26,6 +26,7 @@ import { VisuallyHidden } from "@/components/ui/visually-hidden"
 
 import { MessageToast } from '../MessageToast';
 import Logo from '../Logo';
+import { AppVersion } from '../AppVersion';
 import FeedbackLink from '../FeedbackLink';
 import { ComplianceNotification } from '../ComplianceNotification';
 import { Input } from '../ui/input';
@@ -810,7 +811,7 @@ const Sidebar: React.FC = () => {
             </button>
             <FeedbackLink isCollapsed={isCollapsed} />
             <div className="w-full flex items-center justify-center px-3 py-1 text-xs text-gray-400">
-              v0.5.0
+              <AppVersion />
             </div>
           </div>
         )}
