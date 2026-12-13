@@ -9,6 +9,12 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import type { Transcript } from '@/types';
 
+export function markRecordingStartPending() {
+  if (typeof sessionStorage !== 'undefined') {
+    sessionStorage.setItem('latest_recording_recovery_id', 'starting');
+  }
+}
+
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 export type AutomaticCallOwner = [family: number, recordingId: string];
 
@@ -106,6 +112,7 @@ export class RecordingService {
    * @returns Promise<void>
    */
   async startRecording(): Promise<void> {
+    markRecordingStartPending();
     return withStartTimeout(invoke('start_recording'));
   }
 
@@ -123,6 +130,7 @@ export class RecordingService {
     automaticCallFamily?: number,
     automaticCallPermit?: string,
   ): Promise<void> {
+    markRecordingStartPending();
     return withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,

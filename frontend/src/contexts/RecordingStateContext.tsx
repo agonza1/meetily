@@ -1,7 +1,7 @@
 'use client';
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { recordingService, type AutomaticCallOwner } from '@/services/recordingService';
+import { markRecordingStartPending, recordingService, type AutomaticCallOwner } from '@/services/recordingService';
 import { toast } from 'sonner';
 import { listen } from '@tauri-apps/api/event';
 import { resolveDeviceLabel } from '@/lib/audioDevices';
@@ -177,6 +177,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
         // Recording starting (startup in progress)
         const unlistenStarting = await recordingService.onRecordingStarting(() => {
+          markRecordingStartPending();
           console.log('[RecordingStateContext] Recording starting event');
           setState(prev => prev.status === RecordingStatus.RECORDING
             ? prev
