@@ -113,6 +113,7 @@ class IndexedDBService {
         return {
           ...current,
           title: current.title || metadata.title,
+          titleFromGoogle: current.titleFromGoogle ?? metadata.titleFromGoogle,
           startTime: metadata.startTime,
           folderPath: current.folderPath || metadata.folderPath,
           nativeRecording: true,
@@ -208,7 +209,9 @@ class IndexedDBService {
     }
   }
 
-  async saveNativeStopFolder(meetingId: string, folderPath: string, title?: string | null): Promise<void> {
+  async saveNativeStopFolder(
+    meetingId: string, folderPath: string, title?: string | null, titleFromGoogle?: boolean,
+  ): Promise<void> {
     if (!folderPath) return;
     try {
       if (!this.db) await this.init();
@@ -216,6 +219,7 @@ class IndexedDBService {
         const now = Date.now();
         return {
           ...(meeting ?? { meetingId, title: title || '', startTime: now, transcriptCount: 0, savedToSQLite: false }),
+          titleFromGoogle: meeting?.titleFromGoogle ?? titleFromGoogle,
           folderPath,
           nativeRecording: true,
           lastUpdated: now,

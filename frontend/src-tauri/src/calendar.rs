@@ -206,6 +206,9 @@ async fn keychain(
         #[cfg(target_os = "macos")]
         {
             use security_framework::{os::macos::keychain::SecKeychain, passwords::*};
+            let _interaction_lock = crate::utils::KEYCHAIN_INTERACTION_LOCK
+                .lock()
+                .map_err(|_| "Could not access Calendar credentials.")?;
             let _guard = if interactive {
                 None
             } else {

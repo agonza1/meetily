@@ -1,3 +1,7 @@
+// macOS Keychain interaction is process-wide, including during background reads.
+#[cfg(target_os = "macos")]
+pub(crate) static KEYCHAIN_INTERACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn format_timestamp(seconds: f64) -> String {
     let total_seconds = seconds as u64;
     let hours = total_seconds / 3600;

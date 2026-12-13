@@ -192,7 +192,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           try {
             if (!payload.folder_path) return;
             if (payload.automatic_call_id) {
-              await indexedDBService.saveNativeStopFolder(`meeting-${payload.automatic_call_id}`, payload.folder_path, payload.meeting_name);
+              await indexedDBService.saveNativeStopFolder(
+                `meeting-${payload.automatic_call_id}`, payload.folder_path, payload.meeting_name, payload.title_from_google,
+              );
             } else if (!payload.saved_natively && stoppedMeetingId) {
               await indexedDBService.updateMeetingFolder(stoppedMeetingId, payload.folder_path);
             }
