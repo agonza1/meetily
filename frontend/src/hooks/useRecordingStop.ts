@@ -144,6 +144,14 @@ export function useRecordingStop(
       return;
     }
     stopInProgressRef.current.add(stopKey);
+    const stoppedId = handoff?.recovery_id ? `meeting-${handoff.recovery_id}` : null;
+    const ownsForeground = () => {
+      const latest = sessionStorage.getItem('latest_recording_recovery_id');
+      return !stoppedId || !latest || latest === stoppedId;
+    };
+    const updateStatus = (...args: Parameters<typeof setStatus>) => {
+      if (ownsForeground()) setStatus(...args);
+    };
     const mlxFinal = handoff
       ? (handoff.folder_path && handoff.mlx_final_receipt && handoff.final_transcript?.length
         ? { folderPath: handoff.folder_path, receipt: handoff.mlx_final_receipt, transcripts: handoff.final_transcript }
@@ -156,9 +164,11 @@ export function useRecordingStop(
     const stoppedTitleFromGoogle = handoff ? handoff.title_from_google : sessionStorage.getItem('last_recording_title_from_google') === 'true';
 
     // Set status to STOPPING immediately
-    setStatus(RecordingStatus.STOPPING);
-    setIsRecording(false);
-    setIsRecordingDisabled(true);
+    if (ownsForeground()) {
+      setStatus(RecordingStatus.STOPPING);
+      setIsRecording(false);
+      setIsRecordingDisabled(true);
+    }
     const stopStartTime = Date.now();
 
     try {
@@ -172,7 +182,7 @@ export function useRecordingStop(
       console.log('Recording already stopped by RecordingControls, processing transcription...');
 
       // Wait for transcription to complete
-      setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
+      updateStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
       console.log('Waiting for transcription to complete...');
 
       let transcriptionComplete = finalTranscript !== undefined;
@@ -209,7 +219,7 @@ export function useRecordingStop(
           // Update user with current status
           if (status.chunks_in_queue > 0) {
             console.log(`Processing ${status.chunks_in_queue} remaining audio chunks...`);
-            setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, `Processing ${status.chunks_in_queue} remaining chunks...`);
+            updateStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, `Processing ${status.chunks_in_queue} remaining chunks...`);
           }
 
           // Wait before next check
@@ -241,8 +251,8 @@ export function useRecordingStop(
         time_since_stop: flushStartTime - stopStartTime,
         current_transcript_count: transcriptsRef.current.length
       });
-      setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Flushing transcript buffer...');
-      flushBuffer();
+      updateStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Flushing transcript buffer...');
+      if (ownsForeground()) flushBuffer();
       const flushEndTime = Date.now();
       console.log('✅ Final buffer flush completed', {
         flush_duration: flushEndTime - flushStartTime,
@@ -261,7 +271,7 @@ export function useRecordingStop(
       // This ensures user sees all transcripts streaming in before database save
       if (isCallApi && transcriptionComplete == true) {
 
-        setStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
+        updateStatus(RecordingStatus.SAVING, 'Saving meeting to database...');
 
         // Get fresh transcript state (ALL transcripts including late ones)
         const freshTranscripts = finalTranscript ?? [...transcriptsRef.current];
@@ -314,32 +324,33 @@ export function useRecordingStop(
           console.log('   Transcripts:', freshTranscripts.length);
 
           // Mark meeting as saved in IndexedDB (for recovery system)
-          await markMeetingAsSaved(handoff?.recovery_id ? `meeting-${handoff.recovery_id}` : undefined);
+          await markMeetingAsSaved(stoppedId ?? undefined);
 
           // Clean up session storage
-          sessionStorage.removeItem('last_recording_folder_path');
-          sessionStorage.removeItem('last_recording_meeting_name');
-          sessionStorage.removeItem('last_recording_title_from_google');
+          if (ownsForeground()) {
+            sessionStorage.removeItem('last_recording_folder_path');
+            sessionStorage.removeItem('last_recording_meeting_name');
+            sessionStorage.removeItem('last_recording_title_from_google');
+          }
 
           // Refetch meetings and set current meeting
           await refetchMeetings();
 
           try {
             const meetingData = await storageService.getMeeting(meetingId);
-            if (meetingData) {
+            if (meetingData && ownsForeground()) {
               setCurrentMeeting({
                 id: meetingId,
                 title: meetingData.title
               });
-              console.log('✅ Current meeting set:', meetingData.title);
             }
           } catch (error) {
             console.warn('Could not fetch meeting details, using ID only:', error);
-            setCurrentMeeting({ id: meetingId, title: savedMeetingName || meetingTitle || 'New Meeting' });
+            if (ownsForeground()) setCurrentMeeting({ id: meetingId, title: savedMeetingName || meetingTitle || 'New Meeting' });
           }
 
           // Mark as completed
-          setStatus(RecordingStatus.COMPLETED);
+          updateStatus(RecordingStatus.COMPLETED);
 
           // Show success toast with navigation option
           toast.success('Recording saved successfully!', {
@@ -356,7 +367,7 @@ export function useRecordingStop(
 
           // Auto-navigate after a short delay with source parameter
           setTimeout(() => {
-            if (sessionStorage.getItem('indexeddb_current_meeting_id')) return;
+            if (!ownsForeground() || sessionStorage.getItem('indexeddb_current_meeting_id')) return;
             router.push(`/meeting-details?id=${meetingId}&source=recording`);
             clearTranscripts()
             Analytics.trackPageView('meeting_details');
@@ -417,7 +428,7 @@ export function useRecordingStop(
 
         } catch (saveError) {
           console.error('Failed to save meeting to database:', saveError);
-          setStatus(RecordingStatus.ERROR, saveError instanceof Error ? saveError.message : 'Unknown error');
+          updateStatus(RecordingStatus.ERROR, saveError instanceof Error ? saveError.message : 'Unknown error');
           toast.error('Failed to save meeting', {
             description: saveError instanceof Error ? saveError.message : 'Unknown error'
           });
@@ -425,17 +436,17 @@ export function useRecordingStop(
         }
       } else {
         // No save needed, go back to IDLE
-        setStatus(RecordingStatus.IDLE);
+        updateStatus(RecordingStatus.IDLE);
       }
 
-      setIsMeetingActive(false);
-      // isRecording already set to false at function start
-      setIsRecordingDisabled(false);
+      if (ownsForeground()) {
+        setIsMeetingActive(false);
+        setIsRecordingDisabled(false);
+      }
     } catch (error) {
       console.error('Error in handleRecordingStop:', error);
-      setStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Unknown error');
-      // isRecording already set to false at function start
-      setIsRecordingDisabled(false);
+      updateStatus(RecordingStatus.ERROR, error instanceof Error ? error.message : 'Unknown error');
+      if (ownsForeground()) setIsRecordingDisabled(false);
     } finally {
       // Always reset the guard flag when done
       stopInProgressRef.current.delete(stopKey);

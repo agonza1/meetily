@@ -122,6 +122,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
 
             // Store in sessionStorage as fallback for markMeetingAsSaved
             sessionStorage.setItem('indexeddb_current_meeting_id', meetingId);
+            sessionStorage.setItem('latest_recording_recovery_id', meetingId);
             console.log('[Recording Started] 💾 IndexedDB meeting ID stored:', meetingId);
 
             // Automatic recordings carry a session snapshot, not a lookup of the current manager.
