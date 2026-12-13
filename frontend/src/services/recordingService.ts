@@ -9,10 +9,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import type { Transcript } from '@/types';
 
-export function markRecordingStartPending() {
-  if (typeof sessionStorage !== 'undefined') {
-    sessionStorage.setItem('latest_recording_recovery_id', 'starting');
-  }
+let pendingStarts = 0;
+
+export function isRecordingStartPending() {
+  return pendingStarts > 0;
 }
 
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
@@ -78,6 +78,15 @@ function withStartTimeout<T>(promise: Promise<T>): Promise<T> {
   });
 }
 
+async function trackRecordingStart(start: () => Promise<void>): Promise<void> {
+  pendingStarts += 1;
+  try {
+    await withStartTimeout(start());
+  } finally {
+    pendingStarts -= 1;
+  }
+}
+
 /**
  * Recording Service
  * Singleton service for managing recording lifecycle operations
@@ -112,8 +121,7 @@ export class RecordingService {
    * @returns Promise<void>
    */
   async startRecording(): Promise<void> {
-    markRecordingStartPending();
-    return withStartTimeout(invoke('start_recording'));
+    return trackRecordingStart(() => invoke('start_recording'));
   }
 
   /**
@@ -130,8 +138,7 @@ export class RecordingService {
     automaticCallFamily?: number,
     automaticCallPermit?: string,
   ): Promise<void> {
-    markRecordingStartPending();
-    return withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
+    return trackRecordingStart(() => invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,
       meetingName,

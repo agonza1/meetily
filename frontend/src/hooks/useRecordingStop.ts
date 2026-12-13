@@ -6,7 +6,7 @@ import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { storageService } from '@/services/storageService';
-import type { RecordingStoppedPayload } from '@/services/recordingService';
+import { isRecordingStartPending, type RecordingStoppedPayload } from '@/services/recordingService';
 import { transcriptService } from '@/services/transcriptService';
 import type { Transcript } from '@/types';
 import Analytics from '@/lib/analytics';
@@ -147,7 +147,7 @@ export function useRecordingStop(
     const stoppedId = handoff?.recovery_id ? `meeting-${handoff.recovery_id}` : null;
     const ownsForeground = () => {
       const latest = sessionStorage.getItem('latest_recording_recovery_id');
-      return !stoppedId || !latest || latest === stoppedId;
+      return !isRecordingStartPending() && (!stoppedId || !latest || latest === stoppedId);
     };
     const updateStatus = (...args: Parameters<typeof setStatus>) => {
       if (ownsForeground()) setStatus(...args);
