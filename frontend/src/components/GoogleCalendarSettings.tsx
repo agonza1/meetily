@@ -8,6 +8,7 @@ import { Switch } from '@/components/ui/switch';
 type CalendarView = {
   configured: boolean;
   connected: boolean;
+  cleanupPending: boolean;
   account: string | null;
   enabled: boolean;
   selected: string[];
@@ -84,20 +85,20 @@ export function GoogleCalendarSettings() {
       )}
       {(message || view?.problem) && <p role="status" className="text-sm">{message || view?.problem}</p>}
       <div className="flex flex-wrap gap-2">
-        {view?.configured && (!view.connected || view.problem) && (
+        {view?.configured && !view.cleanupPending && (!view.connected || view.problem) && (
           <Button disabled={busy} onClick={() => void act(async () => {
             setView(await invoke<CalendarView>('google_calendar_connect'));
           })}>{view.connected ? 'Reconnect Google Calendar' : 'Connect Google Calendar'}</Button>
         )}
         <Button variant="outline" disabled={busy} onClick={() => void recheck()}>Recheck</Button>
-        {view?.connected && <Button variant="outline" disabled={busy} onClick={() => void act(async () => {
+        {(view?.connected || view?.cleanupPending) && <Button variant="outline" disabled={busy} onClick={() => void act(async () => {
           try {
             const revoked = await invoke<boolean>('google_calendar_disconnect');
             if (!revoked) setMessage('Disconnected locally. You can also remove access in your Google Account.');
           } finally {
             setView(await invoke<CalendarView>('google_calendar_status'));
           }
-        })}>Disconnect</Button>}
+        })}>{view.cleanupPending ? 'Retry removing credential' : 'Disconnect'}</Button>}
       </div>
     </section>
   );

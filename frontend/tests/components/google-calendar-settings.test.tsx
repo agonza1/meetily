@@ -8,7 +8,7 @@ test('Calendar connects only by action, saves multiple calendars, and disconnect
   const oldPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
   Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
   const desktop = spyOn(tauri, 'isTauri').mockReturnValue(true);
-  const disconnected = { configured: true, connected: false, selected: [], calendars: [], enabled: false };
+  const disconnected = { configured: true, connected: false, cleanupPending: false, selected: [], calendars: [], enabled: false };
   const connected = {
     ...disconnected, connected: true, account: 'primary@example.test',
     calendars: [
@@ -16,13 +16,21 @@ test('Calendar connects only by action, saves multiple calendars, and disconnect
       { id: 'shared@example.test', summary: 'Shared calendar', primary: false },
     ],
   };
-  let current = disconnected;
+  let current: typeof disconnected | typeof connected = disconnected;
+  let failCleanup = true;
   const invoke = spyOn(tauri, 'invoke').mockImplementation(async <T,>(command: string): Promise<T> => {
     switch (command) {
       case 'google_calendar_status': return current as T;
       case 'google_calendar_connect': current = connected; return current as T;
       case 'google_calendar_select': return undefined as T;
-      case 'google_calendar_disconnect': current = disconnected; return false as T;
+      case 'google_calendar_disconnect':
+        if (failCleanup) {
+          failCleanup = false;
+          current = { ...disconnected, cleanupPending: true };
+          throw 'Could not delete credential';
+        }
+        current = disconnected;
+        return false as T;
       default: throw new Error(`Unexpected command: ${command}`);
     }
   });
@@ -45,6 +53,7 @@ test('Calendar connects only by action, saves multiple calendars, and disconnect
     });
     await click('Disconnect');
     expect(root.findAllByType('input')).toHaveLength(0);
+    await click('Retry removing credential');
     expect(JSON.stringify(renderer!.toJSON())).toContain('Disconnected locally');
   } finally {
     await act(async () => { renderer?.unmount(); });

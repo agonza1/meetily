@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-pub(crate) const EVENT_FIELDS: &str = "nextPageToken,items(iCalUID,recurringEventId,originalStartTime(dateTime),summary,status,start(dateTime),end(dateTime),attendees(self,responseStatus))";
+pub(crate) const EVENT_FIELDS: &str = "nextPageToken,items(iCalUID,recurringEventId,originalStartTime(dateTime),summary,status,start(dateTime),end(dateTime),attendees(email,responseStatus))";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,15 +35,14 @@ struct EventTime {
 
 #[derive(Deserialize)]
 struct Attendee {
-    #[serde(rename = "self", default)]
-    current_account: bool,
+    email: Option<String>,
     #[serde(rename = "responseStatus")]
     response_status: Option<String>,
 }
 
 impl EventPage {
-    pub(crate) fn into_occurrences(self) -> impl Iterator<Item = Occurrence> {
-        self.items.into_iter().filter_map(|event| {
+    pub(crate) fn into_occurrences(self, account: &str) -> impl Iterator<Item = Occurrence> + '_ {
+        self.items.into_iter().filter_map(move |event| {
             let start = event.start?.date_time?;
             let end = event.end?.date_time?;
             let slot = if event.recurring_event_id.is_some() || event.original_start_time.is_some()
@@ -60,7 +59,10 @@ impl EventPage {
                 title: event.summary?,
                 excluded: event.status.as_deref() == Some("cancelled")
                     || event.attendees.iter().any(|attendee| {
-                        attendee.current_account
+                        attendee
+                            .email
+                            .as_deref()
+                            .is_some_and(|email| email.eq_ignore_ascii_case(account))
                             && attendee.response_status.as_deref() == Some("declined")
                     }),
             })
@@ -170,11 +172,11 @@ mod tests {
             "recurringEventId": "local-series-id",
             "iCalUID": "series@example.test",
             "summary": "Synthetic meeting",
-            "attendees": [{"self": false, "responseStatus": "declined"}]
+            "attendees": [{"email": "shared@example.test", "responseStatus": "declined"}]
         });
         let mut declined = timed.clone();
         declined["iCalUID"] = "declined".into();
-        declined["attendees"][0]["self"] = true.into();
+        declined["attendees"][0]["email"] = "connected@example.test".into();
         let mut cancelled = timed.clone();
         cancelled["iCalUID"] = "cancelled".into();
         cancelled["status"] = "cancelled".into();
@@ -185,7 +187,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(page.next_page_token.as_deref(), Some("synthetic-next"));
-        let events: Vec<_> = page.into_occurrences().collect();
+        let events: Vec<_> = page.into_occurrences("connected@example.test").collect();
         let at: DateTime<Utc> = "2026-01-01T15:55:00Z".parse().unwrap();
         assert_ne!(events[0].slot, Some(events[0].start));
         assert_eq!(title_at(&events, at), Some("Synthetic meeting"));

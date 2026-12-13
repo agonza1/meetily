@@ -9,6 +9,7 @@ afterAll(() => { for (const [path, exports] of originals) mock.module(path, () =
 let outcome = 'stopped';
 let globalStopping = false;
 let releaseStop: (() => void) | undefined;
+const calendarHandoff = { message: 'Recording stopped', meeting_name: 'Synthetic invitation', title_from_google: true };
 const invoke = mock(async (command: string) => {
   if (command !== 'stop_recording') return true;
   if (outcome === 'pending') {
@@ -16,6 +17,7 @@ const invoke = mock(async (command: string) => {
     return 'stopped';
   }
   if (outcome === 'failure') throw new Error('Save failed');
+  if (outcome === 'calendar') return { outcome: 'stopped', handoff: calendarHandoff };
   return outcome;
 });
 mock.module('@tauri-apps/api/core', () => ({ invoke }));
@@ -54,6 +56,18 @@ for (const result of ['stopped', 'already_stopping', 'not_active']) {
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('Processing recording...');
   });
 }
+
+test('uses the completed recording handoff even without a stopped event', async () => {
+  outcome = 'calendar';
+  const postprocess = mock(() => {});
+  await act(async () => {
+    renderer = create(<RecordingControls isRecording barHeights={[]} onRecordingStop={postprocess}
+      onRecordingStart={() => {}} onTranscriptReceived={() => {}}
+      isRecordingDisabled={false} isParentProcessing={false} />);
+  });
+  await act(async () => { renderer!.root.findAllByType('button')[1].props.onClick(); });
+  expect(postprocess).toHaveBeenCalledWith(true, calendarHandoff);
+});
 
 test('owner completion waits for the native stop and preserves errors', async () => {
   for (const result of ['pending', 'failure']) {

@@ -6,6 +6,7 @@ import { useTranscripts } from '@/contexts/TranscriptContext';
 import { useSidebar } from '@/components/Sidebar/SidebarProvider';
 import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateContext';
 import { storageService } from '@/services/storageService';
+import type { RecordingStoppedPayload } from '@/services/recordingService';
 import { transcriptService } from '@/services/transcriptService';
 import type { Transcript } from '@/types';
 import Analytics from '@/lib/analytics';
@@ -17,7 +18,7 @@ import {
 type SummaryStatus = 'idle' | 'processing' | 'summarizing' | 'regenerating' | 'completed' | 'error';
 
 interface UseRecordingStopReturn {
-  handleRecordingStop: (callApi: boolean) => Promise<void>;
+  handleRecordingStop: (callApi: boolean, handoff?: RecordingStoppedPayload) => Promise<void>;
   isStopping: boolean;
   isProcessingTranscript: boolean;
   isSavingTranscript: boolean;
@@ -132,8 +133,8 @@ export function useRecordingStop(
   }, [router]);
 
   // Main recording stop handler
-  const handleRecordingStop = useCallback(async (isCallApi: boolean) => {
-    if (recordingStoppedDataRef.current) {
+  const handleRecordingStop = useCallback(async (isCallApi: boolean, handoff?: RecordingStoppedPayload) => {
+    if (!handoff && recordingStoppedDataRef.current) {
       await recordingStoppedDataRef.current;
     }
 
@@ -142,12 +143,16 @@ export function useRecordingStop(
       return;
     }
     stopInProgressRef.current = true;
-    const mlxFinal = mlxFinalRef.current;
+    const mlxFinal = handoff
+      ? (handoff.folder_path && handoff.mlx_final_receipt && handoff.final_transcript?.length
+        ? { folderPath: handoff.folder_path, receipt: handoff.mlx_final_receipt, transcripts: handoff.final_transcript }
+        : null)
+      : mlxFinalRef.current;
     mlxFinalRef.current = null;
     const finalTranscript = mlxFinal?.transcripts;
-    const stoppedFolderPath = mlxFinal?.folderPath ?? sessionStorage.getItem('last_recording_folder_path');
-    const stoppedMeetingName = sessionStorage.getItem('last_recording_meeting_name');
-    const stoppedTitleFromGoogle = sessionStorage.getItem('last_recording_title_from_google') === 'true';
+    const stoppedFolderPath = handoff ? (handoff.folder_path ?? null) : sessionStorage.getItem('last_recording_folder_path');
+    const stoppedMeetingName = handoff ? handoff.meeting_name : sessionStorage.getItem('last_recording_meeting_name');
+    const stoppedTitleFromGoogle = handoff ? handoff.title_from_google : sessionStorage.getItem('last_recording_title_from_google') === 'true';
 
     // Set status to STOPPING immediately
     setStatus(RecordingStatus.STOPPING);

@@ -64,6 +64,8 @@ impl StartTitle {
 #[derive(Default, Deserialize, Serialize)]
 struct Preferences {
     connected: bool,
+    #[serde(default)]
+    cleanup_pending: bool,
     enabled: bool,
     selected: Vec<String>,
 }
@@ -91,6 +93,7 @@ struct CalendarPage {
 pub(crate) struct View {
     configured: bool,
     connected: bool,
+    cleanup_pending: bool,
     account: Option<String>,
     enabled: bool,
     selected: Vec<String>,
@@ -413,6 +416,18 @@ async fn events(
     selected: &[String],
     now: DateTime<Utc>,
 ) -> Result<Vec<Occurrence>, Failure> {
+    let calendars = catalog(token).await?;
+    if selected
+        .iter()
+        .any(|id| !calendars.iter().any(|calendar| &calendar.id == id))
+    {
+        return Err(Failure::Unavailable);
+    }
+    let account = calendars
+        .iter()
+        .find(|calendar| calendar.primary)
+        .map(|calendar| calendar.id.as_str())
+        .ok_or(Failure::Unavailable)?;
     let from = (now - chrono::Duration::minutes(2)).to_rfc3339();
     let through = (now + chrono::Duration::minutes(8)).to_rfc3339();
     let mut result = Vec::new();
@@ -422,7 +437,7 @@ async fn events(
             let page: EventPage =
                 get(event_url(id, &from, &through, next.as_deref()), token).await?;
             next = page.next_page_token.clone();
-            result.extend(page.into_occurrences());
+            result.extend(page.into_occurrences(account));
             if result.len() > 5000 {
                 return Err(Failure::Unavailable);
             }
@@ -545,6 +560,7 @@ fn view(prefs: Preferences, catalog: Result<Vec<Calendar>, Failure>) -> View {
     View {
         configured: client_id().is_some(),
         connected: prefs.connected,
+        cleanup_pending: prefs.cleanup_pending,
         account,
         enabled: prefs.enabled,
         selected: prefs.selected,
@@ -594,6 +610,9 @@ pub(crate) async fn google_calendar_connect<R: Runtime>(
         .try_lock()
         .map_err(|_| "Calendar is busy. Try again shortly.")?;
     let (path, service) = app_paths(&app)?;
+    if load(&path).await?.cleanup_pending {
+        return Err("Finish removing the previous Google Calendar credential first.".into());
+    }
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|_| "Could not open the Google callback.")?;
@@ -688,11 +707,19 @@ pub(crate) async fn google_calendar_disconnect<R: Runtime>(
     settings_window(&window)?;
     let mut session = SESSION.lock().await;
     let (path, service) = app_paths(&app)?;
-    save(&path, &Preferences::default()).await?;
+    save(
+        &path,
+        &Preferences {
+            cleanup_pending: true,
+            ..Default::default()
+        },
+    )
+    .await?;
     clear_snapshot();
     session.access = None;
     let token = keychain(service.clone(), Credential::Read, true).await;
     keychain(service, Credential::Delete, true).await?;
+    save(&path, &Preferences::default()).await?;
     let Ok(Some(token)) = token else {
         return Ok(false);
     };
@@ -751,7 +778,7 @@ mod tests {
         let pairs: std::collections::HashMap<_, _> = url.query_pairs().collect();
         assert_eq!(pairs["pageToken"], "cursor");
         assert_eq!(pairs["singleEvents"], "true");
-        for field in ["description", "location", "conferenceData", "email"] {
+        for field in ["description", "location", "conferenceData", "displayName"] {
             assert!(!pairs["fields"].contains(field));
         }
     }

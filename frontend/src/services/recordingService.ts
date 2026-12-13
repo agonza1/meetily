@@ -44,6 +44,8 @@ export interface RecordingStoppedPayload {
   automatic_call_id?: string | null;
   final_transcript?: Transcript[] | null;
   caption_refinement?: 'saved' | 'empty' | 'failed' | 'unavailable' | null;
+  mlx_final_receipt?: string | null;
+  title_from_google?: boolean;
 }
 
 // Bound the start invoke: > ~40s Bluetooth mic cold-start and ~90s worst-case
@@ -137,6 +139,10 @@ export class RecordingService {
     return invoke('stop_recording', {
       args: { save_path: savePath, recording_id: recordingId }
     });
+  }
+
+  async stopRecordingWithHandoff(): Promise<StopOutcome | { outcome: StopOutcome; handoff: RecordingStoppedPayload | null }> {
+    return invoke('stop_recording', { args: { save_path: '' }, includeHandoff: true });
   }
 
   /**

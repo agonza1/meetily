@@ -330,7 +330,7 @@ async fn start_recording<R: Runtime>(
 }
 
 #[tauri::command]
-async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<audio::recording_commands::StopOutcome, String> {
+async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs, include_handoff: Option<bool>) -> Result<serde_json::Value, String> {
     log_info!("Attempting to stop recording...");
 
     let audio_args = audio::recording_commands::RecordingArgs {
@@ -339,11 +339,15 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
     let result = if let Some(recording_id) = args.recording_id {
         audio::recording_commands::stop_recording_with_id(app.clone(), audio_args, recording_id)
             .await
+            .map(|outcome| (outcome, None))
     } else {
-        audio::recording_commands::stop_recording(app.clone(), audio_args).await
+        audio::recording_commands::stop_recording_with_handoff(app.clone(), audio_args).await
     };
+    let reply = |outcome, handoff| if include_handoff == Some(true) {
+        serde_json::json!({"outcome": outcome, "handoff": handoff})
+    } else { serde_json::json!(outcome) };
     match result {
-        Ok(audio::recording_commands::StopOutcome::Stopped) => {
+        Ok((outcome @ audio::recording_commands::StopOutcome::Stopped, handoff)) => {
             RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
 
@@ -376,9 +380,9 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
                 log_info!("Successfully showed recording stopped notification");
             }
 
-            Ok(audio::recording_commands::StopOutcome::Stopped)
+            Ok(reply(outcome, handoff))
         }
-        Ok(outcome) => Ok(outcome),
+        Ok((outcome, handoff)) => Ok(reply(outcome, handoff)),
         Err(e) => {
             log_error!("Failed to stop audio recording: {}", e);
             // Still update the flag even if stopping failed

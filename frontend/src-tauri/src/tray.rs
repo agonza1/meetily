@@ -276,7 +276,7 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
             let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
 
             // Call Rust stop_recording command (like pause/resume pattern)
-            let stop_result = crate::audio::recording_commands::stop_recording(
+            let stop_result = crate::audio::recording_commands::stop_recording_with_handoff(
                 app_clone.clone(),
                 crate::audio::recording_commands::RecordingArgs {
                     save_path: save_path.to_string_lossy().to_string(),
@@ -286,17 +286,17 @@ fn toggle_recording_handler<R: Runtime>(app: &AppHandle<R>) {
 
             // Handle result
             match stop_result {
-                Ok(StopOutcome::Stopped) => {
+                Ok((StopOutcome::Stopped, handoff)) => {
                     log::info!("Tray toggle: Recording stopped successfully");
 
                     // Trigger frontend post-processing via event (works from any page)
                     // (SQLite save, navigation, analytics)
-                    if let Err(e) = app_clone.emit("recording-stop-complete", true) {
+                    if let Err(e) = app_clone.emit("recording-stop-complete", handoff) {
                         log::error!("Tray toggle: Failed to emit recording-stop-complete event: {}", e);
                     }
                 }
-                Ok(StopOutcome::AlreadyStopping) => {},
-                Ok(StopOutcome::NotActive) => update_tray_menu_async(&app_clone).await,
+                Ok((StopOutcome::AlreadyStopping, _)) => {},
+                Ok((StopOutcome::NotActive, _)) => update_tray_menu_async(&app_clone).await,
                 Err(e) => {
                     log::error!("Tray toggle: Failed to stop recording: {}", e);
                     // Revert tray state on error
@@ -374,7 +374,7 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
         let save_path = data_dir.join(format!("recording-{}.wav", timestamp));
 
         // Call Rust stop_recording command (like pause/resume pattern)
-        let stop_result = crate::audio::recording_commands::stop_recording(
+        let stop_result = crate::audio::recording_commands::stop_recording_with_handoff(
             app_clone.clone(),
             crate::audio::recording_commands::RecordingArgs {
                 save_path: save_path.to_string_lossy().to_string(),
@@ -384,17 +384,17 @@ fn stop_recording_handler<R: Runtime>(app: &AppHandle<R>) {
 
         // Handle result
         match stop_result {
-            Ok(StopOutcome::Stopped) => {
+            Ok((StopOutcome::Stopped, handoff)) => {
                 log::info!("Tray: Recording stopped successfully");
 
                 // Trigger frontend post-processing via event (works from any page)
                 // (SQLite save, navigation, analytics)
-                if let Err(e) = app_clone.emit("recording-stop-complete", true) {
+                if let Err(e) = app_clone.emit("recording-stop-complete", handoff) {
                     log::error!("Tray: Failed to emit recording-stop-complete event: {}", e);
                 }
             }
-            Ok(StopOutcome::AlreadyStopping) => {},
-            Ok(StopOutcome::NotActive) => update_tray_menu_async(&app_clone).await,
+            Ok((StopOutcome::AlreadyStopping, _)) => {},
+            Ok((StopOutcome::NotActive, _)) => update_tray_menu_async(&app_clone).await,
             Err(e) => {
                 log::error!("Tray: Failed to stop recording: {}", e);
                 // Revert tray state on error

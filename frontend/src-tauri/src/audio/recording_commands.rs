@@ -1050,7 +1050,7 @@ async fn monitor_call_end<R: Runtime>(app: AppHandle<R>, family: i32, id: uuid::
             match stop_recording_for_session(
                 app.clone(), RecordingArgs { save_path: String::new() }, None, Some((id, Some(started))),
             ).await {
-                Ok(StopOutcome::NotActive) => {} // Cancellation or the probe aged out before admission.
+                Ok((StopOutcome::NotActive, _)) => {} // Cancellation or the probe aged out before admission.
                 Ok(_) => return,
                 Err(error) => { warn!("Native call stop failed: {error}"); return; }
             }
@@ -1075,6 +1075,12 @@ pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
     args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
+    stop_recording_with_handoff(app, args).await.map(|(outcome, _)| outcome)
+}
+
+pub(crate) async fn stop_recording_with_handoff<R: Runtime>(
+    app: AppHandle<R>, args: RecordingArgs,
+) -> Result<(StopOutcome, Option<serde_json::Value>), String> {
     stop_recording_for_session(app, args, None, None).await
 }
 
@@ -1083,7 +1089,7 @@ pub(crate) async fn stop_recording_with_id<R: Runtime>(
     args: RecordingArgs,
     recording_id: uuid::Uuid,
 ) -> Result<StopOutcome, String> {
-    stop_recording_for_session(app, args, None, Some((recording_id, None))).await
+    stop_recording_for_session(app, args, None, Some((recording_id, None))).await.map(|(outcome, _)| outcome)
 }
 
 async fn stop_recording_for_session<R: Runtime>(
@@ -1091,7 +1097,7 @@ async fn stop_recording_for_session<R: Runtime>(
     _args: RecordingArgs,
     expected_session: Option<&Arc<super::RecordingState>>,
     automatic_end: Option<(uuid::Uuid, Option<Instant>)>,
-) -> Result<StopOutcome, String> {
+) -> Result<(StopOutcome, Option<serde_json::Value>), String> {
     let (manager_for_cleanup, _stopping_guard) = {
         let mut manager = RECORDING_MANAGER.lock().unwrap();
         let admission = take_for_stop(
@@ -1121,7 +1127,7 @@ async fn stop_recording_for_session<R: Runtime>(
                 manager.request_capture_finish();
                 (Some(manager), guard)
             },
-            Err(outcome) => return Ok(outcome),
+            Err(outcome) => return Ok((outcome, None)),
         }
     };
     let _ = app.emit("native-call-end-changed", ());
@@ -1555,9 +1561,7 @@ async fn stop_recording_for_session<R: Runtime>(
     );
 
     // Emit final stop event with folder_path and meeting_name for frontend to save
-    let stopped_event = app.emit(
-        "recording-stopped",
-        serde_json::json!({
+    let handoff = serde_json::json!({
             "message": "Recording stopped",
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
@@ -1567,8 +1571,8 @@ async fn stop_recording_for_session<R: Runtime>(
             "final_transcript": if automatic_end.is_none() { final_transcript } else { None },
             "caption_refinement": caption_refinement,
             "mlx_final_receipt": mlx_final_receipt.filter(|_| automatic_end.is_none())
-        }),
-    );
+        });
+    let stopped_event = app.emit("recording-stopped", &handoff);
     if automatic_end.is_none() {
         stopped_event.map_err(|e| e.to_string())?;
     }
@@ -1577,7 +1581,7 @@ async fn stop_recording_for_session<R: Runtime>(
     crate::tray::update_tray_menu(&app);
 
     info!("Recording shutdown completed");
-    Ok(StopOutcome::Stopped)
+    Ok((StopOutcome::Stopped, automatic_end.is_none().then_some(handoff)))
 }
 
 /// Check if recording is active
@@ -2039,8 +2043,8 @@ fn spawn_device_event_processor<R: Runtime>(
                         {
                             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": "Audio capture is unavailable. Stopping and saving this recording."}));
                             let result = stop_recording_for_session(app.clone(), RecordingArgs { save_path: String::new() }, Some(&session), None).await;
-                            let result = result.and_then(|outcome| {
-                                if outcome == StopOutcome::Stopped { app.emit("recording-stop-complete", true).map_err(|e| e.to_string()) } else { Ok(()) }
+                            let result = result.and_then(|(outcome, handoff)| {
+                                if outcome == StopOutcome::Stopped { app.emit("recording-stop-complete", handoff).map_err(|e| e.to_string()) } else { Ok(()) }
                             });
                             if let Err(e) = result {
                                 error!("Automatic recording shutdown failed: {}", e);
