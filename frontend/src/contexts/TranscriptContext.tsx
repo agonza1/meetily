@@ -110,7 +110,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     const setupRecordingListeners = async () => {
       try {
         // Listen for recording-started event
-        unlistenRecordingStarted = await recordingService.onRecordingStarted(async ({ automatic_call_id: automaticCallId, recovery }) => {
+        unlistenRecordingStarted = await recordingService.onRecordingStarted(async ({ automatic_call_id: automaticCallId, recovery, meeting_name, title_from_google }) => {
           if (disposed) return;
           setLiveDraft(null);
           try {
@@ -125,7 +125,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             console.log('[Recording Started] 💾 IndexedDB meeting ID stored:', meetingId);
 
             // Automatic recordings carry a session snapshot, not a lookup of the current manager.
-            const meetingName = automaticCallId ? recovery?.title : await recordingService.getRecordingMeetingName();
+            const meetingName = meeting_name ?? (automaticCallId ? recovery?.title : await recordingService.getRecordingMeetingName());
 
             // Use a better fallback that matches the backend's naming pattern
             const effectiveTitle = meetingName || `Meeting ${new Date().toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-')}`;
@@ -135,6 +135,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
               await indexedDBService.saveMeetingMetadata({
                 meetingId, title: effectiveTitle, startTime, lastUpdated: startTime,
                 transcriptCount: 0, savedToSQLite: false, nativeRecording: true,
+                titleFromGoogle: title_from_google,
                 folderPath: recovery?.folder_path || undefined,
               });
               return;
@@ -144,6 +145,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             await indexedDBService.saveMeetingMetadata({
               meetingId,
               title: effectiveTitle,
+              titleFromGoogle: title_from_google,
               startTime: Date.now(),
               lastUpdated: Date.now(),
               transcriptCount: 0,

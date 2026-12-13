@@ -10,10 +10,10 @@ test('MLX save sends a native receipt instead of resubmitting transcript text', 
     { meeting_id: 'final-meeting' } as T
   ));
   try {
-    const result = await storageService.saveMlxFinalMeeting('Final', '/synthetic/final', 'native-receipt');
+    const result = await storageService.saveMlxFinalMeeting('Final', '/synthetic/final', 'native-receipt', true);
     expect(result).toEqual({ meeting_id: 'final-meeting' });
     expect(invoke).toHaveBeenCalledWith('api_save_transcript', {
-      meetingTitle: 'Final', folderPath: '/synthetic/final', transcripts: [], mlxFinalReceipt: 'native-receipt',
+      meetingTitle: 'Final', folderPath: '/synthetic/final', transcripts: [], mlxFinalReceipt: 'native-receipt', titleFromGoogle: true,
     });
   } finally {
     invoke.mockRestore();
@@ -33,7 +33,7 @@ test('recovery retains the recording folder link but does not replace its native
   });
   const metadata = spyOn(indexedDBService, 'getMeetingMetadata').mockResolvedValue({
     meetingId, title, folderPath, startTime: 0, lastUpdated: 0,
-    transcriptCount: 1, savedToSQLite: false,
+    transcriptCount: 1, savedToSQLite: false, titleFromGoogle: true,
   });
   const transcripts = spyOn(indexedDBService, 'getTranscripts').mockResolvedValue([{
     meetingId, id: 42, sequenceId: 7, text: 'post gres shipped', timestamp, confidence: 0.875, storedAt: 0,
@@ -56,6 +56,7 @@ test('recovery retains the recording folder link but does not replace its native
       meetingTitle: title,
       folderPath,
       folderTranscriptMode: 'preserve',
+      titleFromGoogle: true,
       transcripts: [expect.objectContaining({ id: '42', sequence_id: 7, text: 'post gres shipped', timestamp })],
     }));
     expect(markSaved).toHaveBeenCalledWith(meetingId);

@@ -90,17 +90,22 @@ export function useRecordingStop(
           meeting_name?: string;
           final_transcript?: Transcript[] | null;
           mlx_final_receipt?: string | null;
+          title_from_google?: boolean;
           saved_natively?: boolean;
         }>('recording-stopped', async (event) => {
           if (event.payload.saved_natively) return;
           // Create promise that resolves when sessionStorage is set (prevents race condition)
           recordingStoppedDataRef.current = (async () => {
-            const { folder_path, meeting_name, final_transcript, mlx_final_receipt } = event.payload;
+            const { folder_path, meeting_name, final_transcript, mlx_final_receipt, title_from_google } = event.payload;
             mlxFinalRef.current = folder_path && mlx_final_receipt && final_transcript?.length
               ? { receipt: mlx_final_receipt, folderPath: folder_path, transcripts: final_transcript }
               : null;
 
             // Store folder_path and meeting_name for later use in handleRecordingStop
+            sessionStorage.removeItem('last_recording_folder_path');
+            sessionStorage.removeItem('last_recording_meeting_name');
+            sessionStorage.removeItem('last_recording_title_from_google');
+            if (title_from_google) sessionStorage.setItem('last_recording_title_from_google', 'true');
             if (folder_path) {
               sessionStorage.setItem('last_recording_folder_path', folder_path);
             }
@@ -140,6 +145,9 @@ export function useRecordingStop(
     const mlxFinal = mlxFinalRef.current;
     mlxFinalRef.current = null;
     const finalTranscript = mlxFinal?.transcripts;
+    const stoppedFolderPath = mlxFinal?.folderPath ?? sessionStorage.getItem('last_recording_folder_path');
+    const stoppedMeetingName = sessionStorage.getItem('last_recording_meeting_name');
+    const stoppedTitleFromGoogle = sessionStorage.getItem('last_recording_title_from_google') === 'true';
 
     // Set status to STOPPING immediately
     setStatus(RecordingStatus.STOPPING);
@@ -253,20 +261,18 @@ export function useRecordingStop(
         const freshTranscripts = finalTranscript ?? [...transcriptsRef.current];
 
         // Get folder_path and meeting_name from recording-stopped event
-        const folderPath = mlxFinal?.folderPath ?? sessionStorage.getItem('last_recording_folder_path');
-        const savedMeetingName = sessionStorage.getItem('last_recording_meeting_name');
+        const folderPath = stoppedFolderPath;
+        const savedMeetingName = stoppedMeetingName;
 
         console.log('💾 Saving COMPLETE transcripts to database...', {
           transcript_count: freshTranscripts.length,
-          meeting_name: savedMeetingName || meetingTitle,
-          folder_path: folderPath,
         });
 
         try {
           const title = savedMeetingName || meetingTitle || 'New Meeting';
           const responseData = mlxFinal
-            ? await storageService.saveMlxFinalMeeting(title, mlxFinal.folderPath, mlxFinal.receipt)
-            : await storageService.saveMeeting(title, freshTranscripts, folderPath, 'patchLive');
+            ? await storageService.saveMlxFinalMeeting(title, mlxFinal.folderPath, mlxFinal.receipt, stoppedTitleFromGoogle || undefined)
+            : await storageService.saveMeeting(title, freshTranscripts, folderPath, 'patchLive', stoppedTitleFromGoogle || undefined);
 
           const meetingId = responseData.meeting_id;
           if (!meetingId) {
@@ -308,6 +314,7 @@ export function useRecordingStop(
           // Clean up session storage
           sessionStorage.removeItem('last_recording_folder_path');
           sessionStorage.removeItem('last_recording_meeting_name');
+          sessionStorage.removeItem('last_recording_title_from_google');
           // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
           sessionStorage.removeItem('indexeddb_current_meeting_id');
 

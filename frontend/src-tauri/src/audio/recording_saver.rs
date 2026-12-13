@@ -48,6 +48,8 @@ pub struct MeetingMetadata {
     pub version: String,
     pub meeting_id: Option<String>,
     pub meeting_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_source: Option<String>,
     pub created_at: String,
     pub completed_at: Option<String>,
     pub duration_seconds: Option<f64>,
@@ -69,6 +71,7 @@ pub struct RecordingSaver {
     incremental_saver: Option<Arc<AsyncMutex<IncrementalAudioSaver>>>,
     meeting_folder: Option<PathBuf>,
     meeting_name: Option<String>,
+    pub(super) title_from_google: bool,
     metadata: Option<MeetingMetadata>,
     transcript_segments: Arc<Mutex<Vec<TranscriptSegment>>>,
     accumulation: Option<tokio::task::JoinHandle<()>>,
@@ -80,6 +83,7 @@ impl RecordingSaver {
             incremental_saver: None,
             meeting_folder: None,
             meeting_name: None,
+            title_from_google: false,
             metadata: None,
             transcript_segments: Arc::new(Mutex::new(Vec::new())),
             accumulation: None,
@@ -215,6 +219,7 @@ impl RecordingSaver {
             version: "1.0".to_string(),
             meeting_id: None,  // Will be set by backend
             meeting_name: Some(meeting_name.to_string()),
+            title_source: self.title_from_google.then(|| "google_calendar".into()),
             created_at: chrono::Utc::now().to_rfc3339(),
             completed_at: None,
             duration_seconds: None,

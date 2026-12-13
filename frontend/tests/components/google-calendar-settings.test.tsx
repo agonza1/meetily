@@ -1,0 +1,56 @@
+import { expect, spyOn, test } from 'bun:test';
+import React from 'react';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import * as tauri from '@tauri-apps/api/core';
+import { GoogleCalendarSettings } from '../../src/components/GoogleCalendarSettings';
+
+test('Calendar connects only by action, saves multiple calendars, and disconnects offline', async () => {
+  const oldPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+  Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+  const desktop = spyOn(tauri, 'isTauri').mockReturnValue(true);
+  const disconnected = { configured: true, connected: false, selected: [], calendars: [], enabled: false };
+  const connected = {
+    ...disconnected, connected: true, account: 'primary@example.test',
+    calendars: [
+      { id: 'primary@example.test', summary: 'Primary calendar', primary: true },
+      { id: 'shared@example.test', summary: 'Shared calendar', primary: false },
+    ],
+  };
+  let current = disconnected;
+  const invoke = spyOn(tauri, 'invoke').mockImplementation(async <T,>(command: string): Promise<T> => {
+    switch (command) {
+      case 'google_calendar_status': return current as T;
+      case 'google_calendar_connect': current = connected; return current as T;
+      case 'google_calendar_select': return undefined as T;
+      case 'google_calendar_disconnect': current = disconnected; return false as T;
+      default: throw new Error(`Unexpected command: ${command}`);
+    }
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(<GoogleCalendarSettings />); });
+    const root = renderer!.root;
+    const click = async (label: string) => {
+      const button = root.findAllByType('button').find(node => node.children.includes(label));
+      expect(button).toBeDefined();
+      await act(async () => { button!.props.onClick(); });
+    };
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(['google_calendar_status']);
+    await click('Connect Google Calendar');
+    const [primary, shared] = root.findAllByType('input').filter(node => node.props.onChange);
+    await act(async () => primary.props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => shared.props.onChange({ currentTarget: { checked: true } }));
+    expect(invoke).toHaveBeenLastCalledWith('google_calendar_select', {
+      enabled: false, selected: ['primary@example.test', 'shared@example.test'],
+    });
+    await click('Disconnect');
+    expect(root.findAllByType('input')).toHaveLength(0);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Disconnected locally');
+  } finally {
+    await act(async () => { renderer?.unmount(); });
+    invoke.mockRestore();
+    desktop.mockRestore();
+    if (oldPlatform) Object.defineProperty(navigator, 'platform', oldPlatform);
+    else Reflect.deleteProperty(navigator, 'platform');
+  }
+});

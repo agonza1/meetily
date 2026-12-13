@@ -530,6 +530,15 @@ impl RecordingManager {
         self.recording_saver.set_meeting_name(name);
     }
 
+    pub(super) fn set_recording_title(&mut self, name: String, from_google: bool) {
+        self.set_meeting_name(Some(name));
+        self.recording_saver.title_from_google = from_google;
+    }
+
+    pub(super) fn title_from_google(&self) -> bool {
+        self.recording_saver.title_from_google
+    }
+
     /// Add a structured transcript segment to be saved later
     pub fn add_transcript_segment(&self, segment: super::recording_saver::TranscriptSegment) {
         self.recording_saver.add_transcript_segment(segment);

@@ -443,9 +443,16 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
+    start_with_default_devices(app, crate::calendar::StartTitle::new(meeting_name, false)).await
+}
+
+pub(crate) async fn start_with_default_devices<R: Runtime>(
+    app: AppHandle<R>,
+    title: crate::calendar::StartTitle,
+) -> Result<(), String> {
     info!(
         "Starting recording with default devices; meeting_name_configured={}",
-        meeting_name.is_some()
+        title.configured()
     );
 
     #[cfg(target_os = "linux")]
@@ -535,15 +542,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let mut manager = RecordingManager::new();
 
     // Always ensure a meeting name is set so incremental saver initializes
-    let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
-        // Example: Meeting 2025-10-03_08-25-23
-        let now = chrono::Local::now();
-        format!(
-            "Meeting {}",
-            now.format("%Y-%m-%d_%H-%M-%S")
-        )
-    });
-    manager.set_meeting_name(Some(effective_meeting_name));
+    let (effective_meeting_name, from_google) = title.resolve(chrono::Utc::now());
+    manager.set_recording_title(effective_meeting_name.clone(), from_google);
 
     #[cfg(target_os = "linux")]
     {
@@ -651,7 +651,9 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         "message": "Recording started successfully with parallel processing",
         "devices": ["Default Microphone", "Default System Audio"],
         "refines_captions": buffered_mlx && auto_save,
-        "workers": 3
+        "workers": 3,
+        "meeting_name": effective_meeting_name,
+        "title_from_google": from_google
     })).map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect recording state
@@ -678,14 +680,14 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
-    start_with_devices(app, mic_device_name, system_device_name, meeting_name, None).await
+    start_with_devices(app, mic_device_name, system_device_name, crate::calendar::StartTitle::new(meeting_name, false), None).await
 }
 
 pub(crate) async fn start_with_devices<R: Runtime>(
     app: AppHandle<R>,
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
-    meeting_name: Option<String>,
+    title: crate::calendar::StartTitle,
     automatic_call: Option<(i32, Option<uuid::Uuid>)>,
 ) -> Result<(), String> {
     let end_generation = {
@@ -696,7 +698,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
         "Starting recording with specific devices; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
         mic_device_name.is_some(),
         system_device_name.is_some(),
-        meeting_name.is_some()
+        title.configured()
     );
 
     #[cfg(target_os = "linux")]
@@ -808,14 +810,8 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     }
 
     // Always ensure a meeting name is set so incremental saver initializes
-    let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
-        let now = chrono::Local::now();
-        format!(
-            "Meeting {}",
-            now.format("%Y-%m-%d_%H-%M-%S")
-        )
-    });
-    manager.set_meeting_name(Some(effective_meeting_name));
+    let (effective_meeting_name, from_google) = title.resolve(chrono::Utc::now());
+    manager.set_recording_title(effective_meeting_name.clone(), from_google);
 
     #[cfg(target_os = "linux")]
     {
@@ -929,6 +925,8 @@ pub(crate) async fn start_with_devices<R: Runtime>(
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
+        "meeting_name": effective_meeting_name,
+        "title_from_google": from_google,
         "message": "Recording started with custom devices and parallel processing",
         "automatic_call_id": session.automatic_call_owner.get().map(|(_, id)| id),
         "recovery": recovery,
@@ -1272,6 +1270,7 @@ async fn stop_recording_for_session<R: Runtime>(
     let drained_segments = manager_for_cleanup.as_ref()
         .map(|manager| manager.get_transcript_segments()).unwrap_or_default();
     let live_segment_count = drained_segments.len() as u64;
+    let title_from_google = manager_for_cleanup.as_ref().is_some_and(|manager| manager.title_from_google());
     let drained_segments = automatic_end.is_some().then_some(drained_segments);
     let use_mlx = manager_for_cleanup.as_ref().is_some_and(|manager| manager.buffered_mlx);
     let refines = manager_for_cleanup.as_ref().is_some_and(|manager| manager.get_state().refines_captions.load(Ordering::Relaxed));
@@ -1335,8 +1334,8 @@ async fn stop_recording_for_session<R: Runtime>(
         } else {
             super::recording_saver::live_save_payload(drained_segments.unwrap_or_default())
         };
-        save_detected_stop_transcript(
-            &app, name.clone(), folder.as_deref(), transcripts, mlx_final_receipt,
+        save_detected_stop_transcript_with_source(
+            &app, name.clone(), folder.as_deref(), transcripts, mlx_final_receipt, title_from_google,
         ).await
     } else {
         None
@@ -1536,13 +1535,8 @@ async fn stop_recording_for_session<R: Runtime>(
     // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
 
     // Manual stops still hand off persistence to the frontend.
-    let (folder_path_str, meeting_name_str) = match (&meeting_folder, &meeting_name) {
-        (Some(path), Some(name)) => (
-            Some(path.to_string_lossy().to_string()),
-            Some(name.clone()),
-        ),
-        _ => (None, None),
-    };
+    let folder_path_str = meeting_folder.as_ref().map(|path| path.to_string_lossy().into_owned());
+    let meeting_name_str = meeting_name;
 
     info!(
         "Preparing recording metadata for frontend save; folder_available={}, meeting_name_available={}",
@@ -1567,6 +1561,7 @@ async fn stop_recording_for_session<R: Runtime>(
             "message": "Recording stopped",
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
+            "title_from_google": title_from_google,
             "saved_natively": automatic_end.is_some(),
             "automatic_call_id": automatic_end.map(|(id, _)| id),
             "final_transcript": if automatic_end.is_none() { final_transcript } else { None },
@@ -1595,6 +1590,7 @@ pub(super) fn recording_or_stopping() -> bool {
     IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
 }
 
+#[cfg(test)]
 pub(super) async fn save_detected_stop_transcript<R: Runtime>(
     app: &AppHandle<R>,
     name: Option<String>,
@@ -1602,11 +1598,19 @@ pub(super) async fn save_detected_stop_transcript<R: Runtime>(
     transcripts: Vec<serde_json::Value>,
     mlx_final_receipt: Option<uuid::Uuid>,
 ) -> Option<String> {
+    save_detected_stop_transcript_with_source(app, name, folder, transcripts, mlx_final_receipt, false).await
+}
+
+async fn save_detected_stop_transcript_with_source<R: Runtime>(
+    app: &AppHandle<R>, name: Option<String>, folder: Option<&std::path::Path>,
+    transcripts: Vec<serde_json::Value>, mlx_final_receipt: Option<uuid::Uuid>,
+    title_from_google: bool,
+) -> Option<String> {
     match crate::api::api::api_save_transcript(
         app.clone(), app.state(), name.unwrap_or_else(|| "New Meeting".into()),
         transcripts, folder.map(|path| path.to_string_lossy().into_owned()),
         None, Some(crate::database::repositories::transcript::FolderTranscriptMode::PatchLive),
-        mlx_final_receipt,
+        mlx_final_receipt, Some(title_from_google),
     ).await {
         Ok(result) => result["meeting_id"].as_str().map(str::to_owned),
         Err(_) => {

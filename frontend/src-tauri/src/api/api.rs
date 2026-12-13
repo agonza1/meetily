@@ -1011,6 +1011,7 @@ pub async fn api_save_transcript<R: Runtime>(
     auth_token: Option<String>,
     folder_transcript_mode: Option<FolderTranscriptMode>,
     mlx_final_receipt: Option<uuid::Uuid>,
+    title_from_google: Option<bool>,
 ) -> Result<serde_json::Value, String> {
     log_info!(
         "Transcript save requested; transcript_count={}, folder_configured={}, auth_present={}",
@@ -1030,7 +1031,7 @@ pub async fn api_save_transcript<R: Runtime>(
         // A caller-provided flag or transcript payload cannot bypass glossary processing.
         let finalized = PENDING_MLX_FINAL.take(receipt, folder_path.as_deref())
             .ok_or("The finalized transcript handoff is no longer available.")?;
-        finalized.save(pool, &meeting_title).await
+        finalized.save_with_source(pool, &meeting_title, title_from_google.unwrap_or(false)).await
     } else {
         let transcripts_to_save: Vec<RecordingSaveSegment> = transcripts
             .into_iter()
@@ -1040,8 +1041,8 @@ pub async fn api_save_transcript<R: Runtime>(
                 log_error!("Failed to parse transcript segments: {}", e);
                 format!("Invalid transcript data format: {}. Please check the data structure.", e)
             })?;
-        TranscriptsRepository::save_finalized_recording(
-            pool, &meeting_title, transcripts_to_save, folder_path, folder_mode,
+        TranscriptsRepository::save_finalized_with_source(
+            pool, &meeting_title, transcripts_to_save, folder_path, folder_mode, title_from_google.unwrap_or(false),
         ).await
     };
     match saved {

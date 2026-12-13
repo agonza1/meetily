@@ -190,7 +190,7 @@ impl MeetingsRepository {
         let now = Utc::now().naive_utc();
 
         let rows_affected =
-            sqlx::query("UPDATE meetings SET title = ?, title_is_protected = 1, updated_at = ? WHERE id = ?")
+            sqlx::query("UPDATE meetings SET title = ?, title_is_protected = 1, title_source = 'manual', updated_at = ? WHERE id = ?")
                 .bind(new_title)
                 .bind(now)
                 .bind(meeting_id)

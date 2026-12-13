@@ -43,22 +43,25 @@ export class StorageService {
     meetingTitle: string,
     transcripts: Transcript[],
     folderPath: string | null,
-    folderTranscriptMode: FolderTranscriptMode = 'preserve'
+    folderTranscriptMode: FolderTranscriptMode = 'preserve',
+    titleFromGoogle?: boolean,
   ): Promise<SaveMeetingResponse> {
     return invoke<SaveMeetingResponse>('api_save_transcript', {
       meetingTitle,
       transcripts,
       folderPath,
       folderTranscriptMode,
+      ...(titleFromGoogle ? { titleFromGoogle } : {}),
     });
   }
 
-  async saveMlxFinalMeeting(meetingTitle: string, folderPath: string, mlxFinalReceipt: string): Promise<SaveMeetingResponse> {
+  async saveMlxFinalMeeting(meetingTitle: string, folderPath: string, mlxFinalReceipt: string, titleFromGoogle?: boolean): Promise<SaveMeetingResponse> {
     return invoke<SaveMeetingResponse>('api_save_transcript', {
       meetingTitle,
       transcripts: [],
       folderPath,
       mlxFinalReceipt,
+      ...(titleFromGoogle ? { titleFromGoogle } : {}),
     });
   }
 

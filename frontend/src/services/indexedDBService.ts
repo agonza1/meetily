@@ -8,6 +8,7 @@
 export interface MeetingMetadata {
   meetingId: string;          // Primary key: "meeting-{timestamp}"
   title: string;              // Meeting title
+  titleFromGoogle?: boolean;
   startTime: number;          // Unix timestamp (ms)
   lastUpdated: number;        // Unix timestamp (ms)
   transcriptCount: number;    // Number of transcript segments

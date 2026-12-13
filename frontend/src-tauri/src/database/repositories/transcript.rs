@@ -75,8 +75,13 @@ impl MlxFinalizedRecording {
         (self.receipt, &self.segments)
     }
 
+    #[cfg(test)]
     pub(crate) async fn save(self, pool: &SqlitePool, title: &str) -> Result<String, SqlxError> {
-        TranscriptsRepository::save_with_clock(pool, title, &self.segments, Some(self.folder), Some("mlx")).await
+        self.save_with_source(pool, title, false).await
+    }
+
+    pub(crate) async fn save_with_source(self, pool: &SqlitePool, title: &str, from_google: bool) -> Result<String, SqlxError> {
+        TranscriptsRepository::save_with_source(pool, title, &self.segments, Some(self.folder), Some("mlx"), from_google).await
     }
 }
 
@@ -88,10 +93,17 @@ impl TranscriptsRepository {
         folder: Option<String>,
         folder_mode: FolderTranscriptMode,
     ) -> Result<String, SqlxError> {
+        Self::save_finalized_with_source(pool, title, input, folder, folder_mode, false).await
+    }
+
+    pub(crate) async fn save_finalized_with_source(
+        pool: &SqlitePool, title: &str, input: Vec<RecordingSaveSegment>, folder: Option<String>,
+        folder_mode: FolderTranscriptMode, from_google: bool,
+    ) -> Result<String, SqlxError> {
         let (mut segments, sequence_ids): (Vec<_>, Vec<_>) = input.into_iter()
             .map(|entry| (entry.segment, entry.sequence_id)).unzip();
         let changed = crate::glossary::apply(pool, &mut segments).await;
-        let meeting_id = Self::save_transcript(pool, title, &segments, folder.clone()).await?;
+        let meeting_id = Self::save_with_source(pool, title, &segments, folder.clone(), None, from_google).await?;
         if let Some(folder) = folder {
             let write = tokio::task::spawn_blocking(move || {
                 let folder = std::path::Path::new(&folder);
@@ -133,6 +145,13 @@ impl TranscriptsRepository {
         folder_path: Option<String>,
         audio_clock: Option<&str>,
     ) -> Result<String, SqlxError> {
+        Self::save_with_source(pool, meeting_title, transcripts, folder_path, audio_clock, false).await
+    }
+
+    async fn save_with_source(
+        pool: &SqlitePool, meeting_title: &str, transcripts: &[TranscriptSegment],
+        folder_path: Option<String>, audio_clock: Option<&str>, from_google: bool,
+    ) -> Result<String, SqlxError> {
         let meeting_id = format!("meeting-{}", Uuid::new_v4());
 
         let mut conn = pool.acquire().await?;
@@ -142,7 +161,7 @@ impl TranscriptsRepository {
 
         // 1. Create the new meeting
         let result = sqlx::query(
-            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path, speaker_audio_clock) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO meetings (id, title, created_at, updated_at, folder_path, speaker_audio_clock, title_source, title_is_protected) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&meeting_id)
         .bind(meeting_title)
@@ -150,6 +169,8 @@ impl TranscriptsRepository {
         .bind(now)
         .bind(&folder_path)
         .bind(audio_clock)
+        .bind(from_google.then_some("google_calendar"))
+        .bind(from_google)
         .execute(&mut *transaction)
         .await;
 
