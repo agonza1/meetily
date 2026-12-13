@@ -2,6 +2,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Mic, Volume2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { GoogleCalendarSettings } from '@/components/GoogleCalendarSettings';
 import { OnboardingContainer } from '../OnboardingContainer';
 import { PermissionRow } from '../shared';
 import { useOnboarding } from '@/contexts/OnboardingContext';
@@ -9,6 +10,7 @@ import { useOnboarding } from '@/contexts/OnboardingContext';
 export function PermissionsStep() {
   const { setPermissionStatus, setPermissionsSkipped, permissions, completeOnboarding } = useOnboarding();
   const [isPending, setIsPending] = useState(false);
+  const [calendarBusy, setCalendarBusy] = useState(false);
 
   // Check permissions - only logs current state, doesn't auto-authorize
   // Actual permission checks are done via explicit user actions (clicking Enable)
@@ -144,17 +146,20 @@ export function PermissionsStep() {
           />
         </div>
 
+        <GoogleCalendarSettings onboarding onBusyChange={setCalendarBusy} />
+
         {/* Action Buttons */}
         <div className="flex flex-col gap-3 pt-4">
-          <Button onClick={handleFinish} disabled={!allPermissionsGranted} className="w-full h-11">
+          <Button onClick={handleFinish} disabled={!allPermissionsGranted || calendarBusy} className="w-full h-11">
             Finish Setup
           </Button>
 
           <button
             onClick={handleSkip}
-            className="text-sm text-neutral-500 hover:text-neutral-700 transition-colors"
+            disabled={calendarBusy}
+            className="text-sm text-neutral-500 hover:text-neutral-700 transition-colors disabled:opacity-50"
           >
-            I'll do this later
+            Continue without recording permissions
           </button>
 
           {!allPermissionsGranted && (

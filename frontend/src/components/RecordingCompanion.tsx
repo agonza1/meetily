@@ -75,7 +75,11 @@ function DesktopRecordingControls() {
       if (action === 'start') {
         await handleRecordingStart(automaticFamily, guard, permit);
       } else if (action === 'stop') {
-        if (await recordingService.stopRecording('') === 'stopped') await emit('recording-stop-complete', true);
+        const result = await recordingService.stopRecordingWithHandoff();
+        if (result === 'stopped') await emit('recording-stop-complete', true);
+        else if (typeof result !== 'string' && result.outcome === 'stopped' && result.handoff) {
+          await emit('recording-stop-complete', result.handoff);
+        }
       } else if (action === 'pause') {
         if (state.isPaused) await recordingService.resumeRecording();
         else await recordingService.pauseRecording();

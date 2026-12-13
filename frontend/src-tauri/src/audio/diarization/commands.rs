@@ -1203,7 +1203,7 @@ mod tests {
         let final_id = save_detected_stop_transcript(handle, None, Some(temp.path()), Vec::new(), Some(receipt)).await.unwrap();
         assert!(save_detected_stop_transcript(handle, None, Some(temp.path()), Vec::new(), Some(receipt)).await.is_none());
         let no_audio = crate::api::api::api_save_transcript(handle.clone(), handle.state(), "Transcript only".into(), payload(), None,
-            None, Some(FolderTranscriptMode::PatchLive), None).await.unwrap()["meeting_id"].as_str().unwrap().to_owned();
+            None, Some(FolderTranscriptMode::PatchLive), None, None).await.unwrap()["meeting_id"].as_str().unwrap().to_owned();
         let empty = save_detected_stop_transcript(handle, None, Some(temp.path()), vec![], None).await.unwrap();
         sqlx::query("CREATE TRIGGER reject_save BEFORE INSERT ON transcripts BEGIN SELECT RAISE(FAIL, 'test failure'); END")
             .execute(pool).await.unwrap();
@@ -1225,7 +1225,7 @@ mod tests {
         // Manual Stop uses the same API after the guard, with no native receipt.
         let busy = recording_starting();
         let manual_save = || crate::api::api::api_save_transcript(handle.clone(), handle.state(), "Manual stop".into(), payload(), folder(),
-            None, Some(FolderTranscriptMode::PatchLive), None);
+            None, Some(FolderTranscriptMode::PatchLive), None, None);
         let cancelled = manual_save().await.unwrap()["meeting_id"].as_str().unwrap().to_owned();
         let opted_out = manual_save().await.unwrap()["meeting_id"].as_str().unwrap().to_owned();
         wait_for(|| seen(&cancelled, "queued") == 1 && seen(&opted_out, "queued") == 1).await;
@@ -1859,7 +1859,7 @@ mod tests {
         let receipt = final_recording.handoff().0;
         PENDING_MLX_FINAL.publish(final_recording);
         let saved = api_save_transcript(handle.clone(), handle.state(), "Synthetic speaker test".into(), vec![],
-            Some(folder.to_str().unwrap().to_owned()), None, None, Some(receipt)).await.unwrap();
+            Some(folder.to_str().unwrap().to_owned()), None, None, Some(receipt), None).await.unwrap();
         let id = saved["meeting_id"].as_str().unwrap();
         let state = tokio::time::timeout(Duration::from_secs(120), async {
             loop {

@@ -379,6 +379,10 @@ async fn blocking_keychain<T: Send + 'static>(
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
+        let _interaction_lock = crate::utils::KEYCHAIN_INTERACTION_LOCK
+            .lock()
+            .map_err(|_| "Could not access the ChatGPT connection.")?;
+        #[cfg(target_os = "macos")]
         let _interaction_guard = if allow_keychain_ui {
             None
         } else {

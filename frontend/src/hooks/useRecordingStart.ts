@@ -264,7 +264,6 @@ export function useRecordingStart(
 
             // Update UI state after successful backend start
             // Note: RECORDING status will be set by RecordingStateContext event listener
-            setMeetingTitle(generatedMeetingTitle);
             setIsRecording(true);
             clearTranscripts();
             setIsMeetingActive(true);
@@ -364,7 +363,6 @@ export function useRecordingStart(
 
         // Update UI state after successful backend start
         // Note: RECORDING status will be set by RecordingStateContext event listener
-        setMeetingTitle(generatedMeetingTitle);
         setIsRecording(true);
         clearTranscripts();
         setIsMeetingActive(true);

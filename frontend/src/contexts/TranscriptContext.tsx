@@ -22,7 +22,7 @@ interface TranscriptContextType {
   setMeetingTitle: (title: string) => void;
   clearTranscripts: () => void;
   currentMeetingId: string | null;
-  markMeetingAsSaved: () => Promise<void>;
+  markMeetingAsSaved: (stoppedMeetingId?: string) => Promise<void>;
 }
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
@@ -110,22 +110,23 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     const setupRecordingListeners = async () => {
       try {
         // Listen for recording-started event
-        unlistenRecordingStarted = await recordingService.onRecordingStarted(async ({ automatic_call_id: automaticCallId, recovery }) => {
+        unlistenRecordingStarted = await recordingService.onRecordingStarted(async ({ automatic_call_id: automaticCallId, recovery, meeting_name, title_from_google, recovery_id }) => {
           if (disposed) return;
           setLiveDraft(null);
           try {
             // Generate unique meeting ID
             const startTime = Date.now();
-            const meetingId = automaticCallId ? `meeting-${automaticCallId}` : `meeting-${startTime}`;
+            const meetingId = `meeting-${recovery_id ?? automaticCallId ?? startTime}`;
             currentMeetingIdRef.current = meetingId;
             setCurrentMeetingId(meetingId);
 
             // Store in sessionStorage as fallback for markMeetingAsSaved
             sessionStorage.setItem('indexeddb_current_meeting_id', meetingId);
+            sessionStorage.setItem('latest_recording_recovery_id', meetingId);
             console.log('[Recording Started] 💾 IndexedDB meeting ID stored:', meetingId);
 
             // Automatic recordings carry a session snapshot, not a lookup of the current manager.
-            const meetingName = automaticCallId ? recovery?.title : await recordingService.getRecordingMeetingName();
+            const meetingName = meeting_name ?? (automaticCallId ? recovery?.title : await recordingService.getRecordingMeetingName());
 
             // Use a better fallback that matches the backend's naming pattern
             const effectiveTitle = meetingName || `Meeting ${new Date().toISOString().slice(0, 19).replace('T', '_').replace(/:/g, '-')}`;
@@ -135,6 +136,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
               await indexedDBService.saveMeetingMetadata({
                 meetingId, title: effectiveTitle, startTime, lastUpdated: startTime,
                 transcriptCount: 0, savedToSQLite: false, nativeRecording: true,
+                titleFromGoogle: title_from_google,
                 folderPath: recovery?.folder_path || undefined,
               });
               return;
@@ -144,6 +146,7 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
             await indexedDBService.saveMeetingMetadata({
               meetingId,
               title: effectiveTitle,
+              titleFromGoogle: title_from_google,
               startTime: Date.now(),
               lastUpdated: Date.now(),
               transcriptCount: 0,
@@ -174,8 +177,10 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
         // Listen for recording-stopped event
         unlistenRecordingStopped = await recordingService.onRecordingStopped(async (payload) => {
           if (disposed) return;
-          setLiveDraft(null);
-          if (payload.final_transcript?.length && payload.caption_refinement === 'saved') {
+          const stoppedMeetingId = payload.recovery_id ? `meeting-${payload.recovery_id}` : currentMeetingIdRef.current;
+          const stillCurrent = currentMeetingIdRef.current === stoppedMeetingId;
+          if (stillCurrent) setLiveDraft(null);
+          if (stillCurrent && payload.final_transcript?.length && payload.caption_refinement === 'saved') {
             setTranscripts(payload.final_transcript);
           } else if (payload.caption_refinement === 'empty') {
             toast.info('No speech was found in saved audio. Keeping any available live captions.');
@@ -187,9 +192,11 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
           try {
             if (!payload.folder_path) return;
             if (payload.automatic_call_id) {
-              await indexedDBService.saveNativeStopFolder(`meeting-${payload.automatic_call_id}`, payload.folder_path, payload.meeting_name);
-            } else if (!payload.saved_natively && currentMeetingIdRef.current) {
-              await indexedDBService.updateMeetingFolder(currentMeetingIdRef.current, payload.folder_path);
+              await indexedDBService.saveNativeStopFolder(
+                `meeting-${payload.automatic_call_id}`, payload.folder_path, payload.meeting_name, payload.title_from_google,
+              );
+            } else if (!payload.saved_natively && stoppedMeetingId) {
+              await indexedDBService.updateMeetingFolder(stoppedMeetingId, payload.folder_path);
             }
           } catch (error) {
             console.error('Failed to update meeting metadata on stop:', error);
@@ -528,9 +535,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // Mark current meeting as saved in IndexedDB
-  const markMeetingAsSaved = useCallback(async () => {
+  const markMeetingAsSaved = useCallback(async (stoppedMeetingId?: string) => {
     // Try context state first, fallback to sessionStorage
-    const meetingId = currentMeetingId || sessionStorage.getItem('indexeddb_current_meeting_id');
+    const meetingId = stoppedMeetingId ?? (currentMeetingId || sessionStorage.getItem('indexeddb_current_meeting_id'));
 
     if (!meetingId) {
       console.error('[IndexedDB] ❌ Cannot mark meeting as saved: No meeting ID available!');
@@ -543,9 +550,13 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       await indexedDBService.markMeetingSaved(meetingId);
 
       // Clear both sources
-      currentMeetingIdRef.current = null;
-      setCurrentMeetingId(null);
-      sessionStorage.removeItem('indexeddb_current_meeting_id');
+      if (currentMeetingIdRef.current === meetingId) {
+        currentMeetingIdRef.current = null;
+        setCurrentMeetingId(null);
+      }
+      if (sessionStorage.getItem('indexeddb_current_meeting_id') === meetingId) {
+        sessionStorage.removeItem('indexeddb_current_meeting_id');
+      }
     } catch (error) {
       console.error('[IndexedDB] ❌ Failed to mark meeting as saved:', error);
     }

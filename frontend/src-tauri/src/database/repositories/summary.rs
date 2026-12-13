@@ -383,15 +383,23 @@ mod tests {
             .execute(&pool).await.unwrap();
         sqlx::raw_sql(include_str!("../../../migrations/20261207010000_protect_meeting_titles.sql"))
             .execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!("../../../migrations/20261213000000_google_calendar_title_source.sql"))
+            .execute(&pool).await.unwrap();
 
         for (id, initial_title, manual_title, expected_title) in [
             ("existing", "Existing title", None, "Existing title"),
             ("manual", "Fall back", Some("Renamed during generation"), "Renamed during generation"),
             ("automatic", "Fall back", None, "Generated title"),
+            ("google", "Synthetic Google title", None, "Synthetic Google title"),
+            ("renamed-google", "Synthetic Google title", Some("Manual title"), "Manual title"),
         ] {
             if id != "existing" {
                 sqlx::query("INSERT INTO meetings (id, title, created_at, updated_at) VALUES (?, ?, 'now', 'now')")
                     .bind(id).bind(initial_title).execute(&pool).await.unwrap();
+            }
+            if matches!(id, "google" | "renamed-google") {
+                sqlx::query("UPDATE meetings SET title_source = 'google_calendar', title_is_protected = 1 WHERE id = ?")
+                    .bind(id).execute(&pool).await.unwrap();
             }
             let started_at = Utc::now();
             seed_pending(&pool, id, started_at, None, None).await;
@@ -424,6 +432,9 @@ mod tests {
             let title: String = sqlx::query_scalar("SELECT title FROM meetings WHERE id = ?")
                 .bind(id).fetch_one(&pool).await.unwrap();
             assert_eq!(title, if id == "automatic" { "Regenerated title" } else { expected_title });
+            let source: Option<String> = sqlx::query_scalar("SELECT title_source FROM meetings WHERE id = ?")
+                .bind(id).fetch_one(&pool).await.unwrap();
+            assert_eq!(source.as_deref(), if manual_title.is_some() { Some("manual") } else if id == "google" { Some("google_calendar") } else { None });
         }
     }
 

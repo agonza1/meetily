@@ -9,6 +9,12 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
 import type { Transcript } from '@/types';
 
+let pendingStarts = 0;
+
+export function isRecordingStartPending() {
+  return pendingStarts > 0;
+}
+
 export type StopOutcome = 'stopped' | 'already_stopping' | 'not_active';
 export type AutomaticCallOwner = [family: number, recordingId: string];
 
@@ -29,6 +35,9 @@ export interface RecordingState {
 }
 
 interface RecordingStartedPayload {
+  meeting_name?: string;
+  title_from_google?: boolean;
+  recovery_id?: string;
   refines_captions?: boolean;
   automatic_call_id?: string | null;
   recovery?: { title: string | null; folder_path: string | null } | null;
@@ -42,6 +51,10 @@ export interface RecordingStoppedPayload {
   automatic_call_id?: string | null;
   final_transcript?: Transcript[] | null;
   caption_refinement?: 'saved' | 'empty' | 'failed' | 'unavailable' | null;
+  mlx_final_receipt?: string | null;
+  title_from_google?: boolean;
+  live_transcript?: Transcript[];
+  recovery_id?: string | null;
 }
 
 // Bound the start invoke: > ~40s Bluetooth mic cold-start and ~90s worst-case
@@ -63,6 +76,15 @@ function withStartTimeout<T>(promise: Promise<T>): Promise<T> {
       (err) => { clearTimeout(timer); reject(err); }
     );
   });
+}
+
+async function trackRecordingStart(start: () => Promise<void>): Promise<void> {
+  pendingStarts += 1;
+  try {
+    await withStartTimeout(start());
+  } finally {
+    pendingStarts -= 1;
+  }
 }
 
 /**
@@ -99,7 +121,7 @@ export class RecordingService {
    * @returns Promise<void>
    */
   async startRecording(): Promise<void> {
-    return withStartTimeout(invoke('start_recording'));
+    return trackRecordingStart(() => invoke('start_recording'));
   }
 
   /**
@@ -116,12 +138,13 @@ export class RecordingService {
     automaticCallFamily?: number,
     automaticCallPermit?: string,
   ): Promise<void> {
-    return withStartTimeout(invoke('start_recording_with_devices_and_meeting', {
+    return trackRecordingStart(() => invoke('start_recording_with_devices_and_meeting', {
       micDeviceName,
       systemDeviceName,
       meetingName,
       automaticCallFamily,
       automaticCallPermit,
+      calendarFallbackName: true,
     }));
   }
 
@@ -134,6 +157,10 @@ export class RecordingService {
     return invoke('stop_recording', {
       args: { save_path: savePath, recording_id: recordingId }
     });
+  }
+
+  async stopRecordingWithHandoff(): Promise<StopOutcome | { outcome: StopOutcome; handoff: RecordingStoppedPayload | null }> {
+    return invoke('stop_recording', { args: { save_path: '' }, includeHandoff: true });
   }
 
   /**

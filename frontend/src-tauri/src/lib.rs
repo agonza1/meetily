@@ -41,6 +41,9 @@ pub mod api;
 pub mod audio;
 mod glossary;
 mod native_call;
+mod calendar;
+mod calendar_match;
+mod calendar_oauth;
 mod call_end_evidence;
 pub mod config;
 pub mod console_utils;
@@ -327,7 +330,7 @@ async fn start_recording<R: Runtime>(
 }
 
 #[tauri::command]
-async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> Result<audio::recording_commands::StopOutcome, String> {
+async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs, include_handoff: Option<bool>) -> Result<serde_json::Value, String> {
     log_info!("Attempting to stop recording...");
 
     let audio_args = audio::recording_commands::RecordingArgs {
@@ -336,11 +339,15 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
     let result = if let Some(recording_id) = args.recording_id {
         audio::recording_commands::stop_recording_with_id(app.clone(), audio_args, recording_id)
             .await
+            .map(|outcome| (outcome, None))
     } else {
-        audio::recording_commands::stop_recording(app.clone(), audio_args).await
+        audio::recording_commands::stop_recording_with_handoff(app.clone(), audio_args).await
     };
+    let reply = |outcome, handoff| if include_handoff == Some(true) {
+        serde_json::json!({"outcome": outcome, "handoff": handoff})
+    } else { serde_json::json!(outcome) };
     match result {
-        Ok(audio::recording_commands::StopOutcome::Stopped) => {
+        Ok((outcome @ audio::recording_commands::StopOutcome::Stopped, handoff)) => {
             RECORDING_FLAG.store(false, Ordering::SeqCst);
             tray::update_tray_menu(&app);
 
@@ -373,9 +380,9 @@ async fn stop_recording<R: Runtime>(app: AppHandle<R>, args: RecordingArgs) -> R
                 log_info!("Successfully showed recording stopped notification");
             }
 
-            Ok(audio::recording_commands::StopOutcome::Stopped)
+            Ok(reply(outcome, handoff))
         }
-        Ok(outcome) => Ok(outcome),
+        Ok((outcome, handoff)) => Ok(reply(outcome, handoff)),
         Err(e) => {
             log_error!("Failed to stop audio recording: {}", e);
             // Still update the flag even if stopping failed
@@ -481,7 +488,7 @@ async fn start_recording_with_devices<R: Runtime>(
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
 ) -> Result<(), String> {
-    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None, None).await
+    start_recording_with_devices_and_meeting(app, mic_device_name, system_device_name, None, None, None, None).await
 }
 
 #[tauri::command]
@@ -492,6 +499,7 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
     meeting_name: Option<String>,
     automatic_call_family: Option<i32>,
     automatic_call_permit: Option<uuid::Uuid>,
+    calendar_fallback_name: Option<bool>,
 ) -> Result<(), String> {
     log_info!(
         "Recording start requested; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}, automatic={}",
@@ -501,24 +509,26 @@ async fn start_recording_with_devices_and_meeting<R: Runtime>(
         automatic_call_family.is_some()
     );
     let meeting_name_for_notification = meeting_name.clone();
+    let title = calendar::StartTitle::new(meeting_name, calendar_fallback_name.unwrap_or(false));
     let recording_result = if let Some(family) = automatic_call_family {
         audio::recording_commands::start_with_devices(
             app.clone(),
             mic_device_name,
             system_device_name,
-            meeting_name,
+            title,
             Some((family, automatic_call_permit)),
         )
         .await
     } else if mic_device_name.is_none() && system_device_name.is_none() {
-        audio::recording_commands::start_recording_with_meeting_name(app.clone(), meeting_name)
+        audio::recording_commands::start_with_default_devices(app.clone(), title)
             .await
     } else {
-        audio::recording_commands::start_recording_with_devices_and_meeting(
+        audio::recording_commands::start_with_devices(
             app.clone(),
             mic_device_name,
             system_device_name,
-            meeting_name,
+            title,
+            None,
         )
         .await
     };
@@ -597,6 +607,7 @@ pub fn run() {
         .manage(audio::init_system_audio_state())
         .manage(summary::summary_engine::ModelManagerState(Arc::new(tokio::sync::Mutex::new(None))))
         .setup(|_app| {
+            calendar::start_refresh(_app.handle().clone());
             let verbose = cfg!(debug_assertions)
                 || std::env::var("MEETILY_DEBUG_LOG")
                     .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
@@ -834,6 +845,10 @@ pub fn run() {
             trigger_microphone_permission,
             start_recording_with_devices,
             start_recording_with_devices_and_meeting,
+            calendar::google_calendar_status,
+            calendar::google_calendar_connect,
+            calendar::google_calendar_select,
+            calendar::google_calendar_disconnect,
             start_audio_level_monitoring,
             stop_audio_level_monitoring,
             is_audio_level_monitoring,

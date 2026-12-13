@@ -12,6 +12,7 @@ import { applyPinnedSummaryLanguageToMeeting, detectAndCacheSummaryLanguage } fr
 import { useRecordingStop } from '@/hooks/useRecordingStop';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import type { Transcript } from '@/types';
+import type { RecordingStoppedPayload } from '@/services/recordingService';
 
 /**
  * RecordingPostProcessingProvider
@@ -53,12 +54,9 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
     const setupListener = async () => {
       try {
         // Listen for recording-stop-complete event from Rust
-        const unlisten = await listen<boolean>('recording-stop-complete', (event) => {
-          console.log('[RecordingPostProcessing] Received recording-stop-complete event:', event.payload);
-
-          // Call the post-processing handler
-          // event.payload is the callApi boolean (true for normal stops)
-          void stopHandler.current(event.payload);
+        const unlisten = await listen<boolean | RecordingStoppedPayload>('recording-stop-complete', ({ payload }) => {
+          if (typeof payload === 'boolean') void stopHandler.current(payload);
+          else if (payload) void stopHandler.current(true, payload);
         });
         if (disposed) unlisten();
         else unlistenFn = unlisten;

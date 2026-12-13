@@ -187,6 +187,7 @@ pub async fn wake_audio_connection_for_swap(speaker_device_name: &str) -> Result
 
 /// Simplified recording manager that coordinates all audio components
 pub struct RecordingManager {
+    pub(super) recording_id: uuid::Uuid,
     state: Arc<RecordingState>,
     stream_manager: AudioStreamManager,
     pipeline_manager: AudioPipelineManager,
@@ -208,6 +209,7 @@ impl RecordingManager {
         let (device_monitor, device_event_receiver) = AudioDeviceMonitor::new();
 
         Self {
+            recording_id: uuid::Uuid::new_v4(),
             state,
             stream_manager,
             pipeline_manager,
@@ -528,6 +530,15 @@ impl RecordingManager {
     /// Set the meeting name for this recording session
     pub fn set_meeting_name(&mut self, name: Option<String>) {
         self.recording_saver.set_meeting_name(name);
+    }
+
+    pub(super) fn set_recording_title(&mut self, name: String, from_google: bool) {
+        self.set_meeting_name(Some(name));
+        self.recording_saver.title_from_google = from_google;
+    }
+
+    pub(super) fn title_from_google(&self) -> bool {
+        self.recording_saver.title_from_google
     }
 
     /// Add a structured transcript segment to be saved later

@@ -566,10 +566,15 @@ for (const first of ['stop folder', 'saved marker'] as const) {
       const nativeStop = (id: string | null, path = folder) => emit('recording-stopped', {
         message: 'Recording stopped', saved_natively: true, automatic_call_id: id, folder_path: path,
       });
-      // A native SQLite save failure still records the exact folder for recovery.
-      await act(async () => { nativeStop('old-recording', '/synthetic/recoverable'); });
+      // A native SQLite save failure still records the folder and title source for recovery.
+      await act(async () => {
+        emit('recording-stopped', {
+          message: 'Recording stopped', saved_natively: false, automatic_call_id: 'old-recording',
+          folder_path: '/synthetic/recoverable', meeting_name: stopped.title, title_from_google: true,
+        });
+      });
       expect(await recovery.getAllMeetings()).toContainEqual({ ...stopped, folderPath: '/synthetic/recoverable',
-        nativeRecording: true, lastUpdated: expect.any(Number) });
+        titleFromGoogle: true, nativeRecording: true, lastUpdated: expect.any(Number) });
       await act(async () => {
         if (first === 'stop folder') nativeStop('old-recording');
         const marked = recovery.markMeetingSaved(stopped.meetingId, { requireCommit: true });
@@ -577,7 +582,8 @@ for (const first of ['stop folder', 'saved marker'] as const) {
         await marked;
       });
       expect(rows.get(stopped.meetingId)).toEqual({
-        ...stopped, folderPath: folder, nativeRecording: true, savedToSQLite: true, lastUpdated: expect.any(Number),
+        ...stopped, folderPath: folder, titleFromGoogle: true, nativeRecording: true,
+        savedToSQLite: true, lastUpdated: expect.any(Number),
       });
       expect(await recovery.getAllMeetings()).toEqual([other]);
       await act(async () => { nativeStop(null); nativeStop('absent', ''); });
@@ -624,6 +630,22 @@ for (const first of ['stop folder', 'saved marker'] as const) {
     expect(await service.getAllMeetings()).toEqual([]);
   });
 }
+
+test.each([true, false, undefined])('native stop preserves Google title provenance from stop or late start (%s)', async stopSource => {
+  const service = new (recovery.constructor as new () => typeof recovery)();
+  const { db, rows } = recoveryDatabase();
+  Reflect.set(service, 'db', db);
+  const meetingId = 'meeting-calendar-recovery';
+  const title = 'Synthetic calendar event';
+  const folderPath = '/synthetic/calendar';
+  await service.saveNativeStopFolder(meetingId, folderPath, title, stopSource);
+  expect(rows.get(meetingId)).toMatchObject({ title, folderPath, titleFromGoogle: stopSource });
+  await service.saveMeetingMetadata({
+    meetingId, title, titleFromGoogle: true, startTime: 1, lastUpdated: 1, transcriptCount: 0,
+    savedToSQLite: false, nativeRecording: true,
+  });
+  expect(rows.get(meetingId)).toMatchObject({ title, folderPath, titleFromGoogle: stopSource ?? true });
+});
 
 test('the live transcript listener joins committed captions and their provisional continuation', async () => {
   const { captionSegments } = await import('../../src/lib/live-captions');

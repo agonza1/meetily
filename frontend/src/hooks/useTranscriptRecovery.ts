@@ -182,7 +182,8 @@ export function useTranscriptRecovery(): UseTranscriptRecoveryReturn {
         metadata.title,
         formattedTranscripts,
         folderPath ?? null,
-        'preserve'
+        'preserve',
+        metadata.titleFromGoogle,
       );
 
       const savedMeetingId = saveResponse.meeting_id;

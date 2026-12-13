@@ -1,6 +1,6 @@
 'use client';
 
-import type { StopOutcome } from '@/services/recordingService';
+import type { RecordingStoppedPayload, StopOutcome } from '@/services/recordingService';
 
 import { invoke } from '@tauri-apps/api/core';
 import { appDataDir } from '@tauri-apps/api/path';
@@ -17,7 +17,7 @@ import type { TranscriptionErrorPayload } from '@/services/transcriptService';
 interface RecordingControlsProps {
   isRecording: boolean;
   barHeights: string[];
-  onRecordingStop: (callApi?: boolean) => void;
+  onRecordingStop: (callApi?: boolean, handoff?: RecordingStoppedPayload) => void;
   onRecordingStart: () => void;
   onTranscriptReceived: (summary: SummaryResponse) => void;
   onTranscriptionError?: (message: string) => void;
@@ -153,20 +153,22 @@ export const RecordingControls: React.FC<RecordingControlsProps> = ({
       const savePath = `${dataDir}/recording-${timestamp}.wav`;
       console.log('Saving recording to:', savePath);
       console.log('About to call stop_recording command');
-      const result = await invoke<StopOutcome>('stop_recording', {
+      const result = await invoke<StopOutcome | { outcome: StopOutcome; handoff: RecordingStoppedPayload | null }>('stop_recording', {
+        includeHandoff: true,
         args: {
           save_path: savePath
         }
       });
-      if (result !== 'stopped') return;
+      if ((typeof result === 'string' ? result : result.outcome) !== 'stopped') return;
       onStopInitiated?.();
-      console.log('stop_recording command completed successfully:', result);
+      console.log('stop_recording command completed successfully');
       setRecordingPath(savePath);
       // setShowPlayback(true);
       setIsProcessing(false);
       // Track successful transcription
       Analytics.trackTranscriptionSuccess();
-      onRecordingStop(true);
+      if (typeof result === 'string') onRecordingStop(true);
+      else onRecordingStop(true, result.handoff ?? undefined);
     } catch (error) {
       console.error('Failed to stop recording:', error);
       if (error instanceof Error) {

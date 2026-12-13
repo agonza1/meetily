@@ -8,6 +8,7 @@ import { toast } from 'sonner';
 import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { NativeCallPreferences } from '@/components/NativeCallSettings';
+import { GoogleCalendarSettings } from '@/components/GoogleCalendarSettings';
 
 export interface RecordingPreferences {
   device_selection_version: [number, number];
@@ -178,6 +179,7 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
       </div>
 
       <NativeCallPreferences />
+      <GoogleCalendarSettings />
       {/* Auto Save Toggle */}
       <div className="flex items-center justify-between p-4 border rounded-lg">
         <div className="flex-1">

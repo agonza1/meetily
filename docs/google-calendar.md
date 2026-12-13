@@ -1,0 +1,13 @@
+# Google Calendar recording titles on macOS
+
+During macOS onboarding, or later in **Settings → Recordings → Google Calendar**, click **Connect Google Calendar** and approve read-only access at Google in your browser. Return to Meetily, select the calendars to read, and turn on **Use calendar titles**. Primary, secondary, and shared calendars with event-read access can be selected. Google consent is broader than the selection: Meetily uses read-only scopes and fetches events only on the selected calendars. Disconnect clears the local connection and attempts to revoke Google's grant; if offline, you can also remove access in your Google Account.
+
+Meetily refreshes a small in-memory event window in the background. Recording never waits for Google. A missing or stale window, unavailable calendar, or overlapping matches leaves the usual title unchanged. Calendar titles are local and protected from summary-generated titles, just like manual edits. Calendar never starts or stops recording.
+
+## Build and acceptance
+
+Provision a **Desktop app** OAuth client for this fork in Google Cloud with the Calendar API enabled. Configure the consent audience and grant the synthetic test account access (add it to Test users for an external project in Testing). Request only `calendar.calendarlist.readonly` and `calendar.events.readonly`. Set `MEETILY_GOOGLE_CALENDAR_CLIENT_ID` in the build environment. If the provisioned Desktop client requires the companion client value in the token request, set `MEETILY_GOOGLE_CALENDAR_CLIENT_SECRET` there as well; a Desktop client is public, and its client value must not be treated as a confidential server credential. Never commit Google credential files, refresh credentials, or access tokens. Builds without a client ID cannot connect. Complete applicable Google verification before public distribution.
+
+For Mac packages built with GitHub Actions, set the client ID as a repository Actions variable and the optional companion value as an Actions secret with the same names. Maintainers configure the client once for the fork’s builds. Each user approves access for their own account through Google.
+
+On the signed arm64 candidate, have the authorized tester connect a synthetic account with its primary calendar and a separate shared test calendar. Select both, check recurring and shifted invitations, one title for duplicates, and timestamp fallback for overlaps, no grant, and offline with an expired window. Verify the names via normal and menu-bar starts, save, rename, and regenerate a summary. Check that Disconnect removes both selections and the credential, prevents new Calendar titles, and allows a new Connect. Report bundle signing, live consent and hardware acceptance separately.

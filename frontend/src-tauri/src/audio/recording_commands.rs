@@ -443,9 +443,16 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     app: AppHandle<R>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
+    start_with_default_devices(app, crate::calendar::StartTitle::new(meeting_name, false)).await
+}
+
+pub(crate) async fn start_with_default_devices<R: Runtime>(
+    app: AppHandle<R>,
+    title: crate::calendar::StartTitle,
+) -> Result<(), String> {
     info!(
         "Starting recording with default devices; meeting_name_configured={}",
-        meeting_name.is_some()
+        title.configured()
     );
 
     #[cfg(target_os = "linux")]
@@ -535,15 +542,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     let mut manager = RecordingManager::new();
 
     // Always ensure a meeting name is set so incremental saver initializes
-    let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
-        // Example: Meeting 2025-10-03_08-25-23
-        let now = chrono::Local::now();
-        format!(
-            "Meeting {}",
-            now.format("%Y-%m-%d_%H-%M-%S")
-        )
-    });
-    manager.set_meeting_name(Some(effective_meeting_name));
+    let (effective_meeting_name, from_google) = title.resolve(chrono::Utc::now());
+    manager.set_recording_title(effective_meeting_name.clone(), from_google);
 
     #[cfg(target_os = "linux")]
     {
@@ -586,7 +586,8 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
-    let caption_segments = buffered_mlx.then(|| manager.transcript_buffer());
+    let caption_segments = Some(manager.transcript_buffer());
+    let recovery_id = manager.recording_id;
 
     // Store the manager globally to keep it alive
     {
@@ -651,7 +652,10 @@ pub async fn start_recording_with_meeting_name<R: Runtime>(
         "message": "Recording started successfully with parallel processing",
         "devices": ["Default Microphone", "Default System Audio"],
         "refines_captions": buffered_mlx && auto_save,
-        "workers": 3
+        "workers": 3,
+        "meeting_name": effective_meeting_name,
+        "title_from_google": from_google,
+        "recovery_id": recovery_id
     })).map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect recording state
@@ -678,14 +682,14 @@ pub async fn start_recording_with_devices_and_meeting<R: Runtime>(
     system_device_name: Option<String>,
     meeting_name: Option<String>,
 ) -> Result<(), String> {
-    start_with_devices(app, mic_device_name, system_device_name, meeting_name, None).await
+    start_with_devices(app, mic_device_name, system_device_name, crate::calendar::StartTitle::new(meeting_name, false), None).await
 }
 
 pub(crate) async fn start_with_devices<R: Runtime>(
     app: AppHandle<R>,
     mic_device_name: Option<String>,
     system_device_name: Option<String>,
-    meeting_name: Option<String>,
+    title: crate::calendar::StartTitle,
     automatic_call: Option<(i32, Option<uuid::Uuid>)>,
 ) -> Result<(), String> {
     let end_generation = {
@@ -696,7 +700,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
         "Starting recording with specific devices; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
         mic_device_name.is_some(),
         system_device_name.is_some(),
-        meeting_name.is_some()
+        title.configured()
     );
 
     #[cfg(target_os = "linux")]
@@ -808,14 +812,8 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     }
 
     // Always ensure a meeting name is set so incremental saver initializes
-    let effective_meeting_name = meeting_name.clone().unwrap_or_else(|| {
-        let now = chrono::Local::now();
-        format!(
-            "Meeting {}",
-            now.format("%Y-%m-%d_%H-%M-%S")
-        )
-    });
-    manager.set_meeting_name(Some(effective_meeting_name));
+    let (effective_meeting_name, from_google) = title.resolve(chrono::Utc::now());
+    manager.set_recording_title(effective_meeting_name.clone(), from_google);
 
     #[cfg(target_os = "linux")]
     {
@@ -858,8 +856,8 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
-    let tail_segments = (buffered_mlx || session.automatic_call_owner.get().is_some())
-        .then(|| manager.transcript_buffer());
+    let tail_segments = Some(manager.transcript_buffer());
+    let recovery_id = session.automatic_call_owner.get().map(|(_, id)| *id).unwrap_or(manager.recording_id);
     // Snapshot recovery fields from this session before publishing the manager.
     let recovery = session.automatic_call_owner.get().map(|_| {
         serde_json::json!({
@@ -929,8 +927,11 @@ pub(crate) async fn start_with_devices<R: Runtime>(
 
     // Emit success event
     app.emit("recording-started", serde_json::json!({
+        "meeting_name": effective_meeting_name,
+        "title_from_google": from_google,
         "message": "Recording started with custom devices and parallel processing",
         "automatic_call_id": session.automatic_call_owner.get().map(|(_, id)| id),
+        "recovery_id": recovery_id,
         "recovery": recovery,
         "refines_captions": buffered_mlx && auto_save,
         "devices": [
@@ -1052,7 +1053,7 @@ async fn monitor_call_end<R: Runtime>(app: AppHandle<R>, family: i32, id: uuid::
             match stop_recording_for_session(
                 app.clone(), RecordingArgs { save_path: String::new() }, None, Some((id, Some(started))),
             ).await {
-                Ok(StopOutcome::NotActive) => {} // Cancellation or the probe aged out before admission.
+                Ok((StopOutcome::NotActive, _)) => {} // Cancellation or the probe aged out before admission.
                 Ok(_) => return,
                 Err(error) => { warn!("Native call stop failed: {error}"); return; }
             }
@@ -1077,6 +1078,12 @@ pub async fn stop_recording<R: Runtime>(
     app: AppHandle<R>,
     args: RecordingArgs,
 ) -> Result<StopOutcome, String> {
+    stop_recording_with_handoff(app, args).await.map(|(outcome, _)| outcome)
+}
+
+pub(crate) async fn stop_recording_with_handoff<R: Runtime>(
+    app: AppHandle<R>, args: RecordingArgs,
+) -> Result<(StopOutcome, Option<serde_json::Value>), String> {
     stop_recording_for_session(app, args, None, None).await
 }
 
@@ -1085,7 +1092,7 @@ pub(crate) async fn stop_recording_with_id<R: Runtime>(
     args: RecordingArgs,
     recording_id: uuid::Uuid,
 ) -> Result<StopOutcome, String> {
-    stop_recording_for_session(app, args, None, Some((recording_id, None))).await
+    stop_recording_for_session(app, args, None, Some((recording_id, None))).await.map(|(outcome, _)| outcome)
 }
 
 async fn stop_recording_for_session<R: Runtime>(
@@ -1093,7 +1100,7 @@ async fn stop_recording_for_session<R: Runtime>(
     _args: RecordingArgs,
     expected_session: Option<&Arc<super::RecordingState>>,
     automatic_end: Option<(uuid::Uuid, Option<Instant>)>,
-) -> Result<StopOutcome, String> {
+) -> Result<(StopOutcome, Option<serde_json::Value>), String> {
     let (manager_for_cleanup, _stopping_guard) = {
         let mut manager = RECORDING_MANAGER.lock().unwrap();
         let admission = take_for_stop(
@@ -1123,7 +1130,7 @@ async fn stop_recording_for_session<R: Runtime>(
                 manager.request_capture_finish();
                 (Some(manager), guard)
             },
-            Err(outcome) => return Ok(outcome),
+            Err(outcome) => return Ok((outcome, None)),
         }
     };
     let _ = app.emit("native-call-end-changed", ());
@@ -1272,7 +1279,11 @@ async fn stop_recording_for_session<R: Runtime>(
     let drained_segments = manager_for_cleanup.as_ref()
         .map(|manager| manager.get_transcript_segments()).unwrap_or_default();
     let live_segment_count = drained_segments.len() as u64;
-    let drained_segments = automatic_end.is_some().then_some(drained_segments);
+    let title_from_google = manager_for_cleanup.as_ref().is_some_and(|manager| manager.title_from_google());
+    let recovery_id = manager_for_cleanup.as_ref().map(|manager| {
+        manager.get_state().automatic_call_owner.get().map(|(_, id)| *id).unwrap_or(manager.recording_id)
+    });
+    let mut drained_segments = Some(drained_segments);
     let use_mlx = manager_for_cleanup.as_ref().is_some_and(|manager| manager.buffered_mlx);
     let refines = manager_for_cleanup.as_ref().is_some_and(|manager| manager.get_state().refines_captions.load(Ordering::Relaxed));
     let provider = if use_mlx { Some("parakeet") } else { config.as_ref().map(|config| config.provider.as_str()) };
@@ -1333,10 +1344,10 @@ async fn stop_recording_for_session<R: Runtime>(
         let transcripts = if mlx_final_receipt.is_some() {
             Vec::new() // The existing native final transcript receipt is authoritative.
         } else {
-            super::recording_saver::live_save_payload(drained_segments.unwrap_or_default())
+            super::recording_saver::live_save_payload(drained_segments.take().unwrap_or_default())
         };
-        save_detected_stop_transcript(
-            &app, name.clone(), folder.as_deref(), transcripts, mlx_final_receipt,
+        save_detected_stop_transcript_with_source(
+            &app, name.clone(), folder.as_deref(), transcripts, mlx_final_receipt, title_from_google,
         ).await
     } else {
         None
@@ -1536,13 +1547,8 @@ async fn stop_recording_for_session<R: Runtime>(
     // IS_RECORDING_STOPPING is cleared by _stopping_guard on scope exit.
 
     // Manual stops still hand off persistence to the frontend.
-    let (folder_path_str, meeting_name_str) = match (&meeting_folder, &meeting_name) {
-        (Some(path), Some(name)) => (
-            Some(path.to_string_lossy().to_string()),
-            Some(name.clone()),
-        ),
-        _ => (None, None),
-    };
+    let folder_path_str = meeting_folder.as_ref().map(|path| path.to_string_lossy().into_owned());
+    let meeting_name_str = meeting_name;
 
     info!(
         "Preparing recording metadata for frontend save; folder_available={}, meeting_name_available={}",
@@ -1561,19 +1567,19 @@ async fn stop_recording_for_session<R: Runtime>(
     );
 
     // Emit final stop event with folder_path and meeting_name for frontend to save
-    let stopped_event = app.emit(
-        "recording-stopped",
-        serde_json::json!({
+    let handoff = serde_json::json!({
             "message": "Recording stopped",
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
+            "title_from_google": title_from_google,
+            "recovery_id": recovery_id,
             "saved_natively": automatic_end.is_some(),
             "automatic_call_id": automatic_end.map(|(id, _)| id),
             "final_transcript": if automatic_end.is_none() { final_transcript } else { None },
             "caption_refinement": caption_refinement,
             "mlx_final_receipt": mlx_final_receipt.filter(|_| automatic_end.is_none())
-        }),
-    );
+        });
+    let stopped_event = app.emit("recording-stopped", &handoff);
     if automatic_end.is_none() {
         stopped_event.map_err(|e| e.to_string())?;
     }
@@ -1582,7 +1588,11 @@ async fn stop_recording_for_session<R: Runtime>(
     crate::tray::update_tray_menu(&app);
 
     info!("Recording shutdown completed");
-    Ok(StopOutcome::Stopped)
+    let mut handoff = handoff;
+    if let Some(segments) = drained_segments.filter(|_| automatic_end.is_none() && mlx_final_receipt.is_none()) {
+        handoff["live_transcript"] = serde_json::json!(super::recording_saver::live_save_payload(segments));
+    }
+    Ok((StopOutcome::Stopped, automatic_end.is_none().then_some(handoff)))
 }
 
 /// Check if recording is active
@@ -1595,6 +1605,7 @@ pub(super) fn recording_or_stopping() -> bool {
     IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst)
 }
 
+#[cfg(test)]
 pub(super) async fn save_detected_stop_transcript<R: Runtime>(
     app: &AppHandle<R>,
     name: Option<String>,
@@ -1602,11 +1613,19 @@ pub(super) async fn save_detected_stop_transcript<R: Runtime>(
     transcripts: Vec<serde_json::Value>,
     mlx_final_receipt: Option<uuid::Uuid>,
 ) -> Option<String> {
+    save_detected_stop_transcript_with_source(app, name, folder, transcripts, mlx_final_receipt, false).await
+}
+
+async fn save_detected_stop_transcript_with_source<R: Runtime>(
+    app: &AppHandle<R>, name: Option<String>, folder: Option<&std::path::Path>,
+    transcripts: Vec<serde_json::Value>, mlx_final_receipt: Option<uuid::Uuid>,
+    title_from_google: bool,
+) -> Option<String> {
     match crate::api::api::api_save_transcript(
         app.clone(), app.state(), name.unwrap_or_else(|| "New Meeting".into()),
         transcripts, folder.map(|path| path.to_string_lossy().into_owned()),
         None, Some(crate::database::repositories::transcript::FolderTranscriptMode::PatchLive),
-        mlx_final_receipt,
+        mlx_final_receipt, Some(title_from_google),
     ).await {
         Ok(result) => result["meeting_id"].as_str().map(str::to_owned),
         Err(_) => {
@@ -2035,8 +2054,8 @@ fn spawn_device_event_processor<R: Runtime>(
                         {
                             let _ = app.emit("linux-audio-notice", serde_json::json!({"error": true, "message": "Audio capture is unavailable. Stopping and saving this recording."}));
                             let result = stop_recording_for_session(app.clone(), RecordingArgs { save_path: String::new() }, Some(&session), None).await;
-                            let result = result.and_then(|outcome| {
-                                if outcome == StopOutcome::Stopped { app.emit("recording-stop-complete", true).map_err(|e| e.to_string()) } else { Ok(()) }
+                            let result = result.and_then(|(outcome, handoff)| {
+                                if outcome == StopOutcome::Stopped { app.emit("recording-stop-complete", handoff).map_err(|e| e.to_string()) } else { Ok(()) }
                             });
                             if let Err(e) = result {
                                 error!("Automatic recording shutdown failed: {}", e);
