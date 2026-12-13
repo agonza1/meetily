@@ -57,14 +57,14 @@ impl EventPage {
                 start,
                 end,
                 title: event.summary?,
-                excluded: event.status.as_deref() == Some("cancelled")
-                    || event.attendees.iter().any(|attendee| {
-                        attendee
-                            .email
-                            .as_deref()
-                            .is_some_and(|email| email.eq_ignore_ascii_case(account))
-                            && attendee.response_status.as_deref() == Some("declined")
-                    }),
+                excluded: event.status.as_deref() == Some("cancelled"),
+                declined: event.attendees.iter().any(|attendee| {
+                    attendee
+                        .email
+                        .as_deref()
+                        .is_some_and(|email| email.eq_ignore_ascii_case(account))
+                        && attendee.response_status.as_deref() == Some("declined")
+                }),
             })
         })
     }
@@ -77,14 +77,26 @@ pub(crate) struct Occurrence {
     pub end: DateTime<Utc>,
     pub title: String,
     pub excluded: bool,
+    pub declined: bool,
 }
 
 pub(crate) fn title_at(events: &[Occurrence], at: DateTime<Utc>) -> Option<&str> {
+    let declined: std::collections::HashSet<_> = events
+        .iter()
+        .filter(|event| event.declined && !event.excluded)
+        .filter_map(|event| {
+            Some((
+                event.uid.as_deref().filter(|uid| !uid.trim().is_empty())?,
+                event.slot?,
+            ))
+        })
+        .collect();
     let mut identified = HashMap::new();
     let mut unique = None;
     for event in events {
         let title = event.title.trim();
         if event.excluded
+            || event.declined
             || title.is_empty()
             || event.end <= event.start
             || at >= event.end
@@ -94,6 +106,9 @@ pub(crate) fn title_at(events: &[Occurrence], at: DateTime<Utc>) -> Option<&str>
         }
         if let (Some(uid), Some(slot)) = (&event.uid, event.slot) {
             if !uid.trim().is_empty() {
+                if declined.contains(&(uid.as_str(), slot)) {
+                    continue;
+                }
                 let schedule = (event.start, event.end, title);
                 if let Some(previous) = identified.insert((uid.as_str(), slot), schedule) {
                     if previous != schedule {
@@ -126,6 +141,7 @@ mod tests {
             end: time(start + 30),
             title: " Test meeting ".into(),
             excluded: false,
+            declined: false,
         }
     }
 
@@ -135,6 +151,12 @@ mod tests {
         assert_eq!(title_at(&events, time(4)), None);
         assert_eq!(title_at(&events, time(5)), Some("Test meeting"));
         assert_eq!(title_at(&events, time(40)), None);
+    }
+    #[test]
+    fn decline_vetoes_shared_copy_of_the_same_occurrence() {
+        let mut primary = event(10, 20);
+        primary.declined = true;
+        assert_eq!(title_at(&[primary, event(10, 20)], time(20)), None);
     }
 
     #[test]

@@ -31,6 +31,7 @@ export interface RecordingState {
 interface RecordingStartedPayload {
   meeting_name?: string;
   title_from_google?: boolean;
+  recovery_id?: string;
   refines_captions?: boolean;
   automatic_call_id?: string | null;
   recovery?: { title: string | null; folder_path: string | null } | null;
@@ -46,6 +47,8 @@ export interface RecordingStoppedPayload {
   caption_refinement?: 'saved' | 'empty' | 'failed' | 'unavailable' | null;
   mlx_final_receipt?: string | null;
   title_from_google?: boolean;
+  live_transcript?: Transcript[];
+  recovery_id?: string | null;
 }
 
 // Bound the start invoke: > ~40s Bluetooth mic cold-start and ~90s worst-case

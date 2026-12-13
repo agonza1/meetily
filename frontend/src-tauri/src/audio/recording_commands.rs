@@ -586,7 +586,8 @@ pub(crate) async fn start_with_default_devices<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
-    let caption_segments = buffered_mlx.then(|| manager.transcript_buffer());
+    let caption_segments = Some(manager.transcript_buffer());
+    let recovery_id = manager.recording_id;
 
     // Store the manager globally to keep it alive
     {
@@ -653,7 +654,8 @@ pub(crate) async fn start_with_default_devices<R: Runtime>(
         "refines_captions": buffered_mlx && auto_save,
         "workers": 3,
         "meeting_name": effective_meeting_name,
-        "title_from_google": from_google
+        "title_from_google": from_google,
+        "recovery_id": recovery_id
     })).map_err(|e| e.to_string())?;
 
     // Update tray menu to reflect recording state
@@ -854,8 +856,8 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     // A background task will process device events (hot-swap) without frontend polling.
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
-    let tail_segments = (buffered_mlx || session.automatic_call_owner.get().is_some())
-        .then(|| manager.transcript_buffer());
+    let tail_segments = Some(manager.transcript_buffer());
+    let recovery_id = session.automatic_call_owner.get().map(|(_, id)| *id).unwrap_or(manager.recording_id);
     // Snapshot recovery fields from this session before publishing the manager.
     let recovery = session.automatic_call_owner.get().map(|_| {
         serde_json::json!({
@@ -929,6 +931,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
         "title_from_google": from_google,
         "message": "Recording started with custom devices and parallel processing",
         "automatic_call_id": session.automatic_call_owner.get().map(|(_, id)| id),
+        "recovery_id": recovery_id,
         "recovery": recovery,
         "refines_captions": buffered_mlx && auto_save,
         "devices": [
@@ -1277,7 +1280,10 @@ async fn stop_recording_for_session<R: Runtime>(
         .map(|manager| manager.get_transcript_segments()).unwrap_or_default();
     let live_segment_count = drained_segments.len() as u64;
     let title_from_google = manager_for_cleanup.as_ref().is_some_and(|manager| manager.title_from_google());
-    let drained_segments = automatic_end.is_some().then_some(drained_segments);
+    let recovery_id = manager_for_cleanup.as_ref().map(|manager| {
+        manager.get_state().automatic_call_owner.get().map(|(_, id)| *id).unwrap_or(manager.recording_id)
+    });
+    let mut drained_segments = Some(drained_segments);
     let use_mlx = manager_for_cleanup.as_ref().is_some_and(|manager| manager.buffered_mlx);
     let refines = manager_for_cleanup.as_ref().is_some_and(|manager| manager.get_state().refines_captions.load(Ordering::Relaxed));
     let provider = if use_mlx { Some("parakeet") } else { config.as_ref().map(|config| config.provider.as_str()) };
@@ -1338,7 +1344,7 @@ async fn stop_recording_for_session<R: Runtime>(
         let transcripts = if mlx_final_receipt.is_some() {
             Vec::new() // The existing native final transcript receipt is authoritative.
         } else {
-            super::recording_saver::live_save_payload(drained_segments.unwrap_or_default())
+            super::recording_saver::live_save_payload(drained_segments.take().unwrap_or_default())
         };
         save_detected_stop_transcript_with_source(
             &app, name.clone(), folder.as_deref(), transcripts, mlx_final_receipt, title_from_google,
@@ -1566,6 +1572,7 @@ async fn stop_recording_for_session<R: Runtime>(
             "folder_path": folder_path_str,
             "meeting_name": meeting_name_str,
             "title_from_google": title_from_google,
+            "recovery_id": recovery_id,
             "saved_natively": automatic_end.is_some(),
             "automatic_call_id": automatic_end.map(|(id, _)| id),
             "final_transcript": if automatic_end.is_none() { final_transcript } else { None },
@@ -1581,6 +1588,10 @@ async fn stop_recording_for_session<R: Runtime>(
     crate::tray::update_tray_menu(&app);
 
     info!("Recording shutdown completed");
+    let mut handoff = handoff;
+    if let Some(segments) = drained_segments.filter(|_| automatic_end.is_none() && mlx_final_receipt.is_none()) {
+        handoff["live_transcript"] = serde_json::json!(super::recording_saver::live_save_payload(segments));
+    }
     Ok((StopOutcome::Stopped, automatic_end.is_none().then_some(handoff)))
 }
 

@@ -590,7 +590,12 @@ pub(crate) async fn google_calendar_status<R: Runtime>(
     } else {
         Ok(vec![])
     };
-    if result.is_err() {
+    if result.as_ref().map_or(true, |calendars| {
+        prefs
+            .selected
+            .iter()
+            .any(|id| !calendars.iter().any(|calendar| &calendar.id == id))
+    }) {
         clear_snapshot();
     }
     if matches!(result, Err(Failure::Reconnect)) {
@@ -748,6 +753,7 @@ mod tests {
                 uid: None,
                 slot: None,
                 excluded: false,
+                declined: false,
                 start: at,
                 end: at + chrono::Duration::minutes(20),
                 title: "Synthetic event".into(),

@@ -22,7 +22,7 @@ interface TranscriptContextType {
   setMeetingTitle: (title: string) => void;
   clearTranscripts: () => void;
   currentMeetingId: string | null;
-  markMeetingAsSaved: () => Promise<void>;
+  markMeetingAsSaved: (stoppedMeetingId?: string) => Promise<void>;
 }
 
 const TranscriptContext = createContext<TranscriptContextType | undefined>(undefined);
@@ -110,13 +110,13 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
     const setupRecordingListeners = async () => {
       try {
         // Listen for recording-started event
-        unlistenRecordingStarted = await recordingService.onRecordingStarted(async ({ automatic_call_id: automaticCallId, recovery, meeting_name, title_from_google }) => {
+        unlistenRecordingStarted = await recordingService.onRecordingStarted(async ({ automatic_call_id: automaticCallId, recovery, meeting_name, title_from_google, recovery_id }) => {
           if (disposed) return;
           setLiveDraft(null);
           try {
             // Generate unique meeting ID
             const startTime = Date.now();
-            const meetingId = automaticCallId ? `meeting-${automaticCallId}` : `meeting-${startTime}`;
+            const meetingId = `meeting-${recovery_id ?? automaticCallId ?? startTime}`;
             currentMeetingIdRef.current = meetingId;
             setCurrentMeetingId(meetingId);
 
@@ -530,9 +530,9 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // Mark current meeting as saved in IndexedDB
-  const markMeetingAsSaved = useCallback(async () => {
+  const markMeetingAsSaved = useCallback(async (stoppedMeetingId?: string) => {
     // Try context state first, fallback to sessionStorage
-    const meetingId = currentMeetingId || sessionStorage.getItem('indexeddb_current_meeting_id');
+    const meetingId = stoppedMeetingId ?? (currentMeetingId || sessionStorage.getItem('indexeddb_current_meeting_id'));
 
     if (!meetingId) {
       console.error('[IndexedDB] ❌ Cannot mark meeting as saved: No meeting ID available!');
@@ -545,9 +545,13 @@ export function TranscriptProvider({ children }: { children: ReactNode }) {
       await indexedDBService.markMeetingSaved(meetingId);
 
       // Clear both sources
-      currentMeetingIdRef.current = null;
-      setCurrentMeetingId(null);
-      sessionStorage.removeItem('indexeddb_current_meeting_id');
+      if (currentMeetingIdRef.current === meetingId) {
+        currentMeetingIdRef.current = null;
+        setCurrentMeetingId(null);
+      }
+      if (sessionStorage.getItem('indexeddb_current_meeting_id') === meetingId) {
+        sessionStorage.removeItem('indexeddb_current_meeting_id');
+      }
     } catch (error) {
       console.error('[IndexedDB] ❌ Failed to mark meeting as saved:', error);
     }

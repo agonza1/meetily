@@ -149,7 +149,7 @@ export function useRecordingStop(
         : null)
       : mlxFinalRef.current;
     mlxFinalRef.current = null;
-    const finalTranscript = mlxFinal?.transcripts;
+    const finalTranscript = mlxFinal?.transcripts ?? handoff?.live_transcript;
     const stoppedFolderPath = handoff ? (handoff.folder_path ?? null) : sessionStorage.getItem('last_recording_folder_path');
     const stoppedMeetingName = handoff ? handoff.meeting_name : sessionStorage.getItem('last_recording_meeting_name');
     const stoppedTitleFromGoogle = handoff ? handoff.title_from_google : sessionStorage.getItem('last_recording_title_from_google') === 'true';
@@ -174,7 +174,7 @@ export function useRecordingStop(
       setStatus(RecordingStatus.PROCESSING_TRANSCRIPTS, 'Waiting for transcription...');
       console.log('Waiting for transcription to complete...');
 
-      let transcriptionComplete = mlxFinal !== null;
+      let transcriptionComplete = finalTranscript !== undefined;
       const MAX_WAIT_TIME = 60000; // 60 seconds maximum wait (increased for longer processing)
       const POLL_INTERVAL = 500; // Check every 500ms
       let elapsedTime = 0;
@@ -311,17 +311,14 @@ export function useRecordingStop(
 
           console.log('✅ Successfully saved COMPLETE meeting with ID:', meetingId);
           console.log('   Transcripts:', freshTranscripts.length);
-          console.log('   folder_path:', folderPath);
 
           // Mark meeting as saved in IndexedDB (for recovery system)
-          await markMeetingAsSaved();
+          await markMeetingAsSaved(handoff?.recovery_id ? `meeting-${handoff.recovery_id}` : undefined);
 
           // Clean up session storage
           sessionStorage.removeItem('last_recording_folder_path');
           sessionStorage.removeItem('last_recording_meeting_name');
           sessionStorage.removeItem('last_recording_title_from_google');
-          // Clean up IndexedDB meeting ID (redundant with markMeetingAsSaved cleanup, but ensures cleanup)
-          sessionStorage.removeItem('indexeddb_current_meeting_id');
 
           // Refetch meetings and set current meeting
           await refetchMeetings();
@@ -358,6 +355,7 @@ export function useRecordingStop(
 
           // Auto-navigate after a short delay with source parameter
           setTimeout(() => {
+            if (sessionStorage.getItem('indexeddb_current_meeting_id')) return;
             router.push(`/meeting-details?id=${meetingId}&source=recording`);
             clearTranscripts()
             Analytics.trackPageView('meeting_details');
