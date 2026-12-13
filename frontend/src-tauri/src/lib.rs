@@ -949,6 +949,7 @@ pub fn run() {
             summary::summary_engine::commands::builtin_ai_download_model,
             summary::summary_engine::commands::builtin_ai_cancel_download,
             summary::summary_engine::commands::builtin_ai_delete_model,
+            summary::summary_engine::commands::builtin_ai_choose_model_file,
             summary::summary_engine::commands::builtin_ai_is_model_ready,
             summary::summary_engine::commands::builtin_ai_get_available_summary_model,
             summary::summary_engine::commands::builtin_ai_get_recommended_model,

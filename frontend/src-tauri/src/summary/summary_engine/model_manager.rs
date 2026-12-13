@@ -101,6 +101,9 @@ pub struct ModelInfo {
 
     /// GGUF filename on disk
     pub gguf_file: String,
+
+    /// True when the user selected an existing file.
+    pub external: bool,
 }
 
 // ============================================================================
@@ -191,7 +194,9 @@ impl ModelManager {
         let mut models_map = HashMap::new();
 
         for model_def in model_defs {
-            let model_path = self.models_dir.join(&model_def.gguf_file);
+            let external_path = super::models::existing_model_file(&self.models_dir, &model_def)?;
+            let external = external_path.is_some();
+            let model_path = external_path.unwrap_or_else(|| self.models_dir.join(&model_def.gguf_file));
             log::debug!(
                 "Checking model '{}' at path: {}",
                 model_def.name,
@@ -255,6 +260,7 @@ impl ModelManager {
                             }
                         }
                     }
+                    Err(_) if external => ModelStatus::NotDownloaded,
                     Err(e) => {
                         log::error!(
                             "Model '{}': Failed to read metadata: {}",
@@ -278,6 +284,7 @@ impl ModelManager {
                 context_size: model_def.context_size,
                 description: model_def.description.clone(),
                 gguf_file: model_def.gguf_file.clone(),
+                external,
             };
 
             models_map.insert(model_def.name.clone(), model_info);
@@ -355,23 +362,16 @@ impl ModelManager {
     ) -> Result<()> {
         log::info!("Starting download for model: {}", model_name);
 
-        // Check if already downloading
-        {
-            let active = self.active_downloads.read().await;
-            if active.contains(model_name) {
-                log::warn!("Download already in progress for model: {}", model_name);
-                return Err(anyhow!("Download already in progress"));
-            }
-        }
-
-        // Get model definition
         let model_def = get_model_by_name(model_name)
             .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
-
-        // Add to active downloads
         {
             let mut active = self.active_downloads.write().await;
-            active.insert(model_name.to_string());
+            if super::models::existing_model_file(&self.models_dir, &model_def)?.is_some() {
+                return Err(anyhow!("Remove the existing file selection before downloading."));
+            }
+            if !active.insert(model_name.to_string()) {
+                return Err(anyhow!("Download already in progress"));
+            }
         }
 
         // Clear cancellation flag
@@ -819,12 +819,33 @@ impl ModelManager {
         Ok(())
     }
 
+    pub async fn set_existing_model(&self, model_name: &str, file: Option<PathBuf>) -> Result<()> {
+        let model = get_model_by_name(model_name)
+            .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
+        let active = self.active_downloads.write().await;
+        if active.contains(model_name) {
+            return Err(anyhow!("Finish or cancel the model download first."));
+        }
+        let dir = self.models_dir.clone();
+        tokio::task::spawn_blocking(move || match file {
+            Some(path) => super::models::save_existing_model_file(&dir, &model, &path),
+            None => super::models::forget_existing_model_file(&dir, &model),
+        }).await??;
+        drop(active);
+        self.scan_models().await
+    }
+
     /// Delete a corrupted or available model file
     pub async fn delete_model(&self, model_name: &str) -> Result<()> {
         log::info!("Deleting model: {}", model_name);
 
         let model_def = get_model_by_name(model_name)
             .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
+
+        let _active = self.active_downloads.write().await;
+        if super::models::existing_model_file(&self.models_dir, &model_def)?.is_some() {
+            return Err(anyhow!("Remove the existing file selection to manage the downloaded copy."));
+        }
 
         let file_path = self.models_dir.join(&model_def.gguf_file);
 

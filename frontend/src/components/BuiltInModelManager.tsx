@@ -21,6 +21,8 @@ interface ModelInfo {
   context_size: number;
   description: string;
   gguf_file: string;
+  path: string;
+  external: boolean;
 }
 
 interface DownloadProgressInfo {
@@ -42,6 +44,7 @@ export function BuiltInModelManager({
 }: BuiltInModelManagerProps) {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [editingFile, setEditingFile] = useState(false);
   const [hasFetched, setHasFetched] = useState<boolean>(false);
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
   const [downloadProgressInfo, setDownloadProgressInfo] = useState<Record<string, DownloadProgressInfo>>({});
@@ -243,6 +246,21 @@ export function BuiltInModelManager({
     }
   };
 
+  const chooseModelFile = async (modelName: string, forget = false) => {
+    setEditingFile(true);
+    try {
+      const changed = await invoke<boolean>('builtin_ai_choose_model_file', { modelName, forget });
+      if (changed) {
+        if (!forget) onModelSelect(modelName);
+        await fetchModels();
+      }
+    } catch (error) {
+      toast.error(String(error));
+    } finally {
+      setEditingFile(false);
+    }
+  };
+
   const deleteModel = async (modelName: string) => {
     try {
       await invoke('builtin_ai_delete_model', { modelName });
@@ -345,10 +363,41 @@ export function BuiltInModelManager({
                       </span>
                     )}
                   </div>
+                  {model.external && (
+                    <p className="mt-1 break-all text-xs text-muted-foreground">
+                      {isAvailable ? 'Existing file' : 'Existing file unavailable'} · {model.path}
+                    </p>
+                  )}
                 </div>
                 <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:ml-4 sm:w-auto sm:justify-end">
+                  {!modelIsDownloading && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={editingFile}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void chooseModelFile(model.name);
+                      }}
+                    >
+                      Use existing model file
+                    </Button>
+                  )}
+                  {model.external && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={editingFile}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void chooseModelFile(model.name, true);
+                      }}
+                    >
+                      Remove file link
+                    </Button>
+                  )}
                   {/* Not Downloaded - Show Download button */}
-                  {isNotDownloaded && !modelIsDownloading && (
+                  {isNotDownloaded && !model.external && !modelIsDownloading && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -377,7 +426,7 @@ export function BuiltInModelManager({
                     </Button>
                   )}
                   {/* Error - Show Retry button */}
-                  {isError && !modelIsDownloading && (
+                  {isError && !model.external && !modelIsDownloading && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -392,7 +441,7 @@ export function BuiltInModelManager({
                     </Button>
                   )}
                   {/* Corrupted - Show both Retry and Delete buttons */}
-                  {isCorrupted && !modelIsDownloading && (
+                  {isCorrupted && !model.external && !modelIsDownloading && (
                     <>
                       <Button
                         variant="outline"
@@ -419,7 +468,7 @@ export function BuiltInModelManager({
                     </>
                   )}
                   {/* Available - Show small trash icon (only if not currently selected) */}
-                  {isAvailable && !modelIsDownloading && selectedModel !== model.name && (
+                  {isAvailable && !model.external && !modelIsDownloading && selectedModel !== model.name && (
                     <button
                       className="p-2 rounded hover:bg-gray-100 transition-colors text-gray-500 hover:text-red-600"
                       onClick={(e) => {
