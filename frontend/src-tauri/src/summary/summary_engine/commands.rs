@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
 use tokio::sync::Mutex;
 
 use super::model_manager::{DownloadProgress, ModelInfo, ModelManager, ModelStatus};
@@ -270,6 +271,43 @@ pub async fn builtin_ai_delete_model(
         .delete_model(&model_name)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// Select or forget an existing GGUF file. Only the reference is stored.
+#[tauri::command]
+pub async fn builtin_ai_choose_model_file<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+    state: State<'_, ModelManagerState>,
+    model_name: String,
+    forget: bool,
+) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("Open Summary Settings to change the model file.".into());
+    }
+    let model = super::models::get_model_by_name(&model_name)
+        .ok_or("Unknown model.")?;
+    let manager = state.0.lock().await.as_ref().cloned()
+        .ok_or("Model manager not initialized.")?;
+    let file = if forget {
+        None
+    } else {
+        let selected = tokio::task::spawn_blocking(move || {
+            app.dialog()
+                .file()
+                .set_title(format!("Choose {}", model.gguf_file))
+                .add_filter("GGUF model", &["gguf"])
+                .blocking_pick_file()
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        let Some(selected) = selected else {
+            return Ok(false);
+        };
+        Some(selected.into_path().map_err(|error| error.to_string())?)
+    };
+    manager.set_existing_model(&model_name, file).await.map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// Check if a model is ready to use

@@ -1,9 +1,10 @@
 // Model definitions and prompt templates for built-in AI summary generation
 // Designed for easy extension - just add new entries to get_available_models()
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 // ============================================================================
 // Model Definitions
@@ -265,14 +266,115 @@ pub fn get_model_path(app_data_dir: &PathBuf, model_name: &str) -> Result<PathBu
         .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
 
     let models_dir = get_models_directory(app_data_dir);
-    let model_path = models_dir.join(&model.gguf_file);
+    Ok(existing_model_file(&models_dir, &model)?
+        .unwrap_or_else(|| models_dir.join(&model.gguf_file)))
+}
 
-    Ok(model_path)
+fn existing_model_reference(models_dir: &Path, model: &ModelDef) -> PathBuf {
+    models_dir.join(format!("{}.existing.json", model.gguf_file))
+}
+
+pub(super) fn existing_model_file(models_dir: &Path, model: &ModelDef) -> Result<Option<PathBuf>> {
+    match std::fs::read(existing_model_reference(models_dir, model)) {
+        Ok(bytes) => {
+            let file: PathBuf = serde_json::from_slice(&bytes)?;
+            if !file.is_absolute() || file.file_name() != Some(model.gguf_file.as_ref()) {
+                bail!("The saved model file selection is invalid. Choose the file again.");
+            }
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn save_existing_model_file(models_dir: &Path, model: &ModelDef, file: &Path) -> Result<()> {
+    if !file.is_absolute() || file.file_name() != Some(model.gguf_file.as_ref()) {
+        bail!("Choose the model file named {}.", model.gguf_file);
+    }
+    if file == models_dir.join(&model.gguf_file) {
+        bail!("This file is already managed by Meetily. Choose a file in another folder.");
+    }
+    let metadata = std::fs::metadata(file).context("Could not access the selected model file")?;
+    let minimum_size = (model.size_mb as f64 * 0.9) as u64;
+    let maximum_size = (model.size_mb as f64 * 1.1) as u64;
+    if !metadata.is_file() || !(minimum_size..=maximum_size).contains(&(metadata.len() / (1024 * 1024))) {
+        bail!("The selected file does not match the expected model size.");
+    }
+    let mut header = [0; 4];
+    std::fs::File::open(file)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .context("Could not read the selected model file")?;
+    if &header != b"GGUF" {
+        bail!("The selected file is not a GGUF model.");
+    }
+    let mut reference = tempfile::NamedTempFile::new_in(models_dir)?;
+    serde_json::to_writer(reference.as_file_mut(), file)?;
+    reference.persist(existing_model_reference(models_dir, model))?;
+    Ok(())
+}
+
+pub(super) fn forget_existing_model_file(models_dir: &Path, model: &ModelDef) -> Result<()> {
+    match std::fs::remove_file(existing_model_reference(models_dir, model)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Get the models directory path for built-in AI
 pub fn get_models_directory(app_data_dir: &PathBuf) -> PathBuf {
     app_data_dir.join("models").join("summary")
+}
+
+#[cfg(test)]
+mod existing_file_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn existing_file_is_preferred_across_resolves_and_unlink_preserves_both_files() {
+        let profile = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let dir = get_models_directory(&profile.path().to_path_buf());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut model = get_model_by_name("gemma4:e4b").unwrap();
+        model.size_mb = 1;
+        let downloaded = dir.join(&model.gguf_file);
+        std::fs::write(&downloaded, b"downloaded").unwrap();
+        let selected = external.path().join(&model.gguf_file);
+        let mut file = std::fs::File::create(&selected).unwrap();
+        file.write_all(b"GGUF").unwrap();
+        file.set_len(1024 * 1024).unwrap();
+
+        save_existing_model_file(&dir, &model, &selected).unwrap();
+        let resolve = || get_model_path(&profile.path().to_path_buf(), &model.name).unwrap();
+        assert_eq!(resolve(), selected);
+        let offline = selected.with_extension("offline");
+        std::fs::rename(&selected, &offline).unwrap();
+        assert_eq!(resolve(), selected);
+        std::fs::rename(&offline, &selected).unwrap();
+
+        forget_existing_model_file(&dir, &model).unwrap();
+        assert_eq!(resolve(), downloaded);
+        assert!(selected.exists());
+        assert!(downloaded.exists());
+    }
+
+    #[test]
+    fn existing_file_rejects_a_mismatched_name_or_invalid_gguf_header() {
+        let local = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let mut model = get_model_by_name("gemma4:e4b").unwrap();
+        model.size_mb = 1;
+        let file = external.path().join("wrong.gguf");
+        assert!(save_existing_model_file(local.path(), &model, &file).is_err());
+
+        let file = external.path().join(&model.gguf_file);
+        std::fs::File::create(&file).unwrap().set_len(1024 * 1024).unwrap();
+        assert!(save_existing_model_file(local.path(), &model, &file).is_err());
+        assert_eq!(existing_model_file(local.path(), &model).unwrap(), None);
+    }
 }
 
 // ============================================================================
