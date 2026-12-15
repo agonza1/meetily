@@ -11,7 +11,7 @@ pub(super) const FILE_NAME: &str = MIXER_CLOCK_FILE;
 pub(super) const FILE_NAME: &str = CAPTURE_CLOCK_FILE;
 pub(super) const RATE: u32 = 48_000;
 pub(super) const HEADER_BYTES: usize = 44;
-const FRAME_BYTES: u32 = 8;
+pub(super) const FRAME_BYTES: u32 = 8;
 pub(super) const BLOCK_SAMPLES_16K: u64 = 320;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub(super) fn capture_clock_path(audio: &Path) -> std::path::PathBuf {
     audio.with_file_name(CAPTURE_CLOCK_FILE)
 }
 
-pub(super) fn activity(path: &Path, mixed_seconds: f64, cancelled: impl Fn() -> bool) -> Option<Vec<Activity>> {
+pub(super) fn open_aligned(path: &Path, mixed_seconds: f64) -> Option<(BufReader<File>, usize)> {
     let file = File::open(path).ok()?;
     let bytes = u32::try_from(file.metadata().ok()?.len().checked_sub(HEADER_BYTES as u64)?).ok()?;
     let frames = bytes / FRAME_BYTES;
@@ -35,10 +35,15 @@ pub(super) fn activity(path: &Path, mixed_seconds: f64, cancelled: impl Fn() -> 
     let mut h = [0; HEADER_BYTES];
     file.read_exact(&mut h).ok()?;
     if h != header(bytes) { return None; }
+    Some((file, frames as usize))
+}
+
+pub(super) fn activity(path: &Path, mixed_seconds: f64, cancelled: impl Fn() -> bool) -> Option<Vec<Activity>> {
+    let (mut file, frames) = open_aligned(path, mixed_seconds)?;
     const BLOCK: usize = BLOCK_SAMPLES_16K as usize * 3;
     let mut block = [0; BLOCK * FRAME_BYTES as usize];
-    let mut activity = Vec::with_capacity(frames as usize / BLOCK);
-    for _ in 0..frames as usize / BLOCK {
+    let mut activity = Vec::with_capacity(frames / BLOCK);
+    for _ in 0..frames / BLOCK {
         if cancelled() { return None; }
         file.read_exact(&mut block).ok()?;
         let mut energy = [0.0; 2];
@@ -67,11 +72,18 @@ pub(super) struct SourceTracks {
     bytes: u32,
 }
 
-pub(super) fn header(bytes: u32) -> [u8; HEADER_BYTES] {
+fn header(bytes: u32) -> [u8; HEADER_BYTES] {
+    float_wav_header(bytes, 2, RATE)
+}
+
+pub(super) fn float_wav_header(bytes: u32, channels: u16, rate: u32) -> [u8; HEADER_BYTES] {
     let mut h = *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x03\0\x02\0\0\0\0\0\0\0\0\0\x08\0\x20\0data\0\0\0\0";
     h[4..8].copy_from_slice(&(bytes + 36).to_le_bytes());
-    h[24..28].copy_from_slice(&RATE.to_le_bytes());
-    h[28..32].copy_from_slice(&(RATE * FRAME_BYTES).to_le_bytes());
+    let frame_bytes = channels * 4;
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&rate.to_le_bytes());
+    h[28..32].copy_from_slice(&(rate * u32::from(frame_bytes)).to_le_bytes());
+    h[32..34].copy_from_slice(&frame_bytes.to_le_bytes());
     h[40..44].copy_from_slice(&bytes.to_le_bytes());
     h
 }
