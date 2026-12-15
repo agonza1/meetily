@@ -36,6 +36,7 @@ struct Coverage<'a> {
     speaker: Option<&'a str>,
     switched: bool,
     covered: f64,
+    first_speech: Option<f64>,
     overlapping: f64,
 }
 
@@ -109,6 +110,45 @@ impl Timeline {
             previous = at;
         }
         Self(spans, turns, Vec::new())
+    }
+
+    /// Names may follow a revised analysis of the same recording only when
+    /// both timelines independently agree on the speaker during clear turns.
+    pub(super) fn matching_speakers(&self, previous: &Self) -> BTreeMap<String, String> {
+        let clear = |span: &&Span| span.speaker.is_some();
+        let totals = |timeline: &Self| {
+            let mut totals = BTreeMap::<String, f64>::new();
+            for span in timeline.0.iter().filter(clear) {
+                *totals.entry(span.speaker.clone().unwrap()).or_default() += span.end - span.start;
+            }
+            totals
+        };
+        let mut current = self.0.iter().filter(clear).peekable();
+        let mut earlier = previous.0.iter().filter(clear).peekable();
+        let mut pairs = BTreeMap::<(&str, &str), f64>::new();
+        let mut current_shared = BTreeMap::<&str, f64>::new();
+        let mut earlier_shared = BTreeMap::<&str, f64>::new();
+        while let (Some(a), Some(b)) = (current.peek(), earlier.peek()) {
+            let seconds = a.end.min(b.end) - a.start.max(b.start);
+            if seconds > 0.0 {
+                let a = a.speaker.as_deref().unwrap();
+                let b = b.speaker.as_deref().unwrap();
+                *pairs.entry((a, b)).or_default() += seconds;
+                *current_shared.entry(a).or_default() += seconds;
+                *earlier_shared.entry(b).or_default() += seconds;
+            }
+            if a.end <= b.end { current.next(); } else { earlier.next(); }
+        }
+        let current_totals = totals(self);
+        let earlier_totals = totals(previous);
+        pairs.into_iter().filter_map(|((a, b), shared)| {
+            (shared >= 1.0
+                && shared >= 0.65 * current_totals[a]
+                && shared >= 0.65 * earlier_totals[b]
+                && shared >= 0.95 * current_shared[a]
+                && shared >= 0.95 * earlier_shared[b])
+                .then(|| (a.to_owned(), b.to_owned()))
+        }).collect()
     }
 
     pub(super) fn with_source_spans(mut self, source: Vec<SourceSpan>) -> Self {
@@ -237,11 +277,23 @@ impl Timeline {
     pub(super) fn word_from_onset(&self, row_start: f64, onset: f64, next: f64) -> Attribution<'_> {
         // Start times give a local probe. Use the bounded forward interval only
         // when the onset is inconclusive, for example when the speaker turn lags.
-        let near = self.word((onset - 0.04).max(row_start), next.min(onset + 0.08));
-        match near {
-            Attribution::Unknown => self.word(onset, next.min(onset + 0.4)),
-            definite => definite,
+        let start = (onset - 0.04).max(row_start);
+        let near = self.word(start, next.min(onset + 0.08));
+        if near != Attribution::Unknown { return near; }
+        let end = next.min(onset + 0.4);
+        let forward = self.word(onset, end);
+        if forward != Attribution::Unknown || !self.2.is_empty() { return forward; }
+
+        // A timestamp can precede a short utterance's acoustic onset. Recover
+        // it only within this word, with no competing turn in the probe.
+        let coverage = self.coverage(start, end);
+        if !coverage.switched && coverage.overlapping <= SAMPLE_DURATION
+            && coverage.covered >= 0.12
+            && coverage.first_speech.is_some_and(|first| first <= onset + 0.20)
+        {
+            return coverage.speaker.map_or(Attribution::Unknown, Attribution::Speaker);
         }
+        Attribution::Unknown
     }
 
     /// Evidence for rendering a short opening gap with its sentence.
@@ -267,6 +319,7 @@ impl Timeline {
                     coverage.switched = true;
                 }
                 coverage.speaker = Some(speaker);
+                coverage.first_speech.get_or_insert(start.max(span.start));
                 coverage.covered += intersection;
             } else {
                 coverage.overlapping += intersection;
@@ -287,6 +340,40 @@ fn parse_seconds(value: &str) -> Result<f64, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_onset_recovers_a_short_reply_without_crossing_the_next_word() {
+        let timeline = Timeline::from_turns(vec![
+            Turn { start: 16_000, end: 18_000, speaker: "earlier".into() },
+            Turn { start: 34_880, end: 38_720, speaker: "reply".into() },
+            Turn { start: 49_000, end: 52_800, speaker: "later".into() },
+        ]);
+        assert_eq!(timeline.word_from_onset(0.0, 2.0, 2.8), Attribution::Speaker("reply"));
+        assert_eq!(timeline.word_from_onset(0.0, 2.0, 2.1), Attribution::Unknown);
+        assert_eq!(timeline.word_from_onset(0.0, 1.9, 2.8), Attribution::Unknown);
+
+        let competing = Timeline::from_turns(vec![
+            Turn { start: 32_000, end: 32_640, speaker: "earlier".into() },
+            Turn { start: 34_880, end: 38_720, speaker: "reply".into() },
+        ]);
+        assert_eq!(competing.word_from_onset(0.0, 2.0, 2.8), Attribution::Unknown);
+    }
+
+    #[test]
+    fn renamed_speakers_only_follow_clear_matching_turns() {
+        let timeline = |segments: &[(u64, u64, &str)]| Timeline::from_turns(
+            segments.iter().map(|&(start, end, speaker)| Turn {
+                start: start * 16_000, end: end * 16_000, speaker: speaker.into(),
+            }).collect(),
+        );
+        let previous = timeline(&[(0, 5, "Anna"), (2, 3, "Dee"), (5, 9, "Dee")]);
+        let current = timeline(&[(0, 5, "second"), (5, 9, "first")]);
+        assert_eq!(current.matching_speakers(&previous), BTreeMap::from([
+            ("first".into(), "Dee".into()), ("second".into(), "Anna".into()),
+        ]));
+        let combined = timeline(&[(0, 9, "merged")]);
+        assert!(combined.matching_speakers(&previous).is_empty());
+    }
 
     #[test]
     fn word_evidence_rejects_a_blip_without_erasing_a_real_interruption() {

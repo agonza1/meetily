@@ -22,7 +22,7 @@ test('rendering and export keep renamed speakers and ambiguity groups distinct',
   );
 });
 
-test('Unknown and manually assigned passages expose a picker without replacing neighboring labels', () => {
+test('Unclear and manually assigned passages expose a picker without replacing neighboring labels', () => {
   const unknown = { kind: 'unknown', label: 'Unknown', text: 'Sample text' } as const;
   const alex = { kind: 'speaker', speaker_id: 'speaker-1', label: 'Alex', text: 'Sample text', manual: true } as const;
   const names = { 'speaker-1': 'Alex', 'speaker-2': 'Speaker 2' };
@@ -39,6 +39,10 @@ test('Unknown and manually assigned passages expose a picker without replacing n
   expect(mixed.match(/<select /g)).toHaveLength(1);
   expect(mixed).toContain('aria-label="Assign speaker to this passage"');
   expect(mixed).toContain('data-attribution="speaker" data-speaker-id="speaker-1"');
+  const overlap = render([known, { ...unknown, kind: 'overlap', label: 'Overlap', passage_key: 'overlap-key' }]);
+  expect(overlap.match(/<select /g)).toHaveLength(1);
+  expect(overlap).toContain('aria-label="Assign speaker to this passage"');
+  expect(overlap).toContain('data-attribution="overlap"');
   const saved = render([known, { ...alex, passage_key: 'range-key' }]);
   expect(saved.match(/aria-label="Rename Alex"/g)).toHaveLength(2);
 

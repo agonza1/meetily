@@ -78,7 +78,7 @@ export function SpeakerPassages({ groups, transcriptId, assignment }: {
       const id = part.speaker_id ?? part.suggested_speaker_id;
       const suggested = part.kind === 'unknown' && !!part.suggested_speaker_id;
       const name = id && assignment?.names.saved[id];
-      const canAssign = transcriptId && assignment && (groups.length === 1 || part.passage_key) && (part.kind === 'unknown' || part.manual);
+      const canAssign = transcriptId && assignment && (groups.length === 1 || part.passage_key) && (part.kind !== 'speaker' || part.manual);
       const picker = canAssign ? <select
         aria-label={part.manual ? 'Change assigned speaker' : part.passage_key ? 'Assign speaker to this passage' : 'Assign speaker to this transcript row'}
         className={editableLabel}

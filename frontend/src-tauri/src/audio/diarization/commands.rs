@@ -1,4 +1,4 @@
-use super::{assets, timeline::{Attribution, SourceSpan, Timeline}, worker, SpeakerKind, SpeakerText, Turn, WordTime};
+use super::{assets, echo, timeline::{Attribution, SourceSpan, Timeline}, worker, SpeakerKind, SpeakerText, Turn, WordTime};
 use super::super::source_tracks;
 use crate::{api::api::MeetingTranscript, state::AppState};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -127,7 +127,7 @@ struct Analysis {
 impl Analysis {
     fn attachment_timeline(&self, folder: Option<&str>) -> Timeline {
         let spans = self.source.as_ref().filter(|(identity, _)| {
-            folder.and_then(|dir| identify_file(&Path::new(dir).join(source_tracks::FILE_NAME)).ok())
+            folder.and_then(|dir| identify_file(&source_tracks::capture_clock_path(&Path::new(dir).join("audio.mp4"))).ok())
                 .as_ref() == Some(identity)
         }).map_or_else(Vec::new, |(_, spans)| spans.clone());
         Timeline::from_turns(self.turns.clone()).with_source_spans(spans)
@@ -564,9 +564,27 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     let scratch = tempfile::tempdir_in(pack.parent().context("Speaker cache unavailable")?)?;
     let pcm = scratch.path().join("audio.wav");
     let duration = decode(&audio, &pcm, stream, cancel, |elapsed| publish(app, id, "decoding", elapsed.as_secs(), None, None)).await?;
-    let timeline = worker::analyze(&pack.join("speakrs"), &pack, &pcm, duration, cancel, |elapsed| {
-        publish(app, id, "analyzing", elapsed.as_secs(), None, None);
-    }).await.map_err(worker_error)?;
+    let mut input = None;
+    if stream == SpeechStream::First && audio.file_name().is_some_and(|name| name == "audio.mp4") {
+        let paired = audio.with_file_name(source_tracks::FILE_NAME);
+        let prepared = scratch.path().join("echo-reduced.wav");
+        let preparation_cancel = cancel.clone();
+        if let Some(prepared) = tokio::task::spawn_blocking(move || {
+            let before = identify_file(&paired).ok()?;
+            echo::prepare(&paired, &prepared, duration, || preparation_cancel.is_cancelled())?;
+            (identify_file(&paired).ok()? == before).then_some(prepared)
+        }).await.ok().flatten() {
+            input = Some(prepared);
+        }
+    }
+    let helper = pack.join("speakrs");
+    let progress = |elapsed: Duration| publish(app, id, "analyzing", elapsed.as_secs(), None, None);
+    let mut result = worker::analyze(&helper, &pack, input.as_deref().unwrap_or(&pcm), duration, cancel, progress).await;
+    if input.is_some() && (matches!(result, Err(worker::AnalysisError::InvalidOutput))
+        || result.as_ref().is_ok_and(|timeline| timeline.turns().is_empty())) {
+        result = worker::analyze(&helper, &pack, &pcm, duration, cancel, progress).await;
+    }
+    let timeline = result.map_err(worker_error)?;
     ensure!(!timeline.turns().is_empty(), "No speakers were detected. Existing labels were kept.");
     let source_path = source_tracks::capture_clock_path(&audio);
     let source_cancel = cancel.clone();
@@ -641,19 +659,26 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
     if let Some(old) = previous.as_ref() {
         for (id, intervals) in signature(&old.turns) { old_by_signature.entry(intervals).or_default().push(id); }
     }
+    let previous_matching = previous.as_ref().map(|old| {
+        Timeline::from_turns(new_turns.to_vec()).matching_speakers(&Timeline::from_turns(old.turns.clone()))
+    }).unwrap_or_default();
     let mut next_id = previous.as_ref().map_or(1, |a| a.next_id);
     let (mut names, assignments, cleared_assignments, passage_assignments) = previous
         .map_or_else(Default::default, |a| (a.names, a.assignments, a.cleared_assignments, a.passage_assignments));
-    let mut used = BTreeSet::new();
+    let mut used: BTreeSet<_> = old_by_signature.iter()
+        .filter(|(spans, ids)| ids.len() == 1 && new_counts.get(*spans) == Some(&1))
+        .map(|(_, ids)| ids[0].clone()).collect();
+    let mut matching = previous_matching;
     let mut mapping = BTreeMap::<&str, String>::new();
     let mut turns = Vec::with_capacity(new_turns.len());
     for t in new_turns {
         let id = mapping.entry(&t.speaker).or_insert_with(|| {
             let intervals = &new_signatures[&t.speaker];
             if let Some(ids) = old_by_signature.get(intervals).filter(|ids| ids.len() == 1) {
-                if new_counts[intervals] == 1 && used.insert(ids[0].clone()) {
-                    return ids[0].clone();
-                }
+                if new_counts[intervals] == 1 { return ids[0].clone(); }
+            }
+            if let Some(id) = matching.remove(&t.speaker).filter(|id| used.insert(id.clone())) {
+                return id;
             }
             let id = format!("speaker-{next_id}");
             names.insert(id.clone(), format!("Speaker {next_id}"));
@@ -766,8 +791,8 @@ async fn assign(
     } else if let Some(id) = speaker_id {
         ensure!(
             analysis.assignments.contains_key(transcript_id)
-                || (groups.len() == 1 && groups[0].kind == SpeakerKind::Unknown),
-            "Choose an Unknown passage to assign a speaker."
+                || (groups.len() == 1 && groups[0].kind != SpeakerKind::Speaker),
+            "Choose a passage with an unclear speaker."
         );
         analysis.cleared_assignments.remove(transcript_id);
         analysis.assignments.insert(transcript_id.into(), id);
@@ -795,7 +820,7 @@ fn assigned_speakers(analysis: &Analysis) -> impl Iterator<Item = &String> {
 fn label_passages(
     groups: &mut Vec<SpeakerText>, text: &str, names: &BTreeMap<String, String>, assignments: Option<&BTreeMap<String, String>>,
 ) {
-    if assignments.is_none() && (groups.len() < 2 || !groups.iter().any(|group| group.kind == SpeakerKind::Unknown)) {
+    if assignments.is_none() && (groups.len() < 2 || !groups.iter().any(|group| group.kind != SpeakerKind::Speaker)) {
         return;
     }
     // Bind assignments to unchanged text and UTF-8 byte ranges. Reanalysis
@@ -830,7 +855,7 @@ fn label_passages(
     for group in groups {
         let start = end;
         end += group.text.len();
-        if group.kind == SpeakerKind::Unknown {
+        if group.kind != SpeakerKind::Speaker {
             group.passage_key = Some(format!("{hash}:{start}:{end}"));
         }
     }
@@ -1509,6 +1534,22 @@ mod tests {
         assert_eq!(recalc.kind, SpeakerKind::Unknown);
         assert_ne!(recalc.passage_key.as_deref(), Some(key.as_str()));
         assert!(assign(&pool, "m", "row", Some("speaker-2".into()), Some(&key), None).await.is_err());
+
+        // A disputed passage is also editable when the model reports overlap.
+        analysis.turns[0].end = 48_000;
+        analysis.turns[1].start = 32_000;
+        sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = 'm'")
+            .bind(serde_json::to_string(&analysis).unwrap()).execute(&pool).await.unwrap();
+        decorate(&pool, "m", &mut rows).await.unwrap();
+        let overlap = &rows[0].speaker_text.as_ref().unwrap()[1];
+        assert_eq!(overlap.kind, SpeakerKind::Overlap);
+        let key = overlap.passage_key.as_deref().unwrap();
+        let corrected = assign(&pool, "m", "row", Some("speaker-2".into()), Some(key), None).await.unwrap();
+        assert_eq!(corrected[0].speaker_id.as_deref(), Some("speaker-1"));
+        assert_eq!(corrected[1].speaker_id.as_deref(), Some("speaker-2"));
+        assert!(corrected[1].manual);
+        let cleared = assign(&pool, "m", "row", None, Some(key), None).await.unwrap();
+        assert_eq!(cleared[1].kind, SpeakerKind::Overlap);
     }
 
     #[tokio::test]

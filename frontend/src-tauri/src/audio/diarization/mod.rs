@@ -25,6 +25,8 @@ pub(crate) enum SpeakerKind { Speaker, Overlap, Unknown }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod assets;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod echo;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod worker;
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 mod timeline;
