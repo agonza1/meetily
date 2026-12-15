@@ -127,7 +127,7 @@ struct Analysis {
 impl Analysis {
     fn attachment_timeline(&self, folder: Option<&str>) -> Timeline {
         let spans = self.source.as_ref().filter(|(identity, _)| {
-            folder.and_then(|dir| identify_file(&source_tracks::capture_clock_path(&Path::new(dir).join("audio.mp4"))).ok())
+            folder.and_then(|dir| identify_file(&Path::new(dir).join(source_tracks::FILE_NAME)).ok())
                 .as_ref() == Some(identity)
         }).map_or_else(Vec::new, |(_, spans)| spans.clone());
         Timeline::from_turns(self.turns.clone()).with_source_spans(spans)
@@ -565,7 +565,8 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     let pcm = scratch.path().join("audio.wav");
     let duration = decode(&audio, &pcm, stream, cancel, |elapsed| publish(app, id, "decoding", elapsed.as_secs(), None, None)).await?;
     let mut input = None;
-    if stream == SpeechStream::First && audio.file_name().is_some_and(|name| name == "audio.mp4") {
+    // Recovered recordings can use the first stream without the same saved-audio clock.
+    if clock.as_deref() == Some("mlx") && audio.file_name().is_some_and(|name| name == "audio.mp4") {
         let paired = audio.with_file_name(source_tracks::FILE_NAME);
         let prepared = scratch.path().join("echo-reduced.wav");
         let preparation_cancel = cancel.clone();
@@ -1834,6 +1835,24 @@ mod tests {
         assert_eq!(groups[0].speaker_id.as_deref(), Some("speaker-4"));
         assert_eq!(groups[0].label, "Named speaker");
         assert_eq!(groups[0].text, text);
+    }
+
+    #[test]
+    fn legacy_mac_source_file_cannot_hide_an_identified_speaker() {
+        let folder = tempfile::tempdir().unwrap();
+        let audio = folder.path().join("audio.mp4");
+        let legacy = source_tracks::capture_clock_path(&audio);
+        std::fs::write(&audio, b"saved recording").unwrap();
+        std::fs::write(&legacy, b"legacy mixer clock tracks").unwrap();
+        let timeline = Timeline::from_turns(vec![
+            Turn { start: 0, end: 16_000, speaker: "voice".into() },
+        ]);
+        let mut analysis = stabilize(identify_file(&audio).unwrap(), timeline.turns(), None);
+        let spans = timeline.source_spans(&[source_tracks::Activity::Both; 50]);
+        assert!(!spans.is_empty());
+        analysis.source = Some((identify_file(&legacy).unwrap(), spans));
+        let timeline = analysis.attachment_timeline(folder.path().to_str());
+        assert_eq!(timeline.word(0.2, 0.4), Attribution::Speaker("speaker-1"));
     }
 
     #[test]
