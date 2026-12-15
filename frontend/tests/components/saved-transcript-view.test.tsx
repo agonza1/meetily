@@ -26,6 +26,18 @@ afterEach(() => {
   });
 });
 
+test('an empty saved transcript mentions speech only when the recording exists', async () => {
+  let view!: ReturnType<typeof create>;
+  await act(async () => { view = create(<VirtualizedTranscriptView savedMeetingLayout hasRecording segments={[]} />); });
+  try {
+    expect(view.root.findAllByType('p').map(p => p.children.join(''))).toEqual(['This transcript is empty. No speech was captured']);
+    await act(async () => view.update(<VirtualizedTranscriptView savedMeetingLayout segments={[]} />));
+    expect(view.root.findAllByType('p').map(p => p.children.join(''))).toEqual(['This transcript is empty.']);
+    await act(async () => view.update(<VirtualizedTranscriptView segments={[]} />));
+    expect(view.root.findAllByType('p').map(p => p.children.join(''))).toEqual(['Welcome to meetily!', 'Start recording to see live transcription']);
+  } finally { await act(async () => view.unmount()); }
+});
+
 test('saved rows keep canonical text, timing and search targets regardless of attribution', async () => {
   const first = 'Um,  first item.';
   const next = '\nNext item!';

@@ -145,7 +145,7 @@ pub async fn start_retranscription<R: Runtime>(
 
 /// Find audio file in meeting folder
 /// Tries common names first, then scans for any file with an audio extension
-pub(super) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
+pub(crate) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     let candidates = [
         "audio.mp4", "audio.m4a", "audio.wav", "audio.mp3",
         "audio.flac", "audio.ogg", "recording.mp4",
@@ -154,7 +154,7 @@ pub(super) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
 
     for name in candidates {
         let path = folder.join(name);
-        if path.exists() {
+        if path.is_file() {
             return Ok(path);
         }
     }
@@ -163,10 +163,12 @@ pub(super) fn find_audio_file(folder: &Path) -> Result<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if entry.file_name() == super::source_tracks::FILE_NAME { continue; }
+            if entry.file_name() == super::source_tracks::FILE_NAME {
+                continue;
+            }
             if let Some(ext) = path.extension() {
                 let ext = ext.to_string_lossy().to_lowercase();
-                if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+                if AUDIO_EXTENSIONS.contains(&ext.as_str()) && path.is_file() {
                     return Ok(path);
                 }
             }
@@ -966,6 +968,10 @@ mod tests {
     #[test]
     fn test_find_audio_file_non_mp4_extensions() {
         let dir = tempfile::tempdir().unwrap();
+
+        std::fs::create_dir(dir.path().join("audio.mp4")).unwrap();
+        std::fs::create_dir(dir.path().join("other.flac")).unwrap();
+        assert!(find_audio_file(dir.path()).is_err());
 
         // Create audio.wav (imported as .wav, not .mp4)
         std::fs::write(dir.path().join("audio.wav"), b"fake").unwrap();

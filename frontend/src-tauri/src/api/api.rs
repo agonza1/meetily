@@ -153,6 +153,7 @@ pub struct MeetingMetadata {
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder_path: Option<String>,
+    pub has_recording: bool,
 }
 
 /// Paginated transcripts response with total count
@@ -854,12 +855,22 @@ pub async fn api_get_meeting_metadata<R: Runtime>(
     match MeetingsRepository::get_meeting_metadata(pool, &meeting_id).await {
         Ok(Some(meeting)) => {
             log_info!("Successfully retrieved meeting metadata {}", meeting_id);
+            let has_recording = if let Some(folder) = meeting.folder_path.clone() {
+                tokio::task::spawn_blocking(move || {
+                    crate::audio::retranscription::find_audio_file(std::path::Path::new(&folder)).is_ok()
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
             Ok(MeetingMetadata {
                 id: meeting.id,
                 title: meeting.title,
                 created_at: meeting.created_at.0.to_rfc3339(),
                 updated_at: meeting.updated_at.0.to_rfc3339(),
                 folder_path: meeting.folder_path,
+                has_recording,
             })
         }
         Ok(None) => {
