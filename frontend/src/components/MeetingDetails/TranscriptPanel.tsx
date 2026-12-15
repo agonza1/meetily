@@ -16,6 +16,7 @@ interface TranscriptPanelProps {
   onCopyTranscript: () => void;
   onOpenMeetingFolder: () => Promise<void>;
   isRecording: boolean;
+  hasRecording?: boolean;
   disableAutoScroll?: boolean;
 
   // Optional pagination props (when using virtualization)
@@ -41,6 +42,7 @@ export function TranscriptPanel({
   onCopyTranscript,
   onOpenMeetingFolder,
   isRecording,
+  hasRecording,
   disableAutoScroll = false,
   usePagination = false,
   segments,
@@ -134,6 +136,7 @@ export function TranscriptPanel({
         <VirtualizedTranscriptView
           segments={convertedSegments}
           savedMeetingLayout={!isRecording}
+          hasRecording={hasRecording}
           speakerAssignment={meetingId && !isRecording && speakerNames && Object.keys(speakerNames.saved).length ? {
             names: speakerNames, saving: speakerSaving, assign: assignSpeaker,
             rename: (speakerId, name) => invoke('speaker_rename', { meetingId, speakerId, name }),

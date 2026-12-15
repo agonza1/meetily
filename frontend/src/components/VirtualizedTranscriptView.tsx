@@ -20,6 +20,7 @@ export interface VirtualizedTranscriptViewProps {
     speakerAssignment?: SpeakerAssignment;
     /** Use the compact layout in saved Meeting Details only. */
     savedMeetingLayout?: boolean;
+    hasRecording?: boolean;
     /** Whether recording is in progress */
     isRecording?: boolean;
     /** Whether recording is paused */
@@ -158,6 +159,7 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
     onEdit,
     speakerAssignment,
     savedMeetingLayout = false,
+    hasRecording = false,
     isRecording = false,
     isPaused = false,
     isProcessing = false,
@@ -301,6 +303,10 @@ export const VirtualizedTranscriptView: React.FC<VirtualizedTranscriptViewProps>
                                 {isPaused ? 'Click resume to continue recording' : 'Speak to see live transcription'}
                             </p>
                         </>
+                    ) : savedMeetingLayout ? (
+                        <p className="text-sm">
+                            {hasRecording ? 'This transcript is empty. No speech was captured' : 'This transcript is empty.'}
+                        </p>
                     ) : (
                         <>
                             <p className="text-lg font-semibold">Welcome to meetily!</p>

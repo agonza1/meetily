@@ -217,6 +217,7 @@ export default function PageContent({
               onLoadMore={onLoadMore}
               meetingId={meeting.id}
               meetingFolderPath={meeting.folder_path}
+              hasRecording={meeting.has_recording}
               onRefetchTranscripts={onRefetchTranscripts}
               onEditingChange={setTranscriptEditing}
               onTranscriptChange={() => setChatVersion(version => version + 1)}

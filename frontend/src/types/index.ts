@@ -142,6 +142,7 @@ export interface MeetingMetadata {
   created_at: string;
   updated_at: string;
   folder_path?: string;
+  has_recording?: boolean;
 }
 
 export interface PaginatedTranscriptsResponse {
