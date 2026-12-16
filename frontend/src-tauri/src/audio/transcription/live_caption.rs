@@ -291,6 +291,36 @@ impl Draft {
         true
     }
 
+    fn backfill_onset(&mut self, next: &[Word], core: usize, origin: usize) {
+        // Only a near-core crop can recover the opening. Never insert into a
+        // settled prefix or take more than the one word adjacent to the anchor.
+        if origin > core.saturating_add(DRAFT_JITTER) {
+            return;
+        }
+        let i = self.words.partition_point(|word| word.at < core);
+        if i < self.stable { return; }
+        let mut anchors = draft_anchors(&self.words, next, i, origin, self.end);
+        let (Some((a, j)), Some((b, k))) = (anchors.next(), anchors.next()) else { return; };
+        if a != i || b != i + 1 || k != j + 1 || j != 1
+            || self.words[a].at >= self.words[b].at || next[j].at >= next[k].at
+            || word_key(&next[j].text) == word_key(&next[k].text)
+        {
+            return;
+        }
+        let first = &next[0];
+        let key = word_key(&first.text);
+        if first.at < core.max(origin.saturating_add(DRAFT_JITTER))
+            || first.at.saturating_add(2 * DRAFT_JITTER) > self.words[a].at.min(next[j].at)
+            || i.checked_sub(1).is_some_and(|p| self.words[p].at.saturating_add(DRAFT_JITTER) >= first.at)
+            || key.chars().count() < 2 || !key.chars().all(char::is_alphabetic)
+            || self.words.iter().any(|word| word_key(&word.text) == key)
+        {
+            return;
+        }
+        drop(anchors);
+        self.words.insert(i, first.clone());
+    }
+
     pub fn update_rolling(&mut self, tail: &Tail, words: Option<Vec<Word>>, core: usize, origin: usize, end: usize) {
         self.reset_for_core(core);
         let Some(words) = words else { return; };
@@ -307,7 +337,12 @@ impl Draft {
             // Cropping silence/context at a new core is not an overlap failure.
             self.words = tail.revised(words, core, origin);
         } else if let Some((i, j)) = anchor {
+            let preserves_visible = i + 1 == self.words.len();
             self.words.truncate(i + 1);
+            // Backfill only when this splice kept every previously visible word.
+            if preserves_visible {
+                self.backfill_onset(&words, core, origin);
+            }
             self.words.extend(words.into_iter().skip(j + 1));
         } else {
             let floor = self.end.max(core).saturating_add(DRAFT_JITTER);
@@ -657,6 +692,49 @@ mod tests {
         draft.update_rolling(&tail, Some(vec![at_ms("it", 4220), at_ms("actually", 5280), at_ms("there", 6500)]),
             0, 2400 * 16, 8400 * 16);
         assert_eq!(texts(draft.displayed(&tail)), ["it", "yeah", "have", "actually", "there"]);
+    }
+
+    #[test]
+    fn near_core_crop_backfills_one_timed_onset_without_replacing_visible_words() {
+        let core = 22_810 * 16;
+        let tail = Tail::default();
+        let prior = vec![at_ms("check", 23_930), at_ms("the", 24_090),
+            at_ms("render", 24_410), at_ms("settings", 24_730)];
+        let mut draft = Draft::default();
+        draft.update_complete(Some(prior.clone()), core, 26_400 * 16, true);
+        draft.update_rolling(&tail, Some(vec![at_ms("Display?", 23_040), at_ms("Check", 23_920),
+            at_ms("the", 24_080), at_ms("render", 24_480), at_ms("settings", 24_720),
+            at_ms("first.", 25_200)]), core, 22_800 * 16, 28_800 * 16);
+
+        let visible = draft.displayed(&tail);
+        assert_eq!(texts(visible), ["Display?", "check", "the", "render", "settings", "first."]);
+        assert_eq!(visible[0].at, 23_040 * 16);
+        assert!(visible[1..].iter().zip(&prior).all(|(a, b)| a.at == b.at && a.together == b.together));
+        assert_eq!(texts(&draft.commit_revision(None, core, &tail).unwrap()), texts(&prior));
+    }
+
+    #[test]
+    fn onset_backfill_rejects_clipped_repeated_or_weakly_anchored_words() {
+        let core = 22_810 * 16;
+        let tail = Tail::default();
+        for (opening, at, second, duplicate) in [
+            ("Display", 22_900, "the", false),
+            ("Display", 22_750, "the", false),
+            ("Display", 23_750, "the", false),
+            ("Display", 23_040, "your", false),
+            ("Display", 23_040, "the", true),
+            ("render", 23_040, "the", false),
+            ("K42", 23_040, "the", false),
+        ] {
+            let mut draft = Draft::default();
+            draft.update_complete(Some(vec![at_ms("check", 23_930), at_ms("the", 24_090),
+                at_ms("render", 24_410)]), core, 26_400 * 16, true);
+            let mut next = vec![at_ms(opening, at), at_ms("check", 23_920)];
+            if duplicate { next.push(at_ms("check", 24_000)); }
+            next.extend([at_ms(second, 24_080), at_ms("render", 24_480), at_ms("first.", 25_200)]);
+            draft.update_rolling(&tail, Some(next), core, 22_800 * 16, 28_800 * 16);
+            assert_eq!(texts(draft.displayed(&tail)), ["check", "the", "render", "first."]);
+        }
     }
 
     #[test]
