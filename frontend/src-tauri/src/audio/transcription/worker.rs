@@ -268,9 +268,11 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
             preview = Draft::default();
             epoch = window.epoch;
         }
+        let original_origin = window.origin;
         let trimmed = window.trim_draft();
         let started = Instant::now();
         let end = window.origin + window.samples.len();
+        let commit_recovery = preview.commit_recovery_len(&window).map(|len| window.samples[..len].to_vec());
         let fallback = if !trimmed && window.core > window.origin {
             Some(window.samples[window.core - window.origin..].to_vec())
         } else {
@@ -278,6 +280,7 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
         };
         stats.queued += 1;
         let decoded = engine.transcribe_live_window(window.samples).await;
+        let decode_succeeded = decoded.is_ok();
         let mut timed = false;
         let words = match decoded {
             Ok(result) if !window.draft || (same_epoch() && (!trimmed || draft_is_current())) => {
@@ -317,6 +320,9 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
         stats.total_processing_duration += started.elapsed();
         if window.draft {
             if trimmed {
+                if decode_succeeded && same_epoch() {
+                    preview.note_crop(window.core, original_origin, end);
+                }
                 if !draft_is_current() { continue; }
                 preview.update_rolling(&tail, words, window.core, window.origin, end);
             } else {
@@ -326,6 +332,23 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
                 preview.update_complete(words, window.core, end, timed);
             }
         } else {
+            // Main can fall back to the last growing draft when this full decode
+            // yields no new speech. Recreate that prefix only at commit time, from
+            // the full commit PCM, rather than persisting any rolling text.
+            let mut words = words;
+            if words.as_ref().is_some_and(|words| words.len() <= tail.words.len()) {
+                if let Some(pcm) = commit_recovery {
+                    let len = pcm.len();
+                    let recovery_started = Instant::now();
+                    let result = engine.transcribe_live_window(pcm).await;
+                    stats.total_processing_duration += recovery_started.elapsed();
+                    if let Ok(result) = result {
+                        if let Some(recovered) = live_caption::timed_words(&result, window.origin, len) {
+                            words = Some(tail.revised(recovered, window.core, window.origin));
+                        }
+                    }
+                }
+            }
             if let Some(words) = preview.commit_revision(words, window.core, &tail) {
                 let stable = tail.commit(words, end);
                 emit_caption(app, &stable, stable.last().map_or(end, |word| word.at + RATE / 4)

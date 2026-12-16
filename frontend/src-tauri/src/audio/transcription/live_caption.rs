@@ -17,6 +17,9 @@ const MAX_COMMITS: usize = 12;
 const DRAFT_WINDOW: usize = 6 * RATE;
 const DRAFT_REVISABLE: usize = RATE * 32 / 10;
 const DRAFT_JITTER: usize = RATE * 16 / 100;
+const DRAFT_CLEAR_GAP: usize = 3 * DRAFT_JITTER;
+// The original draft was below the 24s forced-cut threshold, plus left context.
+const MAX_COMMIT_RECOVERY: usize = 27 * RATE;
 
 pub(crate) struct Window {
     pub samples: Vec<f32>,
@@ -217,6 +220,7 @@ pub(crate) struct Draft {
     stable: usize,
     complete: Option<Vec<Word>>,
     recovery: Option<(usize, usize, Vec<Word>)>, // origin, end, words of the last usable candidate
+    last_crop: Option<(usize, usize, usize)>, // core, original origin, end
 }
 
 impl Draft {
@@ -243,21 +247,38 @@ impl Draft {
         self.reset_for_core(core);
         let Some(words) = words.filter(|words| !words.is_empty()) else { return; };
         let anchor = draft_anchors(&self.words, &words, self.stable, origin, self.end)
-            .find(|&(i, j)| words.get(j + 1).is_some_and(|after| after.at >= self.words[i].at));
-        if self.words.is_empty() && origin <= core {
+            .filter(|&(i, j)| words.get(j + 1).is_some_and(|after| after.at >= self.words[i].at))
+            .last();
+        if !self.words.iter().any(|word| word.at >= core) && origin <= core + DRAFT_JITTER {
+            // Cropping silence/context at a new core is not an overlap failure.
             self.words = tail.revised(words, core, origin);
         } else if let Some((i, j)) = anchor {
             self.words.truncate(i + 1);
             self.words.extend(words.into_iter().skip(j + 1));
         } else {
             let floor = self.end.max(core).saturating_add(DRAFT_JITTER);
-            let resume = self.recovery.as_ref().and_then(|(previous_origin, previous_end, previous)| {
+            let clear_suffix = self.words.last().and_then(|last| {
+                if last.at < core || origin > self.end {
+                    return None;
+                }
+                let floor = (last.at + DRAFT_CLEAR_GAP).max(origin + DRAFT_JITTER);
+                let j = words.partition_point(|word| word.at < floor);
+                // The fresh phrase must also have a gap in this hypothesis. Do not
+                // cut into continuous speech or duplicate a clipped identifier.
+                let first = words.get(j)?;
+                let previous = j.checked_sub(1).map(|i| &words[i]);
+                if previous.is_some_and(|word| word.at.abs_diff(last.at) <= DRAFT_JITTER
+                    && word_key(&word.text) != word_key(&last.text)) {
+                    return None;
+                }
+                (first.at - previous.map_or(last.at, |word| word.at) >= DRAFT_CLEAR_GAP).then_some(j)
+            });
+            let resume = clear_suffix.or_else(|| self.recovery.as_ref().and_then(|(previous_origin, previous_end, previous)| {
                 let previous_floor = floor.max(previous_origin + DRAFT_JITTER);
                 recovery_anchor(previous, &words, origin, *previous_end, previous_floor, floor)
-            });
+            }));
             if let Some(j) = resume {
-                // We cannot repair the uncertain gap. Start a separate provisional
-                // phrase after it, using only speech corroborated by both windows.
+                // Do not pretend to resolve the join: show the fresh speech separately.
                 if self.words.is_empty() {
                     self.words.clone_from(&tail.words);
                 }
@@ -276,6 +297,20 @@ impl Draft {
         self.recovery = None;
         self.end = end;
         self.stable = self.stable.max(self.stable_prefix(end));
+    }
+
+    pub fn note_crop(&mut self, core: usize, original_origin: usize, end: usize) {
+        self.reset_for_core(core);
+        self.last_crop = Some((core, original_origin, end));
+    }
+
+    pub fn commit_recovery_len(&self, window: &Window) -> Option<usize> {
+        let (core, origin, end) = self.last_crop?;
+        if window.draft || (window.core, window.origin) != (core, origin) {
+            return None;
+        }
+        let len = end.checked_sub(origin)?;
+        (len > DRAFT_WINDOW && len <= MAX_COMMIT_RECOVERY && len < window.samples.len()).then_some(len)
     }
 
     fn stable_prefix(&self, end: usize) -> usize {
@@ -494,11 +529,11 @@ mod tests {
         assert_eq!(words[1].at, 3400 * 16);
         assert_eq!(draft.stable, 3);
 
-        // The identifier is now part of the stable prefix. Only using it as
-        // an anchor would let the next window replace more than the mutable tail.
+        // The identifier is now stable. It must not anchor a replacement of
+        // "confirmed"; independently separated speech can still follow it.
         draft.update_rolling(&tail, Some(vec![at_ms("K76", 4350), at_ms("later", 9600)]),
             0, 4000 * 16, 10 * RATE);
-        assert_eq!(texts(draft.displayed(&tail)), ["old", "anchor", "K76", "confirmed"]);
+        assert_eq!(texts(draft.displayed(&tail)), ["old", "anchor", "K76", "confirmed", "later"]);
         let fallback = draft.commit_revision(None, 0, &tail).unwrap();
         assert_eq!(texts(&fallback), ["old", "anchor", "K", "seven"]);
         assert!(draft.displayed(&tail).is_empty());
@@ -531,6 +566,62 @@ mod tests {
         draft.update_complete(Some(vec![at_ms("previous", 900), at_ms("new", 10500)]), 10 * RATE, 12 * RATE, true);
         assert_eq!(texts(&draft.commit_revision(None, 10 * RATE, &tail).unwrap()), ["previous", "new"]);
         assert_eq!(texts(draft.displayed(&tail)), ["previous"]);
+    }
+
+    #[test]
+    fn a_crop_near_the_new_core_can_start_after_silent_short_drafts() {
+        let tail = Tail { words: vec![at_ms("Finished.", 20_960)], end: 22_150 * 16, ..Tail::default() };
+        let core = tail.end;
+        let mut draft = Draft::default();
+        draft.update_complete(Some(tail.words.clone()), core, 25_800 * 16, true);
+        draft.update_rolling(&tail, Some(vec![at_ms("Next", 22_300), at_ms("on", 22_540), at_ms("the", 22_800)]),
+            core, 22_200 * 16, 28_200 * 16);
+        assert_eq!(texts(draft.displayed(&tail)), ["Finished.", "Next", "on", "the"]);
+        assert_eq!(texts(&draft.commit_revision(None, core, &tail).unwrap()), ["Finished."]);
+    }
+
+    #[test]
+    fn a_clear_gap_can_show_the_next_phrase_without_waiting_for_another_decode() {
+        let tail = Tail::default();
+        let mut draft = Draft::default();
+        let core = 80 * RATE;
+        draft.update_complete(Some(vec![at_ms("nearly", 90_320)]), core, 91_200 * 16, true);
+        draft.update_rolling(&tail, Some(vec![
+            at_ms("nearly", 90_580), at_ms("done.", 91_370), at_ms("Next", 92_090), at_ms("item", 92_410),
+        ]), core, 87_600 * 16, 93_600 * 16);
+        let visible = draft.displayed(&tail);
+        assert_eq!(texts(visible), ["nearly", "done.", "Next", "item"]);
+        assert!(!visible[1].together); // A different clock offset is not a reliable splice.
+    }
+
+    #[test]
+    fn rightmost_reliable_anchor_does_not_drop_an_existing_overlap_phrase() {
+        let tail = Tail::default();
+        let mut draft = Draft::default();
+        draft.update_complete(Some(vec![at_ms("it", 4200), at_ms("yeah", 4600), at_ms("have", 4950), at_ms("actually", 5200)]),
+            0, 6 * RATE, true);
+        draft.update_rolling(&tail, Some(vec![at_ms("it", 4220), at_ms("actually", 5280), at_ms("there", 6500)]),
+            0, 2400 * 16, 8400 * 16);
+        assert_eq!(texts(draft.displayed(&tail)), ["it", "yeah", "have", "actually", "there"]);
+    }
+
+    #[test]
+    fn commit_recovery_uses_a_bounded_prefix_of_only_the_matching_full_window() {
+        let mut draft = Draft::default();
+        let origin = 66_290 * 16;
+        let core = 68_520 * 16;
+        let end = 79_800 * 16;
+        draft.note_crop(core, origin, end);
+        let mut commit = Window { samples: vec![0.; 80_620 * 16 - origin], origin, core, epoch: 0, draft: false };
+        assert_eq!(draft.commit_recovery_len(&commit), Some(end - origin));
+        commit.origin += 16;
+        assert!(draft.commit_recovery_len(&commit).is_none());
+        commit.origin = origin;
+        commit.samples.truncate(end - origin - 1);
+        assert!(draft.commit_recovery_len(&commit).is_none());
+        commit.samples.resize(28 * RATE, 0.0);
+        draft.note_crop(core, origin, origin + 28 * RATE);
+        assert!(draft.commit_recovery_len(&commit).is_none());
     }
 
     #[test]
