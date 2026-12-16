@@ -5,7 +5,7 @@
 use super::engine::TranscriptionEngine;
 use super::provider::TranscriptionError;
 use crate::audio::{recording_state::RecordingState, AudioChunk};
-use super::live_caption::{self, Mailbox, Tail, Word, RATE};
+use super::live_caption::{self, Draft, Mailbox, Tail, Word, RATE};
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -241,13 +241,13 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
     let mut tail = Tail::default();
     let mut epoch = 0;
     let mut last_end = 0;
-    let mut preview = None::<(usize, Vec<Word>)>;
+    let mut preview = Draft::default();
     let mut reported = false;
     let mut rejected = 0;
     let mut stats = WorkerLogStats::default();
     let mut summary = Instant::now();
     let mut resources = sysinfo::System::new();
-    while let Some(window) = mailbox.next().await {
+    while let Some((mut window, generation)) = mailbox.next().await {
         if mailbox.rejected() > 0 && rejected == 0 {
             rejected = mailbox.rejected();
             let _ = app.emit("transcription-error", serde_json::json!({
@@ -256,25 +256,38 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
                 "phase": "recoverable", "actionable": false
             }));
         }
+        let window_epoch = window.epoch;
+        let same_epoch = || state.caption_epoch.load(Ordering::Relaxed) == window_epoch;
+        let draft_is_current = || state.is_active() && same_epoch() && mailbox.draft_is_current(generation);
+        if window.draft && !draft_is_current() {
+            continue;
+        }
         if window.epoch != epoch {
             emit_caption(app, &tail.words, last_end);
             tail = Tail::default();
-            preview = None;
+            preview = Draft::default();
             epoch = window.epoch;
         }
-        if window.draft && (!state.is_active() || state.caption_epoch.load(Ordering::Relaxed) != epoch) {
-            continue;
-        }
+        let trimmed = window.trim_draft();
         let started = Instant::now();
         let end = window.origin + window.samples.len();
-        let offset = window.core - window.origin;
-        let fallback = (offset > 0).then(|| window.samples[offset..].to_vec());
+        let fallback = if !trimmed && window.core > window.origin {
+            Some(window.samples[window.core - window.origin..].to_vec())
+        } else {
+            None
+        };
         stats.queued += 1;
-        let words = match engine.transcribe_live_window(window.samples).await {
-            Ok(result) => {
+        let decoded = engine.transcribe_live_window(window.samples).await;
+        let mut timed = false;
+        let words = match decoded {
+            Ok(result) if !window.draft || (same_epoch() && (!trimmed || draft_is_current())) => {
                 state.caption_decoded.fetch_max(end, Ordering::Relaxed);
                 match live_caption::timed_words(&result, window.origin, end - window.origin) {
-                    Some(words) => Some(tail.revised(words, window.core, window.origin)),
+                    Some(words) => {
+                        timed = true;
+                        Some(if trimmed { words } else { tail.revised(words, window.core, window.origin) })
+                    }
+                    None if trimmed => None,
                     None => {
                         // Without times, decode only new audio; text matching can erase repetitions.
                         let text = match fallback {
@@ -291,25 +304,29 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
                     }
                 }
             }
-            Err(_) => {
+            Err(_) if !window.draft || draft_is_current() => {
                 stats.record_failure(WorkerFailureCategory::EngineFailed);
                 if let Some(notice) = take_mlx_caption_failure_notice(true, &mut reported, state.refines_captions.load(Ordering::Relaxed)) {
                     let _ = app.emit("transcription-error", notice);
                 }
                 None
             }
+            _ => None,
         };
         stats.completed += 1;
         stats.total_processing_duration += started.elapsed();
         if window.draft {
-            if let Some(words) = words { preview = Some((window.core, words)); }
+            if trimmed {
+                if !draft_is_current() { continue; }
+                preview.update_rolling(&tail, words, window.core, window.origin, end);
+            } else {
+                if !same_epoch() { continue; }
+                // A racing commit may still use its complete draft on failure.
+                // The generation/active checks below keep it off the screen.
+                preview.update_complete(words, window.core, end, timed);
+            }
         } else {
-            let draft = preview.take().filter(|(core, _)| *core == window.core).map(|(_, words)| words);
-            let revision = match words {
-                Some(words) if words.len() > tail.words.len() => Some(words),
-                words => draft.or(words),
-            };
-            if let Some(words) = revision {
+            if let Some(words) = preview.commit_revision(words, window.core, &tail) {
                 let stable = tail.commit(words, end);
                 emit_caption(app, &stable, stable.last().map_or(end, |word| word.at + RATE / 4)
                     .min(tail.words.first().map_or(end, |word| word.at)));
@@ -317,8 +334,9 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
             }
             last_end = end;
         }
-        let draft_words = preview.as_ref().map_or(tail.words.as_slice(), |(_, words)| words);
-        if state.is_active() && state.caption_epoch.load(Ordering::Relaxed) == epoch {
+        let draft_words = preview.displayed(&tail);
+        if state.is_active() && state.caption_epoch.load(Ordering::Relaxed) == epoch
+            && (!window.draft || mailbox.draft_is_current(generation)) {
             let text = caption_text(draft_words);
             let _ = app.emit("transcript-draft", &text);
             let _ = app.emit("live-caption-tail", serde_json::json!({
