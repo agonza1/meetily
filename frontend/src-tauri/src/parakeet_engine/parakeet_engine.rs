@@ -622,6 +622,15 @@ impl ParakeetEngine {
         Err(anyhow!("Parakeet MLX is not loaded"))
     }
 
+    pub(crate) async fn transcribe_shifted_live_window(&self, samples: Vec<f32>) -> Result<TimestampedResult> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(LoadedModel::Mlx(decoder)) = self.current_model.write().await.as_mut() {
+            return decoder.decode_shifted(samples).await;
+        }
+        let _ = samples;
+        Err(anyhow!("Parakeet MLX is not loaded"))
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub(crate) async fn transcribe_saved_recording(
         &self,

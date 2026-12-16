@@ -18,6 +18,8 @@ const DRAFT_WINDOW: usize = 6 * RATE;
 const DRAFT_REVISABLE: usize = RATE * 32 / 10;
 const DRAFT_JITTER: usize = RATE * 16 / 100;
 const DRAFT_CLEAR_GAP: usize = 3 * DRAFT_JITTER;
+const DRAFT_SHIFT: usize = RATE * 4 / 5;
+const DRAFT_STALL: usize = RATE * 9 / 5;
 // The original draft was below the 24s forced-cut threshold, plus left context.
 const MAX_COMMIT_RECOVERY: usize = 27 * RATE;
 
@@ -39,6 +41,11 @@ impl Window {
         self.samples.drain(..skip);
         self.origin += skip;
         true
+    }
+
+    pub fn shifted_draft_pcm(&self) -> Option<(usize, Vec<f32>)> {
+        (self.draft && self.samples.len() == DRAFT_WINDOW)
+            .then(|| (self.origin + DRAFT_SHIFT, self.samples[DRAFT_SHIFT..].to_vec()))
     }
 }
 
@@ -243,11 +250,58 @@ impl Draft {
         }
     }
 
+    pub fn can_retry_shifted(&self, core: usize, end: usize) -> bool {
+        self.core == Some(core)
+            && end > self.end && end - self.end <= 3 * RATE
+            && matches!(self.words.as_slice(), [.., previous, last] if
+                previous.at >= core && previous.at < last.at
+                    && self.end.saturating_sub(last.at) <= DRAFT_STALL
+                    && word_key(&previous.text) != word_key(&last.text))
+    }
+
+    pub fn needs_shifted_retry(&self, words: &[Word], end: usize) -> bool {
+        let Some(old_end) = self.words.last().map(|word| word.at) else { return false; };
+        let Some(new_end) = words.last().map(|word| word.at) else { return false; };
+        new_end.saturating_add(DRAFT_JITTER) < old_end
+            || (new_end <= old_end.saturating_add(DRAFT_JITTER) && end.saturating_sub(new_end) >= DRAFT_STALL)
+    }
+
+    pub fn extend_from_shifted(&mut self, words: Vec<Word>, origin: usize, end: usize) -> bool {
+        let Some(i) = self.words.len().checked_sub(2) else { return false; };
+        let old_last = &self.words[i + 1];
+        // Require agreement on the final two visible words, not just on an earlier
+        // overlap. The retry can append, but can never rewrite any visible text.
+        let mut anchors = draft_anchors(&self.words, &words, i, origin, self.end);
+        let (Some((a, j)), Some((b, k))) = (anchors.next(), anchors.next()) else { return false; };
+        let Some(first) = words.get(k + 1) else { return false; };
+        if a != i || b != i + 1 || k != j + 1
+            || self.words[i].at >= old_last.at || words[j].at >= words[k].at
+            || word_key(&self.words[i].text) == word_key(&old_last.text)
+            || first.at <= old_last.at.saturating_add(DRAFT_JITTER)
+            || (first.at <= words[k].at.saturating_add(2 * DRAFT_JITTER)
+                && word_key(&first.text) == word_key(&old_last.text))
+        {
+            return false;
+        }
+        drop(anchors);
+        self.words.extend(words.into_iter().skip(k + 1));
+        self.recovery = None;
+        self.end = end;
+        self.stable = self.stable.max(self.stable_prefix(end));
+        true
+    }
+
     pub fn update_rolling(&mut self, tail: &Tail, words: Option<Vec<Word>>, core: usize, origin: usize, end: usize) {
         self.reset_for_core(core);
-        let Some(words) = words.filter(|words| !words.is_empty()) else { return; };
+        let Some(words) = words else { return; };
+        let Some(new_last) = words.last() else { return; };
+        // A clipped hypothesis may share an anchor but end well before the last
+        // visible word. That is not enough evidence to erase the visible suffix.
+        let covers_visible_end = self.words.last().is_none_or(|last| {
+            new_last.at.saturating_add(DRAFT_JITTER) >= last.at
+        });
         let anchor = draft_anchors(&self.words, &words, self.stable, origin, self.end)
-            .filter(|&(i, j)| words.get(j + 1).is_some_and(|after| after.at >= self.words[i].at))
+            .filter(|&(i, j)| covers_visible_end && words.get(j + 1).is_some_and(|after| after.at >= self.words[i].at))
             .last();
         if !self.words.iter().any(|word| word.at >= core) && origin <= core + DRAFT_JITTER {
             // Cropping silence/context at a new core is not an overlap failure.
@@ -603,6 +657,76 @@ mod tests {
         draft.update_rolling(&tail, Some(vec![at_ms("it", 4220), at_ms("actually", 5280), at_ms("there", 6500)]),
             0, 2400 * 16, 8400 * 16);
         assert_eq!(texts(draft.displayed(&tail)), ["it", "yeah", "have", "actually", "there"]);
+    }
+
+    #[test]
+    fn anchored_crop_ending_early_cannot_roll_back_the_visible_tail() {
+        let tail = Tail::default();
+        let mut draft = Draft::default();
+        let core = 22_810 * 16;
+        draft.update_complete(Some(vec![at_ms("shared", 26_800), at_ms("first", 27_360),
+            at_ms("second", 27_760), at_ms("third", 28_320)]), core, 28_800 * 16, true);
+        draft.update_rolling(&tail, Some(vec![at_ms("shared", 26_880), at_ms("different", 27_120)]),
+            core, 25_200 * 16, 31_200 * 16);
+        assert_eq!(texts(draft.displayed(&tail)), ["shared", "first", "second", "third"]);
+        assert_eq!(draft.end, 28_800 * 16);
+
+        // A usable next crop still revises the tail, even if its timestamps drift slightly.
+        draft.update_rolling(&tail, Some(vec![at_ms("second", 27_840), at_ms("revised", 28_240)]),
+            core, 27_600 * 16, 33_600 * 16);
+        assert_eq!(texts(draft.displayed(&tail)), ["shared", "first", "second", "revised"]);
+        assert_eq!(draft.end, 33_600 * 16);
+    }
+
+    #[test]
+    fn shifted_draft_uses_only_the_last_5_2_seconds_and_keeps_the_endpoint() {
+        let samples: Vec<_> = (0..DRAFT_WINDOW).map(|i| i as f32).collect();
+        let mut window = Window { samples, origin: 25_200 * 16, core: 22_810 * 16, epoch: 0, draft: true };
+        let (origin, shifted) = window.shifted_draft_pcm().unwrap();
+        assert_eq!(origin, 26 * RATE);
+        assert_eq!(shifted, window.samples[DRAFT_SHIFT..]);
+        assert_eq!(shifted.len(), 83_200);
+        assert_eq!(origin + shifted.len(), 31_200 * 16);
+        window.draft = false;
+        assert!(window.shifted_draft_pcm().is_none());
+        window.draft = true;
+        window.samples.pop();
+        assert!(window.shifted_draft_pcm().is_none());
+    }
+
+    #[test]
+    fn shifted_recovery_requires_a_recent_stall_then_a_unique_terminal_pair() {
+        let tail = Tail::default();
+        let mut draft = Draft::default();
+        let core = 22_810 * 16;
+        let end = 31_200 * 16;
+        let origin = 26 * RATE;
+        let original = vec![at_ms("Earlier", 27_360), at_ms("review", 28_000), at_ms("today", 28_320)];
+        draft.update_complete(Some(original.clone()), core, 28_800 * 16, true);
+        assert!(draft.can_retry_shifted(core, end));
+        assert!(!draft.can_retry_shifted(core + 1, end));
+        assert!(!draft.can_retry_shifted(core, 33_600 * 16));
+        assert!(draft.needs_shifted_retry(&[at_ms("earlier", 27_120)], end));
+        assert!(draft.needs_shifted_retry(&[at_ms("today", 28_400)], end));
+        assert!(!draft.needs_shifted_retry(&[], end));
+        assert!(!draft.needs_shifted_retry(&[at_ms("new", 30_560)], end));
+
+        for hypothesis in [
+            vec![at_ms("review", 28_080), at_ms("Today,", 28_480)],
+            vec![at_ms("review", 28_080), at_ms("today", 28_240), at_ms("today", 28_480), at_ms("next", 28_880)],
+            vec![at_ms("review", 28_080), at_ms("today", 28_480), at_ms("today", 28_640), at_ms("next", 28_880)],
+            vec![at_ms("review", 28_080), at_ms("different", 28_480), at_ms("next", 28_880)],
+        ] {
+            assert!(!draft.extend_from_shifted(hypothesis, origin, end));
+            assert_eq!(texts(draft.displayed(&tail)), ["Earlier", "review", "today"]);
+            assert_eq!(draft.end, 28_800 * 16);
+        }
+        assert!(draft.extend_from_shifted(vec![at_ms("review", 28_080), at_ms("Today,", 28_480),
+            at_ms("next", 28_880), at_ms("topic", 30_560)], origin, end));
+        let shown = draft.displayed(&tail);
+        assert_eq!(texts(shown), ["Earlier", "review", "today", "next", "topic"]);
+        assert!(original.iter().zip(shown).all(|(a, b)| a.at == b.at && a.together == b.together));
+        assert_eq!(texts(&draft.commit_revision(None, core, &tail).unwrap()), ["Earlier", "review", "today"]);
     }
 
     #[test]

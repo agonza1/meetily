@@ -247,6 +247,7 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
     let mut stats = WorkerLogStats::default();
     let mut summary = Instant::now();
     let mut resources = sysinfo::System::new();
+    let (mut shifted_attempts, mut shifted_extensions, mut shifted_elapsed) = (0, 0, Duration::ZERO);
     while let Some((mut window, generation)) = mailbox.next().await {
         if mailbox.rejected() > 0 && rejected == 0 {
             rejected = mailbox.rejected();
@@ -272,6 +273,11 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
         let trimmed = window.trim_draft();
         let started = Instant::now();
         let end = window.origin + window.samples.len();
+        let shifted = if trimmed && preview.can_retry_shifted(window.core, end) {
+            window.shifted_draft_pcm()
+        } else {
+            None
+        };
         let commit_recovery = preview.commit_recovery_len(&window).map(|len| window.samples[..len].to_vec());
         let fallback = if !trimmed && window.core > window.origin {
             Some(window.samples[window.core - window.origin..].to_vec())
@@ -324,7 +330,25 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
                     preview.note_crop(window.core, original_origin, end);
                 }
                 if !draft_is_current() { continue; }
-                preview.update_rolling(&tail, words, window.core, window.origin, end);
+                if let Some((origin, pcm)) = shifted.filter(|_| {
+                    words.as_ref().is_some_and(|words| preview.needs_shifted_retry(words, end))
+                }) {
+                    if !draft_is_current() { continue; }
+                    shifted_attempts += 1;
+                    let retry_started = Instant::now();
+                    let reply = engine.transcribe_shifted_live_window(pcm).await;
+                    let elapsed = retry_started.elapsed();
+                    shifted_elapsed += elapsed;
+                    stats.total_processing_duration += elapsed;
+                    if !draft_is_current() { continue; }
+                    if let Ok(result) = reply {
+                        if let Some(words) = live_caption::timed_words(&result, origin, end - origin) {
+                            shifted_extensions += u64::from(preview.extend_from_shifted(words, origin, end));
+                        }
+                    }
+                } else {
+                    preview.update_rolling(&tail, words, window.core, window.origin, end);
+                }
             } else {
                 if !same_epoch() { continue; }
                 // A racing commit may still use its complete draft on failure.
@@ -385,6 +409,8 @@ async fn live_captions<R: Runtime>(app: &AppHandle<R>, engine: TranscriptionEngi
     let _ = app.emit("live-caption-tail", serde_json::json!({"text": "", "continues": false, "epoch": epoch, "start": 0,
         "nextSequence": SEQUENCE_COUNTER.load(Ordering::Relaxed)}));
     info!("Live captions drained; committed_windows_rejected={}", mailbox.rejected());
+    info!("Live caption shifted recovery attempts={} extensions={} decoder_ms={}",
+        shifted_attempts, shifted_extensions, shifted_elapsed.as_millis());
     emit_worker_log_snapshot(stats, true);
 }
 
