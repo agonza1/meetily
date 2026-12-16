@@ -240,9 +240,7 @@ impl Draft {
     pub fn update_complete(&mut self, words: Option<Vec<Word>>, core: usize, end: usize, timed: bool) {
         self.reset_for_core(core);
         if let Some(words) = words {
-            if !words.is_empty() {
-                self.complete = Some(words.clone());
-            }
+            self.complete = Some(words.clone());
             self.words = words;
             self.end = end;
             self.recovery = None;
@@ -853,6 +851,21 @@ mod tests {
         assert_eq!(texts(&draft.commit_revision(Some(full_commit), core, &tail).unwrap()), ["authoritative", "commit"]);
         assert!(draft.displayed(&tail).is_empty());
         assert!(draft.commit_revision(None, core, &tail).is_none());
+    }
+
+    #[test]
+    fn empty_complete_draft_replaces_the_previous_fallback() {
+        let mut tail = Tail::default();
+        let mut draft = Draft::default();
+        let core = 0;
+        draft.update_complete(Some(vec![at_ms("old", 600)]), core, 1_200 * 16, true);
+        assert_eq!(texts(draft.displayed(&tail)), ["old"]);
+        draft.update_complete(Some(Vec::new()), core, 3_600 * 16, true);
+        assert!(draft.displayed(&tail).is_empty());
+
+        let revision = draft.commit_revision(Some(Vec::new()), core, &tail).unwrap();
+        assert!(tail.commit(revision, 4 * RATE).is_empty());
+        assert!(tail.words.is_empty());
     }
 
     #[test]
