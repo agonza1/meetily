@@ -127,13 +127,13 @@ export function RecordingPostProcessingProvider({ children }: { children: React.
                 // On foreground return there may be several receipts, or a newer recording.
                 // Only the newest receipt may navigate automatically, and only when idle.
                 const state = recordingId === results[results.length - 1]?.recordingId
-                  ? await invoke<{ is_recording: boolean }>('get_recording_state').catch(() => null)
+                  ? await invoke<{ is_recording: boolean; native_call_completed_id?: string }>('get_recording_state').catch(() => null)
                   : null;
                 if (disposed || document.hidden) return;
 
                 const url = `/meeting-details?id=${encodeURIComponent(meetingId)}`;
                 const recordingUrl = `${url}&source=recording`;
-                const autoOpen = state?.is_recording === false && !busy.current;
+                const autoOpen = state?.is_recording === false && state.native_call_completed_id === recordingId && !busy.current;
                 let openedFromRecording = false;
                 const openMeeting = () => {
                   router.push(openedFromRecording ? url : recordingUrl);

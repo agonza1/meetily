@@ -22,6 +22,8 @@ let nativeStartup: Promise<void> | undefined;
 let delivered: CompanionSnapshot | undefined;
 const stale = 'Previous recording failed';
 let activeRecording: string | undefined;
+let saving = false;
+let offerActivity = { rows: activity, occupied: false, claim: null as [string, number] | null };
 let nativeOffer: { recordingId: string; seconds: number } | null = null;
 const listeners = new Map<string, (event: { payload: unknown }) => void>();
 const calls: { cmd: string; args: unknown }[] = [];
@@ -34,6 +36,7 @@ mock.module('@tauri-apps/api/window', () => ({ Window: { getByLabel: async () =>
 mock.module('@tauri-apps/api/core', () => ({
   isTauri: () => true,
   invoke: async (cmd: string, args: unknown) => {
+    if (cmd === 'native_call_offer_activity') return offerActivity;
     if (cmd === 'native_call_activity') {
       return finalSnapshot ?? activity;
     }
@@ -58,16 +61,16 @@ mock.module('@tauri-apps/api/event', () => ({
 mock.module('../../src/contexts/RecordingStateContext', () => ({
   useRecordingState: () => activeRecording
     ? { status: RecordingStatus.RECORDING, isRecording: true, isPaused: true }
-    : { status: RecordingStatus.ERROR, statusMessage: stale },
+    : saving ? { status: RecordingStatus.SAVING, isSaving: true } : { status: RecordingStatus.ERROR, statusMessage: stale },
 }));
 mock.module('../../src/contexts/ConfigContext', () => ({ useConfig: () => ({}) }));
-let finishSnapshot: () => void;
+let finishSnapshot: (rows?: typeof activity) => void;
 mock.module('../../src/hooks/useRecordingStart', () => ({ useRecordingStart: () => ({
   handleRecordingStart: async (family: number | undefined, guard: () => Promise<boolean>, permit?: string) => {
     starts++;
     automaticFamily = family;
     automaticPermit = permit;
-    finalSnapshot = new Promise(resolve => { finishSnapshot = () => resolve(activity); });
+    finalSnapshot = new Promise(resolve => { finishSnapshot = (rows = activity) => resolve(rows); });
     decision = guard();
     if (await decision) await nativeStartup;
   },
@@ -245,11 +248,12 @@ test('the recording panel acknowledges a rendered offer while another app is foc
     await act(async () => { renderer = create(<RecordingCompanionPage />); });
     const snapshot: CompanionSnapshot = {
       phase: 'idle', elapsedSeconds: 0, microphone: 'Default', systemAudio: 'Default',
-      native: { enabled: true, autoStart: true }, nativeFamily: 11,
+      native: { enabled: true, autoStart: true, autoStop: true }, nativeFamily: 11,
       nativeStatus: 'Recording starts in 8s.', busy: false,
     };
     await act(async () => listeners.get(COMPANION_SNAPSHOT)?.({ payload: snapshot }));
     expect(JSON.stringify(renderer!.toJSON())).toContain('Recording starts in 8s.');
+    expect(JSON.stringify(renderer!.toJSON())).not.toContain('15 seconds');
     expect(calls.filter(call => call.cmd === COMPANION_VISIBLE_CALL)).toEqual([
       { cmd: COMPANION_VISIBLE_CALL, args: 11 },
     ]);
@@ -258,6 +262,70 @@ test('the recording panel acknowledges a rendered offer while another app is foc
   } finally {
     if (renderer) await act(async () => renderer!.unmount());
     for (const key of ['window', 'document'] as const) {
+      if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
+});
+
+test('a separate call waits for finalization and then a fresh visible countdown', async () => {
+  const globals = Object.getOwnPropertyDescriptors(globalThis);
+  platform = 'macos';
+  panelShown = true;
+  saving = true;
+  const next = { family: 12, input: 1, output: 1 };
+  offerActivity = { rows: [...activity, next, { family: 0, input: 0, output: 1 }], occupied: true, claim: ['recording-a', 11] };
+  finalSnapshot = decision = delivered = undefined;
+  calls.length = starts = 0;
+  for (const [key, value] of Object.entries({
+    window: new EventTarget(),
+    document: Object.assign(new EventTarget(), { hidden: true, hasFocus: () => false }),
+    localStorage: { getItem: () => '{"enabled":true,"autoStart":true}' },
+  })) Object.defineProperty(globalThis, key, { configurable: true, value });
+  let now = 0;
+  let poll: (() => Promise<void>) | undefined;
+  const clock = spyOn(performance, 'now').mockImplementation(() => now);
+  const timeout = globalThis.setTimeout;
+  const schedule = spyOn(globalThis, 'setTimeout').mockImplementation(((fn: () => Promise<void>, delay: number) => {
+    if (delay !== 1000) return timeout(fn, delay);
+    poll = fn;
+    return 0;
+  }) as typeof setTimeout);
+  let renderer: ReactTestRenderer | undefined;
+  const tick = async (n: number) => { for (let i = 0; i < n; i++) { now += 1000; await act(async () => poll?.()); } };
+  try {
+    await act(async () => { renderer = create(<RecordingCompanion />); });
+    expect(calls).toContainEqual({ cmd: 'set_native_call_end_enabled', args: { detect: true, autoStart: true, enabled: true } });
+    await tick(12);
+    expect(delivered!).toMatchObject({ phase: 'saving', nativeFamily: null });
+    expect(starts).toBe(0);
+    saving = false;
+    await act(async () => renderer!.update(<RecordingCompanion />));
+    await tick(2); // Native still finalizing, even though the UI is idle.
+    expect(delivered!).toMatchObject({ nativeFamily: null });
+    offerActivity.occupied = false;
+    await tick(1);
+    expect(delivered!).toMatchObject({ nativeFamily: 12, nativeStatus: 'Waiting for the recording panel…' });
+    await tick(10);
+    expect(starts).toBe(0);
+    await act(async () => listeners.get(COMPANION_VISIBLE_CALL)?.({ payload: 12 }));
+    await tick(8);
+    expect(starts).toBe(0);
+    await tick(1);
+    expect(starts).toBe(1);
+    expect(automaticFamily).toBe(12);
+    await act(async () => { finishSnapshot([next]); expect(await decision).toBe(true); });
+    await tick(12);
+    expect(starts).toBe(1);
+    expect(delivered!).toMatchObject({ nativeFamily: null });
+  } finally {
+    if (renderer) await act(async () => renderer!.unmount());
+    saving = panelShown = false;
+    platform = 'linux';
+    finalSnapshot = undefined;
+    offerActivity = { rows: activity, occupied: false, claim: null };
+    schedule.mockRestore(); clock.mockRestore();
+    for (const key of ['window', 'document', 'localStorage'] as const) {
       if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
       else Reflect.deleteProperty(globalThis, key);
     }
@@ -277,7 +345,7 @@ test('the recording panel shows individual capture levels and clears them when p
     await act(async () => { renderer = create(<RecordingCompanionPage />); });
     const snapshot: CompanionSnapshot = {
       phase: 'recording', elapsedSeconds: 1, microphone: 'Default', systemAudio: 'Default',
-      native: { enabled: false, autoStart: false }, nativeFamily: null, nativeStatus: '', busy: false,
+      native: { enabled: false, autoStart: false, autoStop: false }, nativeFamily: null, nativeStatus: '', busy: false,
       microphoneAvailable: true, systemAvailable: true,
     };
     await act(async () => listeners.get(COMPANION_SNAPSHOT)?.({ payload: snapshot }));

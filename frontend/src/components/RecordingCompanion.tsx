@@ -12,7 +12,7 @@ import { RecordingStatus, useRecordingState } from '@/contexts/RecordingStateCon
 import { useRecordingStart } from '@/hooks/useRecordingStart';
 import { cachedDeviceLabel } from '@/lib/audioDevices';
 import { recordingService } from '@/services/recordingService';
-import { nativeKey, parseNative, publishNativeStatus } from '@/lib/nativeCallDetection';
+import { nativeKey, parseNative, publishNativeStatus, syncNativePreferences } from '@/lib/nativeCallDetection';
 import { useNativeCalls } from '@/hooks/useNativeCalls';
 import { usePlatform } from '@/hooks/usePlatform';
 import { respondToNativeCallEnd, useNativeCallEnd } from '@/hooks/useNativeCallEnd';
@@ -47,7 +47,7 @@ function DesktopRecordingControls() {
   useEffect(() => {
     const refresh = () => setNative(parseNative(read(nativeKey)));
     const onStorage = (event: StorageEvent) => { if (event.key === nativeKey) refresh(); };
-    void invoke('set_native_call_end_enabled', { enabled: parseNative(read(nativeKey)).autoStart }).catch(console.error);
+    void syncNativePreferences(parseNative(read(nativeKey))).catch(console.error);
     window.addEventListener(nativeKey, refresh);
     window.addEventListener('storage', onStorage);
     return () => {

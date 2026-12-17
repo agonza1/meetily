@@ -45,7 +45,9 @@ export function NativeCallSettings({ prefs, status, update, openPanel, showAutoS
       <Switch checked={prefs.enabled} onCheckedChange={v => update('enabled', v)} /></label>
     <label className="flex items-center justify-between gap-2">Start after visible countdown
       <Switch disabled={!prefs.enabled} checked={prefs.autoStart} onCheckedChange={v => update('autoStart', v)} /></label>
-    {showAutoStopHelp && prefs.autoStart && <p>For automatically started recordings, 15 seconds without either audio stream triggers a 5-second countdown to stop and save. Choose Keep recording to continue.</p>}
+    <label className="flex items-center justify-between gap-2">Stop and save when a call ends
+      <Switch disabled={!prefs.enabled} checked={prefs.autoStop} onCheckedChange={v => update('autoStop', v)} /></label>
+    {showAutoStopHelp && prefs.autoStop && <p>Works for manual and automatic recordings linked to a detected call. After 15 seconds with neither call stream active, a 5-second countdown starts. Choose Keep recording to continue.</p>}
     <p role="status">{status}</p>
   </section>;
 }

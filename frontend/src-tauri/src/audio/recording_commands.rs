@@ -62,7 +62,7 @@ static START_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 /// too, otherwise a fallback queued before Stop retries against a taken manager
 /// and surfaces a spurious "Microphone fallback failed" toast.
 static IS_RECORDING_STOPPING: AtomicBool = AtomicBool::new(false);
-static NATIVE_CALL_STOP_COMPLETED: AtomicBool = AtomicBool::new(false);
+static NATIVE_CALL_STOP_COMPLETED: Mutex<Option<uuid::Uuid>> = Mutex::new(None);
 
 /// Recording is live and not being torn down — the only state in which the
 /// mic-disconnect fallback should run or report.
@@ -135,7 +135,7 @@ pub(super) fn test_stop_guard() -> StoppingGuard<'static> {
 /// the mic-recovery budget already exhausted).
 fn finalize_recording_start() {
     info!("🔍 Setting IS_RECORDING to true and resetting SPEECH_DETECTED_EMITTED");
-    NATIVE_CALL_STOP_COMPLETED.store(false, Ordering::SeqCst);
+    *NATIVE_CALL_STOP_COMPLETED.lock().unwrap() = None;
     IS_RECORDING.store(true, Ordering::SeqCst);
     MIC_FALLBACK_FAILED_ATTEMPTS.store(0, Ordering::SeqCst); // fresh mic-recovery budget per session
     reset_speech_detected_flag(); // reset speech-detected emit latch for the new session
@@ -450,6 +450,7 @@ pub(crate) async fn start_with_default_devices<R: Runtime>(
     app: AppHandle<R>,
     title: crate::calendar::StartTitle,
 ) -> Result<(), String> {
+    let end_generation = CALL_END.lock().unwrap().generation;
     info!(
         "Starting recording with default devices; meeting_name_configured={}",
         title.configured()
@@ -658,6 +659,8 @@ pub(crate) async fn start_with_default_devices<R: Runtime>(
         "recovery_id": recovery_id
     })).map_err(|e| e.to_string())?;
 
+    arm_call_monitor(&app, end_generation, recovery_id, None);
+
     // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
 
@@ -692,10 +695,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     title: crate::calendar::StartTitle,
     automatic_call: Option<(i32, Option<uuid::Uuid>)>,
 ) -> Result<(), String> {
-    let end_generation = {
-        let control = CALL_END.lock().unwrap();
-        control.enabled.then_some(control.generation)
-    };
+    let end_generation = CALL_END.lock().unwrap().generation;
     info!(
         "Starting recording with specific devices; microphone_configured={}, system_audio_configured={}, meeting_name_configured={}",
         mic_device_name.is_some(),
@@ -772,6 +772,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
 
     if let Some((family, permit)) = automatic_call {
         // Model and device preparation can take several seconds after countdown expiry.
+        let started = Instant::now();
         let activity = crate::native_call::native_call_activity().await?;
         #[cfg(target_os = "macos")]
         let offer_visible = app
@@ -781,22 +782,16 @@ pub(crate) async fn start_with_devices<R: Runtime>(
         let offer_visible = app
             .get_webview_window("main")
             .is_some_and(|main| matches!(main.is_visible(), Ok(true)) && matches!(main.is_focused(), Ok(true)));
-        if !offer_visible || !crate::native_call::confirms_duplex(&activity, family) {
+        if started.elapsed() > MAX_GAP || !offer_visible || !crate::native_call::confirms_duplex(&activity, family) {
             info!("Automatic recording cancelled before capture because call activity or consent changed");
             return Err("Call activity or consent changed before capture. Start manually if needed.".into());
         }
         // Agree on a single admission point with the settings command. If it
         // disables automation first, this start cannot consume its permit.
         let control = CALL_END.lock().unwrap();
-        if !control.enabled || Some(control.generation) != end_generation {
+        if !control.auto_start || !permit.is_some_and(crate::native_call::take_native_call_start) {
             return Err("Automatic recording was cancelled.".into());
         }
-        #[cfg(target_os = "macos")]
-        if !permit.is_some_and(crate::native_call::take_native_call_start) {
-            return Err("Automatic recording was cancelled.".into());
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = permit;
     }
 
     // Async-first approach for custom devices - no more blocking operations!
@@ -808,7 +803,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
         let _ = manager
             .get_state()
             .automatic_call_owner
-            .set((family, uuid::Uuid::new_v4()));
+            .set((family, manager.recording_id));
     }
 
     // Always ensure a meeting name is set so incremental saver initializes
@@ -857,7 +852,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     let device_event_receiver = manager.take_device_event_receiver();
     let session = manager.get_state().clone();
     let tail_segments = Some(manager.transcript_buffer());
-    let recovery_id = session.automatic_call_owner.get().map(|(_, id)| *id).unwrap_or(manager.recording_id);
+    let recovery_id = manager.recording_id;
     // Snapshot recovery fields from this session before publishing the manager.
     let recovery = session.automatic_call_owner.get().map(|_| {
         serde_json::json!({
@@ -940,16 +935,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
         ],
         "workers": 3
     })).map_err(|e| e.to_string())?;
-    if let (Some(&(family, id)), Some(end_generation)) = (session.automatic_call_owner.get(), end_generation) {
-        let armed = {
-            let manager = RECORDING_MANAGER.lock().unwrap();
-            manager.as_ref().is_some_and(|m| Arc::ptr_eq(m.get_state(), &session))
-                && CALL_END.lock().unwrap().arm(end_generation, id)
-        };
-        if armed {
-            tauri::async_runtime::spawn(monitor_call_end(app.clone(), family, id));
-        }
-    }
+    arm_call_monitor(&app, end_generation, recovery_id, automatic_call.map(|(family, _)| family));
 
     // Update tray menu to reflect recording state
     crate::tray::update_tray_menu(&app);
@@ -981,19 +967,51 @@ async fn save_stopped_recording<R: Runtime>(
     (folder, name, audio)
 }
 
+fn arm_call_monitor<R: Runtime>(app: &AppHandle<R>, generation: u64, id: uuid::Uuid, family: Option<i32>) {
+    let armed = {
+        let manager = RECORDING_MANAGER.lock().unwrap();
+        manager.as_ref().is_some_and(|m| m.recording_id == id)
+            && CALL_END.lock().unwrap().arm(generation, id, family, Instant::now())
+    };
+    if armed {
+        tauri::async_runtime::spawn(monitor_call_end(app.clone(), id));
+    }
+}
+
 #[tauri::command]
-pub(crate) async fn set_native_call_end_enabled<R: Runtime>(app: AppHandle<R>, enabled: bool) {
+pub(crate) async fn set_native_call_end_enabled<R: Runtime>(app: AppHandle<R>, enabled: bool, detect: Option<bool>, auto_start: Option<bool>) {
     {
         let _manager = RECORDING_MANAGER.lock().unwrap();
         let mut control = CALL_END.lock().unwrap();
-        control.set_enabled(enabled);
-        if !enabled {
+        control.set_preferences(detect.unwrap_or(enabled), auto_start.unwrap_or(enabled), enabled);
+        if !control.auto_start {
             crate::native_call::clear_native_call_start();
         }
     }
     if !enabled {
         let _ = app.emit("native-call-end-changed", ());
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CallOfferActivity {
+    rows: Vec<crate::native_call::Activity>,
+    occupied: bool,
+    claim: Option<(uuid::Uuid, i32)>,
+}
+
+#[tauri::command]
+pub(crate) async fn native_call_offer_activity(seen_recording_id: Option<uuid::Uuid>) -> Result<CallOfferActivity, String> {
+    let started = Instant::now();
+    let rows = crate::native_call::native_call_activity().await?;
+    if started.elapsed() > MAX_GAP {
+        return Err("Audio process activity is no longer current.".into());
+    }
+    let _manager = RECORDING_MANAGER.lock().unwrap();
+    let occupied = IS_RECORDING.load(Ordering::SeqCst) || IS_RECORDING_STOPPING.load(Ordering::SeqCst);
+    let claim = CALL_END.lock().unwrap().claim_for_poll(seen_recording_id);
+    Ok(CallOfferActivity { rows, occupied, claim })
 }
 
 #[tauri::command]
@@ -1017,12 +1035,17 @@ pub(crate) async fn keep_native_call_recording<R: Runtime>(app: AppHandle<R>, re
     }
 }
 
-async fn monitor_call_end<R: Runtime>(app: AppHandle<R>, family: i32, id: uuid::Uuid) {
+async fn monitor_call_end<R: Runtime>(app: AppHandle<R>, id: uuid::Uuid) {
     loop {
-        if CALL_END.lock().unwrap().current(id).is_none() {
-            return;
-        }
         let started = Instant::now();
+        {
+            let mut control = CALL_END.lock().unwrap();
+            let Some(monitor) = control.current(id) else { return };
+            if monitor.association_expired(started) {
+                control.monitor = None;
+                return;
+            }
+        }
         let probe = crate::native_call::native_call_activity();
         tokio::pin!(probe);
         let snapshot = match tokio::time::timeout(MAX_GAP, &mut probe).await {
@@ -1031,8 +1054,7 @@ async fn monitor_call_end<R: Runtime>(app: AppHandle<R>, family: i32, id: uuid::
                 let changed = {
                     let mut control = CALL_END.lock().unwrap();
                     let Some(monitor) = control.current(id) else { return };
-                    monitor.evidence = Default::default();
-                    monitor.seconds.take().is_some()
+                    monitor.reset_sample()
                 };
                 if changed { let _ = app.emit("native-call-end-changed", ()); }
                 // Do not accumulate blocking probes if a platform call stalls.
@@ -1043,10 +1065,24 @@ async fn monitor_call_end<R: Runtime>(app: AppHandle<R>, family: i32, id: uuid::
         let (previous, seconds) = {
             let mut control = CALL_END.lock().unwrap();
             let Some(monitor) = control.current(id) else { return };
-            let previous = monitor.seconds;
-            monitor.seconds = monitor.evidence.sample(started, Instant::now(),
-                snapshot.as_deref().is_ok_and(|rows| confirms_inactive(rows, family)));
-            (previous, monitor.seconds)
+            let checked = Instant::now();
+            if let Some(family) = monitor.family {
+                let previous = monitor.seconds;
+                monitor.seconds = monitor.evidence.sample(started, checked,
+                    snapshot.as_deref().is_ok_and(|rows| confirms_inactive(rows, family)));
+                (previous, monitor.seconds)
+            } else {
+                let candidate = snapshot.as_deref().ok().and_then(crate::native_call::manual_candidate);
+                if let Some(family) = monitor.associate(started, checked, candidate) {
+                    let auto_stop = monitor.auto_stop;
+                    control.pending_claim = Some((id, family));
+                    if !auto_stop {
+                        control.monitor = None;
+                        return;
+                    }
+                }
+                (None, None)
+            }
         };
 
         if seconds == Some(0) {
@@ -1110,7 +1146,7 @@ async fn stop_recording_for_session<R: Runtime>(
             |m| {
                 expected_session.map_or(true, |s| Arc::ptr_eq(m.get_state(), s))
                     && automatic_end.map_or(true, |(id, probe)| {
-                        m.get_state().automatic_call_owner.get().is_some_and(|(_, owner)| *owner == id)
+                        m.recording_id == id
                             && CALL_END.lock().unwrap().stop_allowed(id, probe, Instant::now())
                     })
             },
@@ -1168,7 +1204,7 @@ async fn stop_recording_for_session<R: Runtime>(
             #[cfg(not(target_os = "linux"))]
             {
                 if let Some((id, _)) = automatic_end {
-                    NATIVE_CALL_STOP_COMPLETED.store(true, Ordering::SeqCst);
+                    *NATIVE_CALL_STOP_COMPLETED.lock().unwrap() = Some(id);
                     IS_RECORDING.store(false, Ordering::SeqCst);
                     crate::native_call::publish_completion(&app, id, None);
                 }
@@ -1280,9 +1316,7 @@ async fn stop_recording_for_session<R: Runtime>(
         .map(|manager| manager.get_transcript_segments()).unwrap_or_default();
     let live_segment_count = drained_segments.len() as u64;
     let title_from_google = manager_for_cleanup.as_ref().is_some_and(|manager| manager.title_from_google());
-    let recovery_id = manager_for_cleanup.as_ref().map(|manager| {
-        manager.get_state().automatic_call_owner.get().map(|(_, id)| *id).unwrap_or(manager.recording_id)
-    });
+    let recovery_id = manager_for_cleanup.as_ref().map(|manager| manager.recording_id);
     let mut drained_segments = Some(drained_segments);
     let use_mlx = manager_for_cleanup.as_ref().is_some_and(|manager| manager.buffered_mlx);
     let refines = manager_for_cleanup.as_ref().is_some_and(|manager| manager.get_state().refines_captions.load(Ordering::Relaxed));
@@ -1539,7 +1573,7 @@ async fn stop_recording_for_session<R: Runtime>(
 
     // Set recording flag to false
     info!("🔍 Setting IS_RECORDING to false");
-    NATIVE_CALL_STOP_COMPLETED.store(automatic_end.is_some(), Ordering::SeqCst);
+    *NATIVE_CALL_STOP_COMPLETED.lock().unwrap() = automatic_end.map(|(id, _)| id);
     IS_RECORDING.store(false, Ordering::SeqCst);
     if let Some((id, _)) = automatic_end {
         crate::native_call::publish_completion(&app, id, saved_automatically);
@@ -1732,8 +1766,8 @@ pub fn get_recording_audio_levels() -> [f32; 2] {
 /// Get detailed recording state
 #[tauri::command]
 pub async fn get_recording_state() -> serde_json::Value {
-    let is_recording = IS_RECORDING.load(Ordering::SeqCst);
     let manager_guard = RECORDING_MANAGER.lock().unwrap();
+    let is_recording = IS_RECORDING.load(Ordering::SeqCst);
 
     if let Some(manager) = manager_guard.as_ref() {
         serde_json::json!({
@@ -1753,9 +1787,11 @@ pub async fn get_recording_state() -> serde_json::Value {
             "current_pause_duration": manager.get_current_pause_duration()
         })
     } else {
+        let completed = if is_recording { None } else { *NATIVE_CALL_STOP_COMPLETED.lock().unwrap() };
         serde_json::json!({
             "is_recording": is_recording,
-            "native_call_stop_completed": !is_recording && NATIVE_CALL_STOP_COMPLETED.load(Ordering::SeqCst),
+            "native_call_stop_completed": completed.is_some(),
+            "native_call_completed_id": completed,
             "is_paused": false,
             "is_active": false,
             "recording_duration": null,
@@ -2765,6 +2801,32 @@ mod stop_admission_tests {
         assert!(!stopping.load(Ordering::SeqCst));
         assert!(matches!(take_for_stop(&mut manager, &stopping, false, |_| true).unwrap(), Err(StopOutcome::NotActive)));
         assert_eq!(manager, Some(42));
+    }
+
+    #[test]
+    fn manual_stop_wins_while_native_expiry_is_waiting_for_admission() {
+        let mut end = EndControl::new();
+        end.set_preferences(true, false, true);
+        let start = Instant::now();
+        assert!(end.arm(0, 1, Some(10), start));
+        let monitor = end.current(1).unwrap();
+        for second in 0..=20 {
+            let at = start + Duration::from_secs(second);
+            monitor.seconds = monitor.evidence.sample(at, at, true);
+        }
+        let expiry = start + Duration::from_secs(20);
+        assert!(end.stop_allowed(1, Some(expiry), expiry));
+
+        let stopping = AtomicBool::new(false);
+        let mut manager = Some(1);
+        let (_, manual_guard) = take_for_stop(&mut manager, &stopping, true, |_| true).unwrap().unwrap();
+        end.monitor = None;
+        let mut admit_expiry = |id: &u32| *id == 1 && end.stop_allowed(1, Some(expiry), expiry);
+        assert!(matches!(take_for_stop(&mut manager, &stopping, true, &mut admit_expiry).unwrap(), Err(StopOutcome::AlreadyStopping)));
+        drop(manual_guard);
+        manager = Some(2);
+        assert!(matches!(take_for_stop(&mut manager, &stopping, true, admit_expiry).unwrap(), Err(StopOutcome::NotActive)));
+        assert_eq!(manager, Some(2));
     }
 
     #[test]
