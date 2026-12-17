@@ -8,10 +8,12 @@ afterAll(() => {
 });
 let backendActive = false;
 const handlers = new Map<string, (event: { payload: any }) => void>();
-mock.module('@tauri-apps/api/core', () => ({ invoke: async () => ({
+const snapshot = () => ({
   is_recording: backendActive, is_paused: false, is_active: backendActive,
   recording_duration: null, active_duration: null,
-}) }));
+});
+let pendingSnapshot: Promise<ReturnType<typeof snapshot> & { native_call_stop_completed?: boolean }> | undefined;
+mock.module('@tauri-apps/api/core', () => ({ invoke: async () => pendingSnapshot ?? snapshot() }));
 mock.module('@tauri-apps/api/event', () => ({ listen: async (name: string, handler: any) => {
   handlers.set(name, handler);
   return () => { handlers.delete(name); };
@@ -45,3 +47,25 @@ test(`admitted shutdown preserves later processing, recovered=${recovered}`, asy
   expect(handlers.has('recording-shutdown-progress')).toBe(false);
 });
 }
+
+test('a native completion query cannot reset the newly started recording', async () => {
+  backendActive = false;
+  let state: ReturnType<typeof useRecordingState>;
+  function Status() { state = useRecordingState(); return null; }
+  let view: ReturnType<typeof create>;
+  let finish!: () => void;
+  try {
+    await act(async () => { view = create(<RecordingStateProvider><Status /></RecordingStateProvider>); });
+    const completed = { ...snapshot(), native_call_stop_completed: true };
+    pendingSnapshot = new Promise(resolve => { finish = () => resolve(completed); });
+    await act(async () => { handlers.get('recording-stopped')!({ payload: { saved_natively: true } }); });
+    backendActive = true;
+    await act(async () => { handlers.get('recording-started')!({ payload: {} }); });
+    await act(async () => finish());
+    expect(state!.isRecording).toBe(true);
+    expect(state!.status).toBe(RecordingStatus.RECORDING);
+  } finally {
+    pendingSnapshot = undefined;
+    await act(async () => { view!.unmount(); });
+  }
+});

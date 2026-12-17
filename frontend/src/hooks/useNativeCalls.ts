@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { Window } from '@tauri-apps/api/window';
-import { NativeSessions, nativeKey, parseNative, type Activity, type NativePrefs } from '@/lib/nativeCallDetection';
+import { MAX_SAMPLE_GAP_MS, NativeSessions, nativeKey, parseNative, type Activity, type NativePrefs, type OfferActivity } from '@/lib/nativeCallDetection';
 import { COMPANION_VISIBLE_CALL, COMPANION_WINDOW } from '@/lib/recordingCompanion';
 
 const mainVisible = () => document.hasFocus() && !document.hidden;
@@ -30,6 +30,8 @@ export function useNativeCalls(
   const presentationEpoch = useRef(0);
   const panelFamily = useRef<number | null>(null);
   const pendingAuto = useRef<PendingStart | null>(null);
+  const seenRecordingId = useRef<string | undefined>(undefined);
+  const backendOccupied = useRef(false);
   const [offer, setOffer] = useState<ReturnType<NativeSessions['sample']>>(null);
   const [error, setError] = useState('');
   const latest = useRef({ occupied, start, offer });
@@ -43,13 +45,14 @@ export function useNativeCalls(
       cancelStart(pendingAuto.current);
       return;
     }
+    if (record && (latest.current.occupied || backendOccupied.current || pendingAuto.current)) return;
     if (!tracker.current.claim(family)) return;
     setOffer(null);
-    if (!record || latest.current.occupied) return;
+    if (!record) return;
     // Bind the start to the same presentation that completed the countdown,
     // not the interval in which model preflight or the HAL read finishes.
     const epoch = presentationEpoch.current;
-    const attempt = automatic && usePanel
+    const attempt = automatic
       ? { family, canceled: false, permit: invoke<string>('prepare_native_call_start') }
       : null;
     if (attempt) pendingAuto.current = attempt;
@@ -58,8 +61,9 @@ export function useNativeCalls(
         epoch === presentationEpoch.current);
     const guard = async () => {
       if (!await stillAuthorized() || attempt?.canceled) return false;
+      const started = performance.now();
       const rows = await invoke<Activity[]>('native_call_activity');
-      if (!await stillAuthorized() || attempt?.canceled) return false;
+      if (!await stillAuthorized() || attempt?.canceled || performance.now() - started > MAX_SAMPLE_GAP_MS) return false;
       const consent = currentConsent();
       const same = rows.filter(row => row.family === family);
       return consent.enabled && (!automatic || consent.autoStart) && same.some(row => row.input) && same.some(row => row.output);
@@ -79,20 +83,21 @@ export function useNativeCalls(
   useEffect(() => {
     setOffer(null);
     setError('');
-    if (!prefs.enabled) { tracker.current = new NativeSessions(); return; }
+    if (!prefs.enabled) { tracker.current.unknown(); return; }
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     let presented: number | undefined;
-    const disarm = () => { presentationEpoch.current++; tracker.current.disarm(); };
+    const disarm = () => {
+      presentationEpoch.current++;
+      tracker.current.disarm();
+      if (pendingAuto.current) cancelStart(pendingAuto.current);
+    };
     panelFamily.current = null;
     let unlisten: (() => void) | undefined;
     if (usePanel) {
       void listen<number | null>(COMPANION_VISIBLE_CALL, ({ payload }) => {
         if (!alive || (payload !== null && payload !== latest.current.offer?.family)) return;
-        if (payload !== panelFamily.current) {
-          disarm();
-          if (pendingAuto.current) cancelStart(pendingAuto.current);
-        }
+        if (payload !== panelFamily.current) disarm();
         panelFamily.current = payload;
       }, { target: 'main' }).then(remove => {
         if (alive) unlisten = remove;
@@ -104,14 +109,21 @@ export function useNativeCalls(
     }
     const poll = async () => {
       try {
-        const rows = await invoke<Activity[]>('native_call_activity');
+        const started = performance.now();
+        const { rows, occupied, claim: owned } = await invoke<OfferActivity>('native_call_offer_activity', { seenRecordingId: seenRecordingId.current });
         if (!alive) return;
+        backendOccupied.current = occupied;
+        if (owned && owned[0] !== seenRecordingId.current) {
+          tracker.current.claimRecording(owned[1], performance.now());
+          seenRecordingId.current = owned[0];
+        }
         const visible = usePanel
           ? (panelFamily.current !== null && await panelVisible() ? panelFamily.current : null)
           : (mainVisible() ? latest.current.offer?.family ?? null : null);
         if (!alive) return;
+        if (performance.now() - started > MAX_SAMPLE_GAP_MS) throw new Error('Audio process activity is no longer current.');
         const consent = currentConsent();
-        const next = tracker.current.sample(rows, performance.now(), consent, latest.current.occupied, visible);
+        const next = tracker.current.sample(rows, performance.now(), consent, occupied || latest.current.occupied, visible);
         setError('');
         setOffer(next);
         if (next && presented !== next.family) {
@@ -123,6 +135,7 @@ export function useNativeCalls(
       } catch (err) {
         if (!alive) return;
         tracker.current.unknown();
+        presented = undefined;
         setOffer(null);
         setError(String(err));
       }

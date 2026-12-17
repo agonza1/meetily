@@ -866,6 +866,7 @@ pub fn run() {
             audio::recording_commands::native_call_end_offer,
             audio::recording_commands::keep_native_call_recording,
             audio::recording_commands::set_native_call_end_enabled,
+            audio::recording_commands::native_call_offer_activity,
             tray::open_recording_companion,
             tray::hide_recording_companion,
             tray::open_recording_companion_settings,

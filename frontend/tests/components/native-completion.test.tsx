@@ -21,6 +21,7 @@ const receipt = { recordingId: 'old-recording', meetingId: meeting.id };
 let receipts: { recordingId: string; meetingId: string | null }[];
 let autoSummary: boolean;
 let active: boolean;
+let completedId = receipt.recordingId;
 let pinned: string | null;
 let loseAck: boolean;
 let search: URLSearchParams;
@@ -48,7 +49,7 @@ const invoke = mock(async (cmd: string, args?: { recordingId: string }) => {
       if (loseAck) { loseAck = false; throw new Error('Synthetic lost acknowledgment'); }
       receipts = receipts.filter(row => row.recordingId !== args?.recordingId);
       return;
-    case 'get_recording_state': return { is_recording: active };
+    case 'get_recording_state': return { is_recording: active, native_call_completed_id: completedId };
     case 'get_recording_meeting_name': return lookupRecordingName();
     case 'get_meeting_folder_path': return '/synthetic/current';
     case 'api_get_meeting': return { transcripts };
@@ -94,12 +95,13 @@ const { RecordingPostProcessingProvider } = await import('../../src/contexts/Rec
 const { TranscriptProvider, useTranscripts } = await import('../../src/contexts/TranscriptContext');
 const { default: MeetingDetails } = await import('../../src/app/meeting-details/page');
 
-for (const scenario of ['on', 'off', 'newer recording'] as const) {
+for (const scenario of ['on', 'off', 'newer recording', 'newer recording already stopped'] as const) {
   test(`native completion follow-up: ${scenario}`, async () => {
     for (const fn of [invoke, push, refetch, success, legacyStop, recover, pinLanguage, detectLanguage]) fn.mockClear();
     receipts = [receipt];
     autoSummary = scenario === 'on';
     active = scenario === 'newer recording';
+    completedId = scenario === 'newer recording already stopped' ? 'newer-recording' : receipt.recordingId;
     pinned = autoSummary ? null : 'en';
     loseAck = autoSummary;
     const win = Object.assign(new EventTarget(), { sessionStorage: { removeItem: mock(() => {}) } });
@@ -125,7 +127,7 @@ for (const scenario of ['on', 'off', 'newer recording'] as const) {
       expect(legacyStop).not.toHaveBeenCalled();
       expect(pinLanguage.mock.calls).toEqual([[meeting.id]]);
       expect(detectLanguage.mock.calls).toEqual(autoSummary ? [[meeting.id, ['Synthetic transcript']]] : []);
-      if (active) {
+      if (active || completedId !== receipt.recordingId) {
         expect(push).not.toHaveBeenCalled();
         viewMeeting();
       }
@@ -139,6 +141,7 @@ for (const scenario of ['on', 'off', 'newer recording'] as const) {
       expect(push).toHaveBeenLastCalledWith('/meeting-details?id=saved-meeting');
     } finally {
       if (renderer) await act(async () => { renderer!.unmount(); });
+      completedId = receipt.recordingId;
       for (const key of ['window', 'document', 'sessionStorage']) {
         if (globals[key]) Object.defineProperty(globalThis, key, globals[key]);
         else Reflect.deleteProperty(globalThis, key);

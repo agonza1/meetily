@@ -63,6 +63,23 @@ pub(crate) fn confirms_inactive(rows: &[Activity], family: i32) -> bool {
         (row.family != family || (row.input == 0 && row.output == 0)))
 }
 
+pub(crate) fn manual_candidate(rows: &[Activity]) -> Option<i32> {
+    // Another input can be a competing call. Playback alone cannot establish one.
+    let mut family = None;
+    for row in rows {
+        if row.family <= 0 && (row.input != 0 || row.output != 0) {
+            return None;
+        }
+        if row.input != 0 {
+            if family.is_some_and(|prior| prior != row.family) {
+                return None;
+            }
+            family = Some(row.family);
+        }
+    }
+    family.filter(|&family| confirms_duplex(rows, family))
+}
+
 #[tauri::command]
 pub(crate) async fn native_call_activity() -> Result<Vec<Activity>, String> {
     tauri::async_runtime::spawn_blocking(read_activity)
@@ -191,5 +208,17 @@ mod tests {
         assert!(!confirms_inactive(&[row(1, 1, 0)], 1));
         assert!(!confirms_inactive(&[row(1, 0, 1)], 1));
         assert!(!confirms_inactive(&[row(0, 1, 0)], 1));
+    }
+
+    #[test]
+    fn manual_association_requires_one_unambiguous_input_family_with_playback() {
+        let row = |family, input, output| Activity { family, input, output };
+        assert_eq!(manual_candidate(&[row(1, 1, 0), row(1, 0, 1), row(2, 0, 1)]), Some(1));
+        assert_eq!(manual_candidate(&[]), None);
+        assert_eq!(manual_candidate(&[row(1, 1, 0), row(2, 0, 1)]), None);
+        assert_eq!(manual_candidate(&[row(1, 1, 1), row(2, 1, 1)]), None);
+        assert_eq!(manual_candidate(&[row(1, 1, 1), row(2, 1, 0)]), None);
+        assert_eq!(manual_candidate(&[row(1, 1, 1), row(0, 0, 1)]), None);
+        assert!(confirms_duplex(&[row(1, 1, 1), row(0, 0, 1)], 1));
     }
 }

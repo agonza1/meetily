@@ -79,6 +79,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
   });
 
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const recordingEpoch = useRef(0);
 
   // NEW: Status setter with logging
   const setStatus = useCallback((status: RecordingStatus, message?: string) => {
@@ -96,8 +97,10 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
    * Called on mount (fixes refresh desync) and periodically while recording
    */
   const syncWithBackend = async () => {
+    const epoch = recordingEpoch.current;
     try {
       const backendState = await recordingService.getRecordingState();
+      if (epoch !== recordingEpoch.current) return;
 
       setState(prev => ({
         ...prev,
@@ -159,6 +162,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
       try {
         // Recording started
         const unlistenStarted = await recordingService.onRecordingStarted(payload => {
+          recordingEpoch.current++;
           console.log('[RecordingStateContext] Recording started event');
           setState(prev => ({
             ...prev,
@@ -177,6 +181,7 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
 
         // Recording starting (startup in progress)
         const unlistenStarting = await recordingService.onRecordingStarting(() => {
+          recordingEpoch.current++;
           console.log('[RecordingStateContext] Recording starting event');
           setState(prev => prev.status === RecordingStatus.RECORDING
             ? prev
@@ -200,9 +205,13 @@ export function RecordingStateProvider({ children }: { children: React.ReactNode
         // Recording stopped
         const unlistenStopped = await recordingService.onRecordingStopped(payload => {
           if (payload?.saved_natively) {
-            void syncWithBackend().then(active => { if (active === false) stopPolling(); });
+            const epoch = recordingEpoch.current;
+            void syncWithBackend().then(active => {
+              if (active === false && epoch === recordingEpoch.current) stopPolling();
+            });
             return;
           }
+          recordingEpoch.current++;
           console.log('[RecordingStateContext] Recording stopped event');
           setState(prev => {
             // Set status to STOPPING if not already in stop flow
