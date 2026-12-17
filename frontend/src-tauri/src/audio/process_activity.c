@@ -1,7 +1,9 @@
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <libproc.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 // Only merge helpers inside the same outer app bundle and parent chain.
@@ -25,12 +27,79 @@ static int is_krisp_bridge(const char *outer_app) {
     return match;
 }
 
-static pid_t family(pid_t pid, const char *own) {
+static int system_executable(const char *path, const char *executable) {
+    if (!strcmp(path, executable)) return 1;
+    // System updates may place the same executable in a mounted cryptex.
+    const char preboot[] = "/System/Volumes/Preboot/Cryptexes/";
+    const char mounted[] = "/System/Cryptexes/";
+    if (strncmp(path, preboot, sizeof(preboot) - 1) &&
+        strncmp(path, mounted, sizeof(mounted) - 1)) return 0;
+    size_t path_len = strlen(path), executable_len = strlen(executable);
+    return path_len > executable_len &&
+        !strcmp(path + path_len - executable_len, executable);
+}
+
+static uint64_t resource_coalition(pid_t pid) {
+    // XNU's PROC_PIDCOALITIONINFO returns the resource and jetsam IDs,
+    // followed by three reserved words. Older systems can decline the query.
+    const int coalition_info_flavor = 20;
+    uint64_t info[5] = {0};
+    return proc_pidinfo(pid, coalition_info_flavor, 0, info, sizeof(info)) == sizeof(info)
+        ? info[0] : 0;
+}
+
+// Safari's GPU service is launched by launchd, outside Safari.app. Only join
+// it to an actual Safari process with the same resource coalition. Other
+// WKWebViews use the same executable in their own coalitions.
+static pid_t safari_owner(pid_t helper) {
+    if (!resource_coalition(getpid())) return 0;
+    uint64_t coalition = resource_coalition(helper);
+    if (!coalition) return -1;
+
+    int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_UID, (int)geteuid()};
+    size_t bytes = 0;
+    if (sysctl(query, 4, NULL, &bytes, NULL, 0) || !bytes) return -1;
+    struct kinfo_proc *processes = malloc(bytes);
+    if (!processes) return -1;
+    if (sysctl(query, 4, processes, &bytes, NULL, 0) || bytes % sizeof(*processes)) {
+        free(processes);
+        return -1;
+    }
+
+    pid_t owner = 0;
+    for (size_t i = 0; i < bytes / sizeof(*processes); i++) {
+        struct extern_proc *process = &processes[i].kp_proc;
+        if (strcmp(process->p_comm, "Safari")) continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        if (proc_pidpath(process->p_pid, path, sizeof(path)) <= 0) {
+            owner = -1;
+            break;
+        }
+        if (!system_executable(path, "/System/Applications/Safari.app/Contents/MacOS/Safari")) continue;
+        uint64_t resource = resource_coalition(process->p_pid);
+        if (!resource || (resource == coalition && owner)) {
+            owner = -1;
+            break;
+        }
+        if (resource == coalition) owner = process->p_pid;
+    }
+    free(processes);
+    return owner;
+}
+
+static pid_t family(pid_t pid, const char *own, int *webkit) {
+    *webkit = 0;
     char app[PROC_PIDPATHINFO_MAXSIZE], parent[PROC_PIDPATHINFO_MAXSIZE];
     if (pid <= 1 || pid == getpid()) return 0;
     int bundled = bundle(pid, app);
     if (bundled < 0) return -1;
-    if (!bundled || !strcmp(app, own) || is_krisp_bridge(app)) return 0;
+    if (!bundled) {
+        *webkit = system_executable(app,
+            "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/"
+            "com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU");
+        return 0;
+    }
+    if (!strcmp(app, own) || is_krisp_bridge(app)) return 0;
     pid_t root = pid;
     for (unsigned depth = 0; pid > 1 && depth < 64; depth++) {
         if (pid == getpid()) return 0;
@@ -65,11 +134,16 @@ int meetily_process_activity(struct activity *rows, unsigned capacity) {
     for (unsigned i = 0; i < size / sizeof(*ids); i++) {
         UInt32 pid, input, output;
         if (!scalar(ids[i], kAudioProcessPropertyPID, &pid)) return -2;
-        int root = family((pid_t)pid, own);
-        if (!root) continue;
+        int webkit;
+        pid_t root = family((pid_t)pid, own, &webkit);
+        if (!root && !webkit) continue;
         if (!scalar(ids[i], kAudioProcessPropertyIsRunningInput, &input) ||
             !scalar(ids[i], kAudioProcessPropertyIsRunningOutput, &output)) return -2;
         if (!(input || output)) continue;
+        if (webkit) {
+            root = safari_owner((pid_t)pid);
+            if (!root) continue;
+        }
         if (count >= capacity) return -2;
         // Unattributed active streams are not evidence of a hang-up.
         rows[count++] = (struct activity){root < 0 ? 0 : root, input, output};
@@ -81,7 +155,6 @@ int meetily_process_activity(struct activity *rows, unsigned capacity) {
 // family only; never print other process identities or executable paths.
 #ifdef MEETILY_ACTIVITY_PROBE
 #include <stdio.h>
-#include <stdlib.h>
 int main(int argc, char **argv) {
     if (argc != 2 || atoi(argv[1]) <= 0) return 2;
     struct activity rows[512];
