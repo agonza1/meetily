@@ -37,10 +37,11 @@ test('countdown requires sustained family and visible offer; cancellation consum
   const { tick, tracker } = setup();
   for (let n = 0; n < 4; n++) expect(tick(both)).toBeNull();
   expect(tick(both)).toEqual({ family: 10, seconds: null });
-  expect(tick(both, false, 10)?.seconds).toBe(8);
-  expect(tick(both, false, 10)?.seconds).toBe(7);
+  expect(tick(both, false, 10)?.seconds).toBe(4);
+  expect(tick(both, false, 10)?.seconds).toBe(3);
   tracker.disarm();
-  expect(tick(both, false, 10)?.seconds).toBe(8);
+  expect(tick(both, false, 10)?.seconds).toBe(4);
+  for (const seconds of [3, 2, 1, 0]) expect(tick(both, false, 10)?.seconds).toBe(seconds);
   expect(tracker.claim(10)).toBe(true);
   expect(tracker.claim(10)).toBe(false);
   for (let n = 0; n < 20; n++) expect(tick(n < 10 ? [mic] : both)).toBeNull();
@@ -56,7 +57,7 @@ test('a recorded family stays claimed across save, one-sided activity, and unkno
   const unknown = { family: 0, input: 0, output: 1 };
   for (let n = 0; n < 12; n++) expect(tick([next, unknown], true, 11)).toBeNull();
   expect(tick([next, unknown], false)).toEqual({ family: 11, seconds: null });
-  expect(tick([next, unknown], false, 11)?.seconds).toBe(8);
+  expect(tick([next, unknown], false, 11)?.seconds).toBe(4);
   expect(tracker.claim(11)).toBe(true);
   for (let n = 0; n < 12; n++) expect(tick(n % 2 ? [speaker] : [unknown])).toBeNull();
   for (let n = 0; n < 20; n++) expect(tick(both, false, 10)).toBeNull();
