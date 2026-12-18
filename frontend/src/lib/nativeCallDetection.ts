@@ -85,7 +85,7 @@ export class NativeSessions {
       if (s.since === Infinity) s.since = now;
       if (offer || s.claimed || occupied || now - s.since < 4000) { s.countdown = null; continue; }
       s.countdown = prefs.autoStart && visibleFamily === id ? s.countdown ?? now : null;
-      offer = { family: id, seconds: s.countdown === null ? null : Math.max(0, Math.ceil((s.countdown + 8000 - now) / 1000)) };
+      offer = { family: id, seconds: s.countdown === null ? null : Math.max(0, Math.ceil((s.countdown + 4000 - now) / 1000)) };
     }
     return offer;
   }
