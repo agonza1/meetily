@@ -80,3 +80,62 @@ test.each([false, true])('Calendar connects only by action, saves multiple calen
     else Reflect.deleteProperty(navigator, 'platform');
   }
 });
+
+test('Calendar restores Keychain access on demand and only offers Google reconnect for a rejected grant', async () => {
+  const oldPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+  Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+  const desktop = spyOn(tauri, 'isTauri').mockReturnValue(true);
+  const connected = {
+    configured: true, connected: true, cleanupPending: false, enabled: true,
+    account: 'primary@example.test', selected: ['primary@example.test', 'shared@example.test'],
+    calendars: [
+      { id: 'primary@example.test', summary: 'Primary calendar', primary: true },
+      { id: 'shared@example.test', summary: 'Shared calendar', primary: false },
+    ],
+  };
+  let current = {
+    ...connected,
+    calendars: [],
+    problem: 'Google Calendar could not be reached. Try again later.',
+    recovery: null as 'keychain' | 'reconnect' | null,
+  };
+  const invoke = spyOn(tauri, 'invoke').mockImplementation(async <T,>(command: string): Promise<T> => {
+    if (command === 'google_calendar_status') return current as T;
+    if (command === 'google_calendar_restore_keychain') return connected as T;
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => { renderer = create(<GoogleCalendarSettings />); });
+    const button = (label: string) => renderer!.root.findAllByType('button')
+      .find(node => node.children.includes(label));
+    const click = async (label: string) => {
+      const target = button(label);
+      expect(target).toBeDefined();
+      await act(async () => { target!.props.onClick(); });
+    };
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(['google_calendar_status']);
+    expect(button('Reconnect Google Calendar')).toBeUndefined();
+    expect(button('Restore Calendar access')).toBeUndefined();
+
+    current = { ...current, problem: 'Allow this build to use the saved connection.', recovery: 'keychain' };
+    await click('Recheck');
+    await click('Restore Calendar access');
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual([
+      'google_calendar_status', 'google_calendar_status', 'google_calendar_restore_keychain',
+    ]);
+    expect(renderer!.root.findAllByType('input').filter(node => node.props.checked)).toHaveLength(2);
+    expect(button('Reconnect Google Calendar')).toBeUndefined();
+
+    current = { ...current, problem: 'Google Calendar access expired.', recovery: 'reconnect' };
+    await click('Recheck');
+    expect(button('Reconnect Google Calendar')).toBeDefined();
+    expect(button('Restore Calendar access')).toBeUndefined();
+  } finally {
+    await act(async () => { renderer?.unmount(); });
+    invoke.mockRestore();
+    desktop.mockRestore();
+    if (oldPlatform) Object.defineProperty(navigator, 'platform', oldPlatform);
+    else Reflect.deleteProperty(navigator, 'platform');
+  }
+});

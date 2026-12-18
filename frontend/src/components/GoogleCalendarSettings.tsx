@@ -14,6 +14,7 @@ type CalendarView = {
   selected: string[];
   calendars: { id: string; summary: string; primary: boolean; accessRole: string }[];
   problem: string | null;
+  recovery: 'keychain' | 'reconnect' | null;
 };
 
 export function GoogleCalendarSettings({
@@ -65,7 +66,9 @@ export function GoogleCalendarSettings({
         Meetily reads events only from the calendars you select and never edits them.
       </p>
       {view?.configured === false && <p className="text-sm">Google Calendar is unavailable in this build.</p>}
-      {view?.connected && <p className="break-all text-sm">Connected{view.account ? ` as ${view.account}` : ''}</p>}
+      {view?.connected && !view.problem && view.configured && (
+        <p className="break-all text-sm">Connected{view.account ? ` as ${view.account}` : ''}</p>
+      )}
       {view?.connected && (
         <>
           <label className="flex items-center gap-3 text-sm">
@@ -90,14 +93,19 @@ export function GoogleCalendarSettings({
               </label>
             ))}
           </fieldset>}
-          {(view.selected.length === 0 || missing.length > 0) && (
-            <p className="text-sm text-muted-foreground">Recordings use their normal title until all selected calendars are available and at least one is selected.</p>
+          {view.selected.length === 0 && (
+            <p className="text-sm text-muted-foreground">Select at least one calendar to use event titles.</p>
           )}
         </>
       )}
       {status && <p role="status" className="text-sm">{status}</p>}
       <div className="flex flex-wrap gap-2">
-        {view?.configured && !view.cleanupPending && (!view.connected || view.problem) && (
+        {view?.configured && view.recovery === 'keychain' && (
+          <Button disabled={busy} onClick={() => void act(async () => {
+            setView(await invoke<CalendarView>('google_calendar_restore_keychain'));
+          })}>Restore Calendar access</Button>
+        )}
+        {view?.configured && !view.cleanupPending && (!view.connected || view.recovery === 'reconnect') && (
           <Button disabled={busy} onClick={() => void act(async () => {
             setView(await invoke<CalendarView>('google_calendar_connect'));
           }, 'connect')}>{view.connected ? 'Reconnect Google Calendar' : 'Connect Google Calendar'}</Button>

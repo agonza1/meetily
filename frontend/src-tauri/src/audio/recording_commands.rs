@@ -543,8 +543,7 @@ pub(crate) async fn start_with_default_devices<R: Runtime>(
     let mut manager = RecordingManager::new();
 
     // Always ensure a meeting name is set so incremental saver initializes
-    let (effective_meeting_name, from_google) = title.resolve(chrono::Utc::now());
-    manager.set_recording_title(effective_meeting_name.clone(), from_google);
+    let (effective_meeting_name, from_google) = manager.set_recording_title(&app, title);
 
     #[cfg(target_os = "linux")]
     {
@@ -807,8 +806,7 @@ pub(crate) async fn start_with_devices<R: Runtime>(
     }
 
     // Always ensure a meeting name is set so incremental saver initializes
-    let (effective_meeting_name, from_google) = title.resolve(chrono::Utc::now());
-    manager.set_recording_title(effective_meeting_name.clone(), from_google);
+    let (effective_meeting_name, from_google) = manager.set_recording_title(&app, title);
 
     #[cfg(target_os = "linux")]
     {
@@ -1315,7 +1313,7 @@ async fn stop_recording_for_session<R: Runtime>(
     let drained_segments = manager_for_cleanup.as_ref()
         .map(|manager| manager.get_transcript_segments()).unwrap_or_default();
     let live_segment_count = drained_segments.len() as u64;
-    let title_from_google = manager_for_cleanup.as_ref().is_some_and(|manager| manager.title_from_google());
+    let title_from_google = manager_for_cleanup.as_mut().is_some_and(|manager| manager.finish_recording_title());
     let recovery_id = manager_for_cleanup.as_ref().map(|manager| manager.recording_id);
     let mut drained_segments = Some(drained_segments);
     let use_mlx = manager_for_cleanup.as_ref().is_some_and(|manager| manager.buffered_mlx);

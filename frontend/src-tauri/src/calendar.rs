@@ -5,7 +5,10 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
@@ -21,6 +24,7 @@ static SESSION: tokio::sync::Mutex<Session> =
     tokio::sync::Mutex::const_new(Session { access: None });
 static SNAPSHOT: Mutex<Option<Snapshot>> = Mutex::new(None);
 static CLIENT: OnceLock<Client> = OnceLock::new();
+static PREFERENCES_REVISION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct StartTitle {
     name: Option<String>,
@@ -35,8 +39,19 @@ impl StartTitle {
     pub(crate) fn configured(&self) -> bool {
         self.name.is_some()
     }
-    pub(crate) fn resolve(self, at: DateTime<Utc>) -> (String, bool) {
-        self.resolve_with(at, recording_title)
+    pub(crate) fn resolve<R: Runtime>(
+        self,
+        app: &AppHandle<R>,
+    ) -> (String, bool, Option<PendingTitle>) {
+        let at = Utc::now();
+        let eligible = self.generated || self.name.is_none();
+        let (name, from_google) = self.resolve_with(at, recording_title);
+        let pending = if eligible && !from_google {
+            PendingTitle::start(app, at)
+        } else {
+            None
+        };
+        (name, from_google, pending)
     }
 
     fn resolve_with(
@@ -63,6 +78,8 @@ impl StartTitle {
 
 #[derive(Default, Deserialize, Serialize)]
 struct Preferences {
+    #[serde(default)]
+    account: Option<String>,
     connected: bool,
     #[serde(default)]
     cleanup_pending: bool,
@@ -88,6 +105,13 @@ struct CalendarPage {
     next_page_token: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Recovery {
+    Keychain,
+    Reconnect,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct View {
@@ -99,6 +123,7 @@ pub(crate) struct View {
     selected: Vec<String>,
     calendars: Vec<Calendar>,
     problem: Option<&'static str>,
+    recovery: Option<Recovery>,
 }
 
 struct Session {
@@ -132,6 +157,78 @@ impl Snapshot {
 fn clear_snapshot() {
     if let Ok(mut snapshot) = SNAPSHOT.lock() {
         *snapshot = None;
+    }
+}
+
+fn invalidate_titles() {
+    PREFERENCES_REVISION.fetch_add(1, Ordering::SeqCst);
+    clear_snapshot();
+}
+
+pub(crate) struct PendingTitle {
+    at: DateTime<Utc>,
+    revision: u64,
+    result: tokio::sync::oneshot::Receiver<String>,
+}
+
+impl PendingTitle {
+    fn start<R: Runtime>(app: &AppHandle<R>, at: DateTime<Utc>) -> Option<Self> {
+        if !cfg!(target_os = "macos") || client_id().is_none() {
+            return None;
+        }
+        let (path, service) = app_paths(app).ok()?;
+        let revision = PREFERENCES_REVISION.load(Ordering::SeqCst);
+        let (mut send, result) = tokio::sync::oneshot::channel();
+        tauri::async_runtime::spawn(async move {
+            let lookup = async {
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    let lookup = async {
+                        let mut session = SESSION.lock().await;
+                        if revision != PREFERENCES_REVISION.load(Ordering::SeqCst) {
+                            return Ok(None);
+                        }
+                        let prefs = load(&path).await.map_err(|_| Failure::Unavailable)?;
+                        if !prefs.connected || !prefs.enabled || prefs.selected.is_empty() {
+                            return Ok(None);
+                        }
+                        let events = selected_events(&mut session, &prefs, &service, at).await?;
+                        Ok(title_at(&events, at).map(str::to_owned))
+                    };
+                    match tokio::time::timeout(Duration::from_secs(12), lookup).await {
+                        Ok(Ok(title)) => return title,
+                        Ok(Err(Failure::Unavailable | Failure::Unauthorized)) | Err(_) => {}
+                        Ok(Err(_)) => return None,
+                    }
+                }
+                None
+            };
+            let title = tokio::select! {
+                _ = send.closed() => None,
+                title = lookup => title,
+            };
+            if let Some(title) = title {
+                let _ = send.send(title);
+            }
+        });
+        Some(Self {
+            at,
+            revision,
+            result,
+        })
+    }
+
+    pub(crate) fn take(mut self) -> Option<String> {
+        // A settings change or disconnect invalidates the result for this recording.
+        if self.revision != PREFERENCES_REVISION.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.result
+            .try_recv()
+            .ok()
+            .or_else(|| recording_title(self.at))
     }
 }
 
@@ -254,18 +351,47 @@ struct Token {
     scope: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
+    Keychain,
     Reconnect,
+    Configuration,
+    Unauthorized,
     Unavailable,
 }
 
 impl Failure {
     fn message(&self) -> &'static str {
         match self {
-            Self::Reconnect => "Reconnect Google Calendar to restore access.",
-            Self::Unavailable => "Google Calendar could not be reached. Try again later.",
+            Self::Keychain => {
+                "Allow this build to use your saved Google Calendar connection in macOS Keychain."
+            }
+            Self::Reconnect => {
+                "Google Calendar access expired or was revoked. Reconnect to restore access."
+            }
+            Self::Configuration => "This build could not authenticate its Google Calendar client.",
+            Self::Unauthorized | Self::Unavailable => {
+                "Google Calendar could not be reached. Try again later."
+            }
         }
+    }
+
+    fn recovery(self) -> Option<Recovery> {
+        match self {
+            Self::Keychain => Some(Recovery::Keychain),
+            Self::Reconnect => Some(Recovery::Reconnect),
+            _ => None,
+        }
+    }
+}
+
+fn exchange_failure(code: Option<&str>) -> Failure {
+    match code {
+        Some("invalid_grant") => Failure::Reconnect,
+        Some("invalid_client" | "unauthorized_client" | "deleted_client" | "invalid_scope") => {
+            Failure::Configuration
+        }
+        _ => Failure::Unavailable,
     }
 }
 
@@ -282,18 +408,17 @@ async fn exchange(form: &[(&str, &str)]) -> Result<Token, Failure> {
         .send()
         .await
         .map_err(|_| Failure::Unavailable)?;
-    if matches!(
-        response.status(),
-        StatusCode::UNAUTHORIZED | StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
-    ) {
-        return Err(Failure::Reconnect);
+    if !response.status().is_success() {
+        #[derive(Deserialize)]
+        struct OAuthError {
+            error: String,
+        }
+        let error = response.json::<OAuthError>().await.ok();
+        return Err(exchange_failure(
+            error.as_ref().map(|error| error.error.as_str()),
+        ));
     }
-    let token: Token = response
-        .error_for_status()
-        .map_err(|_| Failure::Unavailable)?
-        .json()
-        .await
-        .map_err(|_| Failure::Unavailable)?;
+    let token: Token = response.json().await.map_err(|_| Failure::Unavailable)?;
     if token
         .scope
         .as_deref()
@@ -313,17 +438,17 @@ impl Session {
         ));
     }
 
-    async fn access(&mut self, service: &str) -> Result<&str, Failure> {
+    async fn access(&mut self, service: &str, allow_keychain_ui: bool) -> Result<&str, Failure> {
         if !self
             .access
             .as_ref()
             .is_some_and(|(_, until)| Instant::now() < *until)
         {
             self.access = None;
-            let id = client_id().ok_or(Failure::Reconnect)?;
-            let refresh = keychain(service.into(), Credential::Read, false)
+            let id = client_id().ok_or(Failure::Configuration)?;
+            let refresh = keychain(service.into(), Credential::Read, allow_keychain_ui)
                 .await
-                .map_err(|_| Failure::Reconnect)?
+                .map_err(|_| Failure::Keychain)?
                 .ok_or(Failure::Reconnect)?;
             let token = exchange(&[
                 ("grant_type", "refresh_token"),
@@ -335,10 +460,10 @@ impl Session {
                 keychain(
                     service.into(),
                     Credential::Write(new_refresh.clone()),
-                    false,
+                    allow_keychain_ui,
                 )
                 .await
-                .map_err(|_| Failure::Reconnect)?;
+                .map_err(|_| Failure::Keychain)?;
             }
             self.remember(token);
         }
@@ -357,7 +482,7 @@ async fn get<T: serde::de::DeserializeOwned>(url: Url, token: &str) -> Result<T,
         .await
         .map_err(|_| Failure::Unavailable)?;
     if response.status() == StatusCode::UNAUTHORIZED {
-        return Err(Failure::Reconnect);
+        return Err(Failure::Unauthorized);
     }
     response
         .error_for_status()
@@ -414,27 +539,35 @@ fn event_url(id: &str, from: &str, through: &str, page: Option<&str>) -> Url {
     url
 }
 
-async fn events(
-    token: &str,
-    selected: &[String],
-    now: DateTime<Utc>,
-) -> Result<Vec<Occurrence>, Failure> {
-    let calendars = catalog(token).await?;
-    if selected
-        .iter()
-        .any(|id| !calendars.iter().any(|calendar| &calendar.id == id))
-    {
-        return Err(Failure::Unavailable);
-    }
-    let account = calendars
+fn primary_calendar(calendars: &[Calendar]) -> Option<&str> {
+    calendars
         .iter()
         .find(|calendar| calendar.primary)
         .map(|calendar| calendar.id.as_str())
-        .ok_or(Failure::Unavailable)?;
+}
+
+async fn events(
+    token: &str,
+    prefs: &Preferences,
+    now: DateTime<Utc>,
+) -> Result<Vec<Occurrence>, Failure> {
+    let calendars = catalog(token).await?;
+    let account = primary_calendar(&calendars).ok_or(Failure::Unavailable)?;
+    if prefs
+        .account
+        .as_deref()
+        .is_some_and(|previous| previous != account)
+    {
+        return Err(Failure::Reconnect);
+    }
     let from = (now - chrono::Duration::minutes(2)).to_rfc3339();
     let through = (now + chrono::Duration::minutes(8)).to_rfc3339();
     let mut result = Vec::new();
-    for id in selected {
+    for id in prefs
+        .selected
+        .iter()
+        .filter(|id| calendars.iter().any(|calendar| &calendar.id == *id))
+    {
         let mut next = None;
         for _ in 0..MAX_PAGES {
             let page: EventPage =
@@ -455,18 +588,30 @@ async fn events(
     Ok(result)
 }
 
+async fn selected_events(
+    session: &mut Session,
+    prefs: &Preferences,
+    service: &str,
+    at: DateTime<Utc>,
+) -> Result<Vec<Occurrence>, Failure> {
+    let token = session.access(service, false).await?;
+    let result = events(token, prefs, at).await;
+    if result
+        .as_ref()
+        .is_err_and(|error| *error == Failure::Unauthorized)
+    {
+        session.access = None;
+    }
+    result
+}
+
 async fn refresh(session: &mut Session, prefs: &Preferences, service: &str) -> Result<(), Failure> {
     if !prefs.connected || !prefs.enabled || prefs.selected.is_empty() {
         clear_snapshot();
         return Ok(());
     }
     let now = Utc::now();
-    let result = async {
-        let token = session.access(service).await?;
-        events(token, &prefs.selected, now).await
-    }
-    .await;
-    match result {
+    match selected_events(session, prefs, service, now).await {
         Ok(events) => {
             if let Ok(mut snapshot) = SNAPSHOT.lock() {
                 *snapshot = Some(Snapshot {
@@ -478,9 +623,11 @@ async fn refresh(session: &mut Session, prefs: &Preferences, service: &str) -> R
             Ok(())
         }
         Err(error) => {
-            clear_snapshot();
-            if matches!(error, Failure::Reconnect) {
-                session.access = None;
+            if matches!(
+                error,
+                Failure::Reconnect | Failure::Keychain | Failure::Configuration
+            ) {
+                clear_snapshot();
             }
             Err(error)
         }
@@ -498,15 +645,11 @@ pub(crate) fn start_refresh<R: Runtime>(app: AppHandle<R>) {
         loop {
             if let Ok(mut session) = SESSION.try_lock() {
                 if let Ok(prefs) = load(&path).await {
-                    if tokio::time::timeout(
+                    let _ = tokio::time::timeout(
                         Duration::from_secs(12),
                         refresh(&mut session, &prefs, &service),
                     )
-                    .await
-                    .is_err()
-                    {
-                        clear_snapshot();
-                    }
+                    .await;
                 }
             }
             tokio::time::sleep(Duration::from_secs(20)).await;
@@ -552,14 +695,13 @@ async fn callback(
 }
 
 fn view(prefs: Preferences, catalog: Result<Vec<Calendar>, Failure>) -> View {
-    let (calendars, problem) = match catalog {
-        Ok(value) => (value, None),
-        Err(error) => (vec![], Some(error.message())),
+    let (calendars, problem, recovery) = match catalog {
+        Ok(value) => (value, None, None),
+        Err(error) => (vec![], Some(error.message()), error.recovery()),
     };
-    let account = calendars
-        .iter()
-        .find(|calendar| calendar.primary)
-        .map(|calendar| calendar.id.clone());
+    let account = primary_calendar(&calendars)
+        .map(str::to_owned)
+        .or(prefs.account);
     View {
         configured: client_id().is_some(),
         connected: prefs.connected,
@@ -569,7 +711,67 @@ fn view(prefs: Preferences, catalog: Result<Vec<Calendar>, Failure>) -> View {
         selected: prefs.selected,
         calendars,
         problem,
+        recovery,
     }
+}
+
+async fn calendar_status<R: Runtime>(
+    app: &AppHandle<R>,
+    allow_keychain_ui: bool,
+) -> Result<View, String> {
+    let mut session = SESSION.lock().await;
+    let (path, service) = app_paths(app)?;
+    let mut prefs = load(&path).await?;
+    let result = if prefs.connected && client_id().is_some() {
+        // Retry an expired access token once before asking the user to act.
+        let access = if allow_keychain_ui {
+            session.access(&service, true).await.map(|_| ())
+        } else {
+            Ok(())
+        };
+        let result = match access {
+            Ok(()) => tokio::time::timeout(Duration::from_secs(15), async {
+                let first = catalog(session.access(&service, false).await?).await;
+                if first
+                    .as_ref()
+                    .is_err_and(|error| *error == Failure::Unauthorized)
+                {
+                    session.access = None;
+                    return catalog(session.access(&service, false).await?).await;
+                }
+                first
+            })
+            .await
+            .unwrap_or(Err(Failure::Unavailable)),
+            Err(error) => Err(error),
+        };
+        if let Ok(calendars) = &result {
+            let account =
+                primary_calendar(calendars).ok_or_else(|| Failure::Unavailable.message())?;
+            if prefs
+                .account
+                .as_deref()
+                .is_some_and(|previous| previous != account)
+            {
+                return Ok(view(prefs, Err(Failure::Reconnect)));
+            }
+            if prefs.account.is_none() {
+                prefs.account = Some(account.to_owned());
+                save(&path, &prefs).await?;
+            }
+        }
+        result
+    } else {
+        Ok(vec![])
+    };
+    if allow_keychain_ui && result.is_ok() {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            refresh(&mut session, &prefs, &service),
+        )
+        .await;
+    }
+    Ok(view(prefs, result))
 }
 
 #[tauri::command]
@@ -578,33 +780,34 @@ pub(crate) async fn google_calendar_status<R: Runtime>(
     window: WebviewWindow<R>,
 ) -> Result<View, String> {
     settings_window(&window)?;
-    let mut session = SESSION.lock().await;
-    let (path, service) = app_paths(&app)?;
-    let prefs = load(&path).await?;
-    let result = if prefs.connected {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            match session.access(&service).await {
-                Ok(token) => catalog(token).await,
-                Err(error) => Err(error),
-            }
-        })
-        .await
-        .unwrap_or(Err(Failure::Unavailable))
-    } else {
-        Ok(vec![])
-    };
-    if result.as_ref().map_or(true, |calendars| {
-        prefs
-            .selected
-            .iter()
-            .any(|id| !calendars.iter().any(|calendar| &calendar.id == id))
-    }) {
-        clear_snapshot();
+    calendar_status(&app, false).await
+}
+
+#[tauri::command]
+pub(crate) async fn google_calendar_restore_keychain<R: Runtime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
+) -> Result<View, String> {
+    settings_window(&window)?;
+    calendar_status(&app, true).await
+}
+
+fn connected_preferences(mut previous: Preferences, account: &str) -> Preferences {
+    let same_account = previous.account.as_deref().map_or_else(
+        || previous.selected.iter().any(|id| id == account),
+        |id| id == account,
+    );
+    if previous.connected && same_account {
+        previous.account = Some(account.to_owned());
+        return previous;
     }
-    if matches!(result, Err(Failure::Reconnect)) {
-        session.access = None;
+    Preferences {
+        account: Some(account.to_owned()),
+        connected: true,
+        enabled: true,
+        selected: vec![account.to_owned()],
+        ..Default::default()
     }
-    Ok(view(prefs, result))
 }
 
 #[tauri::command]
@@ -618,7 +821,8 @@ pub(crate) async fn google_calendar_connect<R: Runtime>(
         .try_lock()
         .map_err(|_| "Calendar is busy. Try again shortly.")?;
     let (path, service) = app_paths(&app)?;
-    if load(&path).await?.cleanup_pending {
+    let previous = load(&path).await?;
+    if previous.cleanup_pending {
         return Err("Finish removing the previous Google Calendar credential first.".into());
     }
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -648,7 +852,7 @@ pub(crate) async fn google_calendar_connect<R: Runtime>(
     if !token.scope.as_deref().is_some_and(has_calendar_scopes) {
         return Err(Failure::Reconnect.message().into());
     }
-    let refresh = token
+    let refresh_token = token
         .refresh_token
         .clone()
         .filter(|s| !s.is_empty())
@@ -657,18 +861,25 @@ pub(crate) async fn google_calendar_connect<R: Runtime>(
         .await
         .unwrap_or(Err(Failure::Unavailable))
         .map_err(|e| e.message())?;
-    let prefs = Preferences {
-        connected: true,
-        ..Default::default()
-    };
-    clear_snapshot();
+    let account =
+        primary_calendar(&calendars).ok_or("Google did not return the primary calendar.")?;
+    let was_connected = previous.connected;
+    let prefs = connected_preferences(previous, account);
+    keychain(service.clone(), Credential::Write(refresh_token), true).await?;
+    invalidate_titles();
     session.access = None;
-    keychain(service.clone(), Credential::Write(refresh), true).await?;
     if let Err(error) = save(&path, &prefs).await {
-        let _ = keychain(service, Credential::Delete, false).await;
+        if !was_connected {
+            let _ = keychain(service, Credential::Delete, false).await;
+        }
         return Err(error);
     }
     session.remember(token);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        refresh(&mut session, &prefs, &service),
+    )
+    .await;
     Ok(view(prefs, Ok(calendars)))
 }
 
@@ -698,7 +909,7 @@ pub(crate) async fn google_calendar_select<R: Runtime>(
     prefs.enabled = enabled;
     prefs.selected = selected;
     save(&path, &prefs).await?;
-    clear_snapshot();
+    invalidate_titles();
     let _ = tokio::time::timeout(
         Duration::from_secs(5),
         refresh(&mut session, &prefs, &service),
@@ -723,7 +934,7 @@ pub(crate) async fn google_calendar_disconnect<R: Runtime>(
         },
     )
     .await?;
-    clear_snapshot();
+    invalidate_titles();
     session.access = None;
     let token = keychain(service.clone(), Credential::Read, true).await;
     keychain(service, Credential::Delete, true).await?;
@@ -744,7 +955,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn starting_with_a_pending_refresh_freezes_fallback_and_preserves_named_starts() {
+    fn snapshot_titles_respect_time_bounds_and_explicit_names() {
         let at = Utc::now();
         let now = Instant::now();
         let fallback =
@@ -770,6 +981,81 @@ mod tests {
             panic!("an explicit title should not look up events")
         });
         assert_eq!(explicit, ("Typed title".into(), false));
+    }
+
+    #[test]
+    fn saved_titles_can_use_a_late_match_but_ignore_expired_recording_permissions() {
+        let at = Utc::now();
+        let revision = PREFERENCES_REVISION.load(Ordering::SeqCst);
+        let (send, result) = tokio::sync::oneshot::channel();
+        send.send("Late Calendar title".into()).unwrap();
+        assert_eq!(
+            PendingTitle {
+                at,
+                revision,
+                result
+            }
+            .take()
+            .as_deref(),
+            Some("Late Calendar title")
+        );
+        let (send, result) = tokio::sync::oneshot::channel();
+        send.send("Previous selection".into()).unwrap();
+        assert_eq!(
+            PendingTitle {
+                at,
+                revision: revision.wrapping_add(1),
+                result
+            }
+            .take(),
+            None
+        );
+        let (_send, result) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            PendingTitle {
+                at,
+                revision,
+                result
+            }
+            .take(),
+            None
+        );
+    }
+
+    #[test]
+    fn reconnect_preserves_the_same_accounts_selections_and_does_not_carry_them_to_a_new_account() {
+        let mut current = connected_preferences(Preferences::default(), "primary@example.test");
+        assert!(current.enabled);
+        assert_eq!(current.selected, ["primary@example.test"]);
+        current.selected.push("shared@example.test".into());
+        current.enabled = false;
+        let current = connected_preferences(current, "primary@example.test");
+        assert!(!current.enabled);
+        assert_eq!(
+            current.selected,
+            ["primary@example.test", "shared@example.test"]
+        );
+        let switched = connected_preferences(current, "other@example.test");
+        assert!(switched.enabled);
+        assert_eq!(switched.selected, ["other@example.test"]);
+    }
+
+    #[test]
+    fn keychain_access_invalid_grant_and_temporary_errors_have_distinct_recovery() {
+        assert_eq!(Failure::Keychain.recovery(), Some(Recovery::Keychain));
+        assert_eq!(
+            exchange_failure(Some("invalid_grant")).recovery(),
+            Some(Recovery::Reconnect)
+        );
+        assert_eq!(
+            exchange_failure(Some("invalid_client")),
+            Failure::Configuration
+        );
+        assert_eq!(
+            exchange_failure(Some("temporarily_unavailable")).recovery(),
+            None
+        );
+        assert_eq!(Failure::Unauthorized.recovery(), None);
     }
 
     #[test]

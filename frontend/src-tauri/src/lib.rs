@@ -846,6 +846,7 @@ pub fn run() {
             start_recording_with_devices,
             start_recording_with_devices_and_meeting,
             calendar::google_calendar_status,
+            calendar::google_calendar_restore_keychain,
             calendar::google_calendar_connect,
             calendar::google_calendar_select,
             calendar::google_calendar_disconnect,
