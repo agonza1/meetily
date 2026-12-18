@@ -6,9 +6,15 @@ authors = ["Sujith S"]
 license = "MIT"
 repository = "https://github.com/Zackriya-Solutions/meeting-minutes"
 edition = "2021"
+default-run = "meetily"
 rust-version = "1.90"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[[bin]]
+name = "meetily-calendar-credential-helper"
+path = "src/bin/calendar-credential-helper.rs"
+required-features = ["calendar-credential-helper"]
 
 [lib]
 name = "app_lib"
@@ -40,6 +46,7 @@ default = ["platform-default"]  # Automatically enables best backend per platfor
 
 # Platform-appropriate defaults - see target-specific dependencies below
 platform-default = []
+calendar-credential-helper = []
 
 # Manual GPU acceleration options (for power users to override defaults)
 metal = ["whisper-rs/metal"]       # macOS: Apple Metal GPU (Auto-enabled on macOS)

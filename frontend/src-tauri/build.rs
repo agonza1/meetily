@@ -17,6 +17,10 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Cocoa");
         println!("cargo:rustc-link-lib=framework=Foundation");
 
+        println!("cargo:rerun-if-changed=src/calendar_broker_macos.c");
+        cc::Build::new().file("src/calendar_broker_macos.c")
+            .flag("-fblocks").compile("meetily_calendar_broker");
+
         // Let the enhanced_macos crate handle its own Swift compilation
         // The swift-rs crate build will be handled in the enhanced_macos crate's build.rs
     }
