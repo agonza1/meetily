@@ -224,6 +224,7 @@ pub(crate) struct Draft {
     core: Option<usize>,
     end: usize,
     words: Vec<Word>,
+    last_word_timed: bool,
     stable: usize,
     complete: Option<Vec<Word>>,
     recovery: Option<(usize, usize, Vec<Word>)>, // origin, end, words of the last usable candidate
@@ -242,6 +243,7 @@ impl Draft {
         if let Some(words) = words {
             self.complete = Some(words.clone());
             self.words = words;
+            self.last_word_timed = timed;
             self.end = end;
             self.recovery = None;
             self.stable = if timed { self.stable_prefix(end) } else { self.words.len() };
@@ -283,6 +285,7 @@ impl Draft {
         }
         drop(anchors);
         self.words.extend(words.into_iter().skip(k + 1));
+        self.last_word_timed = true;
         self.recovery = None;
         self.end = end;
         self.stable = self.stable.max(self.stable_prefix(end));
@@ -343,12 +346,12 @@ impl Draft {
             }
             self.words.extend(words.into_iter().skip(j + 1));
         } else {
-            let floor = self.end.max(core).saturating_add(DRAFT_JITTER);
+            let floor = self.recovery_floor(core, origin);
             let clear_suffix = self.words.last().and_then(|last| {
-                if last.at < core || origin > self.end {
+                if (last.at < core && !self.crop_is_past_stall(origin)) || origin > self.end {
                     return None;
                 }
-                let floor = (last.at + DRAFT_CLEAR_GAP).max(origin + DRAFT_JITTER);
+                let floor = (last.at + DRAFT_CLEAR_GAP).max(origin + DRAFT_JITTER).max(core);
                 let j = words.partition_point(|word| word.at < floor);
                 // The fresh phrase must also have a gap in this hypothesis. Do not
                 // cut into continuous speech or duplicate a clipped identifier.
@@ -358,10 +361,22 @@ impl Draft {
                     && word_key(&word.text) != word_key(&last.text)) {
                     return None;
                 }
+                if last.at < core {
+                    // With only context on screen, one crop needs more than an isolated word.
+                    let key = word_key(&first.text);
+                    if key.chars().count() < 2 || !key.chars().all(char::is_alphabetic)
+                        || !words.get(j + 1).is_some_and(|second| {
+                            let second_key = word_key(&second.text);
+                            first.at < second.at && !second_key.is_empty() && key != second_key
+                        })
+                    {
+                        return None;
+                    }
+                }
                 (first.at - previous.map_or(last.at, |word| word.at) >= DRAFT_CLEAR_GAP).then_some(j)
             });
             let resume = clear_suffix.or_else(|| self.recovery.as_ref().and_then(|(previous_origin, previous_end, previous)| {
-                let previous_floor = floor.max(previous_origin + DRAFT_JITTER);
+                let previous_floor = self.recovery_floor(core, *previous_origin);
                 recovery_anchor(previous, &words, origin, *previous_end, previous_floor, floor)
             }));
             if let Some(j) = resume {
@@ -374,16 +389,30 @@ impl Draft {
                 suffix[0].together = false;
                 self.words.extend(suffix);
             } else {
-                if words.last().is_some_and(|word| word.at >= floor.max(origin + DRAFT_JITTER)) {
+                if new_last.at >= floor {
                     // Retain earlier words for the uniqueness check, even though they cannot anchor.
                     self.recovery = Some((origin, end, words));
                 }
                 return;
             }
         }
+        self.last_word_timed = true;
         self.recovery = None;
         self.end = end;
         self.stable = self.stable.max(self.stable_prefix(end));
+    }
+
+    fn crop_is_past_stall(&self, origin: usize) -> bool {
+        self.last_word_timed && self.words.last().is_some_and(|last| {
+            self.end.min(origin).saturating_sub(last.at) >= DRAFT_STALL
+        })
+    }
+
+    fn recovery_floor(&self, core: usize, origin: usize) -> usize {
+        // The accepted window may end well after its last visible word. Once a
+        // crop is beyond that stalled speech, use the crop's safe interior.
+        let seam = if self.crop_is_past_stall(origin) { core } else { self.end.max(core) };
+        seam.max(origin).saturating_add(DRAFT_JITTER)
     }
 
     pub fn note_crop(&mut self, core: usize, original_origin: usize, end: usize) {
@@ -679,6 +708,69 @@ mod tests {
         let visible = draft.displayed(&tail);
         assert_eq!(texts(visible), ["nearly", "done.", "Next", "item"]);
         assert!(!visible[1].together); // A different clock offset is not a reliable splice.
+    }
+
+    #[test]
+    fn rolling_draft_resumes_after_a_stalled_context_only_display() {
+        // Rebased IB4002 window/word clocks, with substitute text. The last
+        // short decode showed only pre-core context; the first crop didn't advance it.
+        let core = 3_800 * 16;
+        let prior = at_ms("Earlier.", 2_990);
+        let tail = Tail { words: vec![prior.clone()], ..Tail::default() };
+        let mut draft = Draft::default();
+        draft.update_complete(Some(tail.words.clone()), core, 7_400 * 16, true);
+        draft.update_rolling(&tail, Some(vec![]), core, 3_800 * 16, 9_800 * 16);
+        assert_eq!(texts(draft.displayed(&tail)), ["Earlier."]);
+        assert!(!draft.can_retry_shifted(core, 12_200 * 16));
+
+        draft.update_rolling(&tail, Some(vec![at_ms("new", 6_550), at_ms("speech", 7_030),
+            at_ms("continues", 7_190)]), core, 6_200 * 16, 12_200 * 16);
+
+        let visible = draft.displayed(&tail);
+        assert_eq!(texts(visible), ["Earlier.", "new", "speech", "continues"]);
+        assert_eq!((visible[0].at, visible[0].together), (prior.at, prior.together));
+        assert!(!visible[1].together);
+        assert_eq!(texts(&draft.commit_revision(None, core, &tail).unwrap()), ["Earlier."]);
+    }
+
+    #[test]
+    fn a_stalled_context_only_display_holds_unconfirmed_or_clipped_speech() {
+        let core = 3_800 * 16;
+        let tail = Tail { words: vec![at_ms("Earlier.", 2_990)], ..Tail::default() };
+        for (timed, words) in [
+            (true, None),
+            (true, Some(vec![at_ms("alone", 6_550)])),
+            (true, Some(vec![at_ms("again", 6_550), at_ms("again", 7_030)])),
+            (true, Some(vec![at_ms("42", 6_550), at_ms("next", 7_030)])),
+            // Mixed speech at the left edge leaves no reliable break before the pair.
+            (true, Some(vec![at_ms("K", 6_200), at_ms("seven", 6_550), at_ms("next", 7_030)])),
+            (false, Some(vec![at_ms("new", 6_550), at_ms("speech", 7_030)])),
+        ] {
+            let mut draft = Draft::default();
+            draft.update_complete(Some(tail.words.clone()), core, 7_400 * 16, timed);
+            draft.update_rolling(&tail, words, core, 6_200 * 16, 12_200 * 16);
+            assert_eq!(texts(draft.displayed(&tail)), ["Earlier."]);
+            assert_eq!(draft.end, 7_400 * 16);
+        }
+    }
+
+    #[test]
+    fn corroborated_speech_does_not_have_to_start_after_the_stalled_audio_endpoint() {
+        let tail = Tail::default();
+        let core = RATE;
+        let mut draft = Draft::default();
+        draft.update_complete(Some(vec![at_ms("Earlier.", 4_000)]), core, 12 * RATE, true);
+        draft.update_rolling(&tail, Some(vec![at_ms("edge", 8_400), at_ms("noise", 8_640),
+            at_ms("new", 11_040), at_ms("speech", 11_440)]), core, 8_400 * 16, 14_400 * 16);
+        assert_eq!(texts(draft.displayed(&tail)), ["Earlier."]);
+
+        draft.update_rolling(&tail, Some(vec![at_ms("clipped", 10_800),
+            at_ms("New", 11_080), at_ms("speech", 11_480), at_ms("continues", 12_800)]),
+            core, 10_800 * 16, 16_800 * 16);
+        let visible = draft.displayed(&tail);
+        assert_eq!(texts(visible), ["Earlier.", "New", "speech", "continues"]);
+        assert!(!visible[1].together);
+        assert_eq!(texts(&draft.commit_revision(None, core, &tail).unwrap()), ["Earlier."]);
     }
 
     #[test]
