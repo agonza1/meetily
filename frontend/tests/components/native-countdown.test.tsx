@@ -103,7 +103,7 @@ for (const scenario of ['focused', 'blur', 'blur-refocus', 'hide-show', 'manual'
       await act(async () => { renderer = create(<RecordingCompanion />); });
       const tick = async () => { now += 1000; await act(async () => poll()); };
       for (let i = 0; i < 5; i++) await tick();
-      for (let seconds = 8; seconds > 0; seconds--) {
+      for (let seconds = 4; seconds > 0; seconds--) {
         const countdown = `Recording starts in ${seconds}s.`;
         expect(JSON.stringify(renderer!.toJSON())).toContain(countdown);
         expect(delivered!).toMatchObject({ nativeFamily: 11, nativeStatus: countdown, message: stale });
@@ -185,7 +185,7 @@ for (const scenario of ['automatic', 'cancel', 'detect-only', 'disabled', 'hidde
       expect(starts).toBe(0);
       await report(11);
       await tick(1);
-      expect(delivered!).toMatchObject({ nativeStatus: 'Recording starts in 8s.' });
+      expect(delivered!).toMatchObject({ nativeStatus: 'Recording starts in 4s.' });
       if (scenario === 'cancel') {
         await cancel();
         await tick(10);
@@ -193,12 +193,12 @@ for (const scenario of ['automatic', 'cancel', 'detect-only', 'disabled', 'hidde
         expect(delivered!).toMatchObject({ nativeFamily: null });
         return;
       }
-      await tick(4);
+      await tick(2);
       await report(null);
       await report(11);
       await tick(1);
-      expect(delivered!).toMatchObject({ nativeStatus: 'Recording starts in 8s.' });
-      await tick(7);
+      expect(delivered!).toMatchObject({ nativeStatus: 'Recording starts in 4s.' });
+      await tick(3);
       expect(starts).toBe(0);
       let finishNativeStartup: (() => void) | undefined;
       if (scenario === 'cancel-during-native-preparation') {
@@ -249,10 +249,10 @@ test('the recording panel acknowledges a rendered offer while another app is foc
     const snapshot: CompanionSnapshot = {
       phase: 'idle', elapsedSeconds: 0, microphone: 'Default', systemAudio: 'Default',
       native: { enabled: true, autoStart: true, autoStop: true }, nativeFamily: 11,
-      nativeStatus: 'Recording starts in 8s.', busy: false,
+      nativeStatus: 'Recording starts in 4s.', busy: false,
     };
     await act(async () => listeners.get(COMPANION_SNAPSHOT)?.({ payload: snapshot }));
-    expect(JSON.stringify(renderer!.toJSON())).toContain('Recording starts in 8s.');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Recording starts in 4s.');
     expect(JSON.stringify(renderer!.toJSON())).not.toContain('15 seconds');
     expect(calls.filter(call => call.cmd === COMPANION_VISIBLE_CALL)).toEqual([
       { cmd: COMPANION_VISIBLE_CALL, args: 11 },
@@ -309,7 +309,7 @@ test('a separate call waits for finalization and then a fresh visible countdown'
     await tick(10);
     expect(starts).toBe(0);
     await act(async () => listeners.get(COMPANION_VISIBLE_CALL)?.({ payload: 12 }));
-    await tick(8);
+    await tick(4);
     expect(starts).toBe(0);
     await tick(1);
     expect(starts).toBe(1);

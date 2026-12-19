@@ -91,8 +91,18 @@ impl RecordingSaver {
     }
 
     /// Set the meeting name for this recording session
-    pub fn set_meeting_name(&mut self, name: Option<String>) {
-        self.meeting_name = name;
+    pub(super) fn set_meeting_title(&mut self, name: String, from_google: bool) {
+        self.meeting_name = Some(name);
+        self.title_from_google = from_google;
+        // A late Calendar match updates recovery metadata without moving the recording folder.
+        if let (Some(folder), Some(metadata)) = (&self.meeting_folder, &mut self.metadata) {
+            metadata.meeting_name.clone_from(&self.meeting_name);
+            metadata.title_source = from_google.then(|| "google_calendar".into());
+            let metadata = metadata.clone();
+            if self.write_metadata(folder, &metadata).is_err() {
+                warn!("Failed to update recording title in recovery metadata");
+            }
+        }
     }
 
     /// Set device information in metadata
@@ -464,6 +474,55 @@ impl Default for RecordingSaver {
 mod tests {
     use super::*;
     use crate::database::repositories::transcript::{FolderTranscriptMode, TranscriptsRepository};
+
+    #[tokio::test]
+    async fn late_calendar_title_keeps_the_original_folder_and_is_protected_on_save() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut saver = RecordingSaver {
+            meeting_folder: Some(folder.path().to_owned()),
+            metadata: Some(MeetingMetadata {
+                version: "1.0".into(),
+                meeting_id: None,
+                meeting_name: Some("Meeting fallback".into()),
+                title_source: None,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                completed_at: None,
+                duration_seconds: None,
+                devices: DeviceInfo { microphone: None, system_audio: None },
+                audio_file: String::new(),
+                transcript_file: "transcripts.json".into(),
+                sample_rate: 48000,
+                status: "recording".into(),
+            }),
+            ..RecordingSaver::new()
+        };
+        saver.set_meeting_title("Synthetic Calendar title".into(), true);
+        let metadata: MeetingMetadata = serde_json::from_slice(
+            &std::fs::read(folder.path().join("metadata.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(metadata.meeting_name.as_deref(), Some("Synthetic Calendar title"));
+        assert_eq!(metadata.title_source.as_deref(), Some("google_calendar"));
+
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let id = TranscriptsRepository::save_finalized_with_source(
+            &pool,
+            &saver.get_meeting_name().unwrap(),
+            vec![],
+            Some(folder.path().to_string_lossy().into_owned()),
+            FolderTranscriptMode::Preserve,
+            saver.title_from_google,
+        ).await.unwrap();
+        let saved: (String, String, bool, String) = sqlx::query_as(
+            "SELECT title, title_source, title_is_protected, folder_path FROM meetings WHERE id = ?",
+        ).bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(saved, (
+            "Synthetic Calendar title".into(),
+            "google_calendar".into(),
+            true,
+            folder.path().to_string_lossy().into_owned(),
+        ));
+    }
 
     #[tokio::test]
     async fn call_end_transcript_only_preserves_drained_tail_in_folder_and_sqlite() {

@@ -192,6 +192,7 @@ pub struct RecordingManager {
     stream_manager: AudioStreamManager,
     pipeline_manager: AudioPipelineManager,
     recording_saver: RecordingSaver,
+    pending_calendar_title: Option<crate::calendar::PendingTitle>,
     pub(crate) buffered_mlx: bool,
     device_monitor: Option<AudioDeviceMonitor>,
     device_event_receiver: Option<mpsc::UnboundedReceiver<DeviceEvent>>,
@@ -214,6 +215,7 @@ impl RecordingManager {
             stream_manager,
             pipeline_manager,
             recording_saver: RecordingSaver::new(),
+            pending_calendar_title: None,
             buffered_mlx: false,
             device_monitor: Some(device_monitor),
             device_event_receiver: Some(device_event_receiver),
@@ -527,17 +529,21 @@ impl RecordingManager {
         self.state.has_fatal_error()
     }
 
-    /// Set the meeting name for this recording session
-    pub fn set_meeting_name(&mut self, name: Option<String>) {
-        self.recording_saver.set_meeting_name(name);
+    pub(super) fn set_recording_title<R: tauri::Runtime>(
+        &mut self,
+        app: &tauri::AppHandle<R>,
+        title: crate::calendar::StartTitle,
+    ) -> (String, bool) {
+        let (name, from_google, pending) = title.resolve(app);
+        self.recording_saver.set_meeting_title(name.clone(), from_google);
+        self.pending_calendar_title = pending;
+        (name, from_google)
     }
 
-    pub(super) fn set_recording_title(&mut self, name: String, from_google: bool) {
-        self.set_meeting_name(Some(name));
-        self.recording_saver.title_from_google = from_google;
-    }
-
-    pub(super) fn title_from_google(&self) -> bool {
+    pub(super) fn finish_recording_title(&mut self) -> bool {
+        if let Some(title) = self.pending_calendar_title.take().and_then(crate::calendar::PendingTitle::take) {
+            self.recording_saver.set_meeting_title(title, true);
+        }
         self.recording_saver.title_from_google
     }
 

@@ -42,6 +42,9 @@ pub mod audio;
 mod glossary;
 mod native_call;
 mod calendar;
+mod calendar_auth;
+mod calendar_broker;
+mod calendar_broker_client;
 mod calendar_match;
 mod calendar_oauth;
 mod call_end_evidence;
@@ -846,6 +849,7 @@ pub fn run() {
             start_recording_with_devices,
             start_recording_with_devices_and_meeting,
             calendar::google_calendar_status,
+            calendar::google_calendar_restore_keychain,
             calendar::google_calendar_connect,
             calendar::google_calendar_select,
             calendar::google_calendar_disconnect,
