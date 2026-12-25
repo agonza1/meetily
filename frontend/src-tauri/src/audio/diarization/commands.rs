@@ -648,9 +648,35 @@ async fn decode(audio: &Path, wav: &Path, stream: SpeechStream, cancel: &Cancell
     }
     command.args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_f32le", "-t", "7201", "-f", "wav"]).arg(wav);
     worker::capture(command, cancel, Duration::from_secs(120), progress).await.map_err(worker_error)?;
-    let bytes = tokio::fs::metadata(wav).await?.len();
+    decoded_duration(wav)
+}
+
+fn decoded_duration(wav: &Path) -> Result<f64> {
+    let bytes = std::fs::metadata(wav)?.len();
     ensure!(bytes <= MAX_SECONDS * PCM_BYTES_PER_SECOND + 256, "Speaker analysis supports recordings up to two hours.");
-    Ok(bytes as f64 / PCM_BYTES_PER_SECOND as f64)
+    let wav_format = super::super::decoder::probe_audio(wav)?;
+    let params = &wav_format.default_track().context("Speaker analysis audio track is missing")?.codec_params;
+    let frames = params.n_frames.context("Speaker analysis audio length is missing")?;
+    let rate = super::super::decoder::BATCH_SAMPLE_RATE;
+    ensure!(params.sample_rate == Some(rate) && frames <= MAX_SECONDS * u64::from(rate),
+        "Speaker analysis supports recordings up to two hours.");
+    Ok(frames as f64 / f64::from(rate))
+}
+
+#[cfg(test)]
+#[test]
+fn decoded_duration_ignores_wave_header_at_thirty_minutes() {
+    use std::io::Write;
+    let mut wav = tempfile::NamedTempFile::new().unwrap();
+    let frames = 1800 * 16000;
+    let bytes = frames * 4;
+    wav.write_all(&source_tracks::float_wav_header(bytes, 1, 16000)).unwrap();
+    wav.as_file().set_len(u64::from(bytes) + 44).unwrap();
+    assert_eq!(decoded_duration(wav.path()).unwrap(), 1800.0);
+    let timeline = worker::audio_timeline(
+        "SPEAKER meeting 1 1799 1.9 <NA> <NA> last <NA> <NA>\n", 1800.0,
+    ).unwrap();
+    assert_eq!(timeline.turns()[0].end, u64::from(frames));
 }
 
 fn worker_error(error: worker::AnalysisError) -> anyhow::Error {

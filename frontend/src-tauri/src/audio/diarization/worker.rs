@@ -38,11 +38,33 @@ pub(super) async fn analyze(
         .env("HF_HUB_OFFLINE", "1");
     let bytes = capture(command, cancel, MAX_ANALYSIS_TIME, progress).await?;
     let rttm = std::str::from_utf8(&bytes).map_err(|_| AnalysisError::InvalidOutput)?;
-    let timeline = Timeline::from_rttm(rttm, RTTM_FILE_ID).map_err(|_| AnalysisError::InvalidOutput)?;
-    if timeline.turns().iter().any(|turn| turn.end as f64 / 16000.0 > duration + 0.1) {
+    audio_timeline(rttm, duration)
+}
+
+pub(super) fn audio_timeline(rttm: &str, duration: f64) -> Result<Timeline, AnalysisError> {
+    if !duration.is_finite() || duration <= 0.0 {
         return Err(AnalysisError::InvalidOutput);
     }
-    Ok(timeline)
+    let timeline = Timeline::from_rttm(rttm, RTTM_FILE_ID).map_err(|_| AnalysisError::InvalidOutput)?;
+    let rate = f64::from(super::super::decoder::BATCH_SAMPLE_RATE);
+    let audio_end = (duration * rate).round() as u64;
+    if timeline.turns().iter().all(|turn| turn.end <= audio_end) {
+        return Ok(timeline);
+    }
+
+    // Speakrs v0.8.1 CPU analyzes ten-second windows at one-second steps,
+    // zero-padding the final window. Allow its padded tail and clip to real audio.
+    let padded_duration = if duration <= 10.0 { 10.0 } else { duration.floor() + 1.0 };
+    let output_limit = ((padded_duration + 0.1) * rate).round() as u64;
+    if timeline.turns().iter().any(|turn| turn.end > output_limit) {
+        return Err(AnalysisError::InvalidOutput);
+    }
+    let mut turns = timeline.turns().to_vec();
+    turns.retain(|turn| turn.start < audio_end);
+    for turn in &mut turns {
+        turn.end = turn.end.min(audio_end);
+    }
+    Ok(Timeline::from_turns(turns))
 }
 
 pub(super) async fn capture(
@@ -109,6 +131,28 @@ pub(super) async fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_speaker_turns_stop_at_the_last_audio_sample() {
+        let timeline = audio_timeline(concat!(
+            "SPEAKER meeting 1 10 1 <NA> <NA> earlier <NA> <NA>\n",
+            "SPEAKER meeting 1 123 2.969094 <NA> <NA> last <NA> <NA>\n",
+            "SPEAKER meeting 1 125.1 0.2 <NA> <NA> padding <NA> <NA>\n",
+        ), 125.0).unwrap();
+        let turns = timeline.turns();
+        assert_eq!(turns.len(), 2);
+        assert_eq!((turns[0].start, turns[0].end), (160_000, 176_000));
+        assert_eq!((turns[1].start, turns[1].end), (1_968_000, 2_000_000));
+        assert_eq!(turns[1].speaker, "last");
+
+        let short = audio_timeline(
+            "SPEAKER meeting 1 0.1 0.7 <NA> <NA> last <NA> <NA>\n", 0.573,
+        ).unwrap();
+        assert_eq!(short.turns()[0].end, 9168);
+        assert!(matches!(audio_timeline(
+            "SPEAKER meeting 1 123 4 <NA> <NA> bad <NA> <NA>\n", 125.0,
+        ), Err(AnalysisError::InvalidOutput)));
+    }
 
     #[tokio::test]
     async fn accepts_output_only_on_successful_exit() {
