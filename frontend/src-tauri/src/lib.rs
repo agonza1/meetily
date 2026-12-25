@@ -210,6 +210,12 @@ pub(crate) fn ensure_onnx_runtime_available() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[doc(hidden)]
+pub fn run_local_voice_worker(args: impl Iterator<Item = std::ffi::OsString>) -> ! {
+    audio::diarization::voice_evidence_worker(args)
+}
+
 #[cfg(target_os = "windows")]
 fn catch_onnx_runtime_init<F, E>(init: F) -> Result<(), String>
 where
@@ -773,6 +779,14 @@ pub fn run() {
             audio::diarization::speaker_assign,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             audio::diarization::speaker_set_automatic,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_memory_settings,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_remember,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_memory_suggest,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            audio::diarization::speaker_memory_review,
             start_recording,
             stop_recording,
             is_recording,

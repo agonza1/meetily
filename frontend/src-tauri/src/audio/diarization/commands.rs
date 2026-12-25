@@ -9,6 +9,10 @@ use std::{collections::{BTreeMap, BTreeSet, VecDeque}, os::unix::fs::MetadataExt
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio_util::sync::CancellationToken;
 
+#[path = "voice_memory.rs"]
+mod voice_memory;
+pub(crate) use voice_memory::*;
+
 const NO_AUDIO: &str = "No saved audio is available for this meeting.";
 const MAX_SECONDS: u64 = 7200;
 const PCM_BYTES_PER_SECOND: u64 = 16000 * 4;
@@ -122,6 +126,8 @@ struct Analysis {
     clock: Option<AudioClock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<(AudioIdentity, Vec<SourceSpan>)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    voice_reviews: BTreeMap<String, voice_memory::Review>,
 }
 
 impl Analysis {
@@ -214,6 +220,7 @@ pub(crate) struct SpeakerState {
     speakers: BTreeMap<String, String>,
     display_names: BTreeMap<String, String>,
     turns: Vec<Turn>,
+    confirmed_voice_groups: Vec<String>,
     job: Option<Progress>,
 }
 
@@ -321,16 +328,17 @@ pub(crate) async fn speaker_state<R: Runtime>(app: AppHandle<R>, state: State<'_
     let automatic_retry = automatic && installed && audio.is_some()
         && !analysis.as_ref().is_some_and(|a| uses_clock(a, clock.as_deref(), legacy))
         && needs_queue_retry(pool, &meeting_id).await.map_err(public_error)?;
-    let (speakers, turns) = analysis.map_or_else(Default::default, |a| {
+    let (speakers, turns, confirmed_voice_groups) = analysis.map_or_else(Default::default, |a| {
         let ids: BTreeSet<_> = a.turns.iter().map(|turn| &turn.speaker)
             .chain(assigned_speakers(&a)).cloned().collect();
+        let confirmed = voice_memory::confirmed_groups(&a);
         let names = a.names.into_iter().filter(|(id, _)| ids.contains(id)).collect();
-        (names, a.turns)
+        (names, a.turns, confirmed)
     });
     let display_names = display_names(&speakers);
     Ok(SpeakerState {
         available: audio.is_some(), installed, automatic, automatic_retry, aligned, alignment_notice,
-        speakers, display_names, turns, job: current_progress(&meeting_id),
+        speakers, display_names, turns, confirmed_voice_groups, job: current_progress(&meeting_id),
     })
 }
 
@@ -604,13 +612,21 @@ async fn run<R: Runtime>(app: &AppHandle<R>, id: &str, allow_download: bool, can
     let (current_folder, current_clock, prev): (Option<String>, Option<String>, Option<String>) = sqlx::query_as("SELECT m.folder_path, m.speaker_audio_clock, a.analysis FROM meetings m LEFT JOIN meeting_speaker_analysis a ON a.meeting_id = m.id WHERE m.id = ?")
         .bind(id).fetch_one(&mut *tx).await?;
     ensure!(current_folder == folder && current_clock == clock && audio_path(current_folder.as_deref()).and_then(|p| identify_file(&p)).ok().as_ref() == Some(&identity), "Saved audio changed. Reopen the meeting and retry.");
-    let mut analysis = stabilize(identity, timeline.turns(), read_analysis(prev.as_deref()));
+    let previous = read_analysis(prev.as_deref());
+    let prior_review_timeline = previous.as_ref().filter(|a| !a.voice_reviews.is_empty())
+        .map(voice_memory::review_timeline).transpose()?;
+    let mut analysis = stabilize(identity, timeline.turns(), previous);
     if let Some((identity, activity)) = source {
         let spans = Timeline::from_turns(analysis.turns.clone()).source_spans(&activity);
         if !spans.is_empty() { analysis.source = Some((identity, spans)); }
     }
     analysis.stream = Some(stream);
     analysis.clock = Some(AudioClock::new(clock.as_deref(), legacy));
+    if let Some(prior) = prior_review_timeline {
+        if voice_memory::review_timeline(&analysis)? != prior {
+            voice_memory::retain_review_scope(&mut analysis.names, &mut analysis.voice_reviews, &[]);
+        }
+    }
     sqlx::query("INSERT INTO meeting_speaker_analysis (meeting_id, analysis) VALUES (?, ?) ON CONFLICT(meeting_id) DO UPDATE SET analysis = excluded.analysis")
         .bind(id).bind(serde_json::to_string(&analysis)?).execute(&mut *tx).await?;
     ensure!(!cancel.is_cancelled(), "Speaker analysis cancelled");
@@ -664,8 +680,8 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
         Timeline::from_turns(new_turns.to_vec()).matching_speakers(&Timeline::from_turns(old.turns.clone()))
     }).unwrap_or_default();
     let mut next_id = previous.as_ref().map_or(1, |a| a.next_id);
-    let (mut names, assignments, cleared_assignments, passage_assignments) = previous
-        .map_or_else(Default::default, |a| (a.names, a.assignments, a.cleared_assignments, a.passage_assignments));
+    let (mut names, assignments, cleared_assignments, passage_assignments, mut voice_reviews) = previous
+        .map_or_else(Default::default, |a| (a.names, a.assignments, a.cleared_assignments, a.passage_assignments, a.voice_reviews));
     let mut used: BTreeSet<_> = old_by_signature.iter()
         .filter(|(spans, ids)| ids.len() == 1 && new_counts.get(*spans) == Some(&1))
         .map(|(_, ids)| ids[0].clone()).collect();
@@ -688,7 +704,8 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
         });
         turns.push(Turn { speaker: id.clone(), ..t.clone() });
     }
-    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None, clock: None, source: None }
+    voice_memory::retain_review_scope(&mut names, &mut voice_reviews, &turns);
+    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None, clock: None, source: None, voice_reviews }
 }
 
 fn speaker_name(name: &str) -> Result<&str> {
@@ -715,6 +732,7 @@ async fn rename(pool: &SqlitePool, meeting_id: &str, speaker_id: &str, name: &st
             || assigned_speakers(&analysis).any(|id| id == speaker_id),
         "This speaker is no longer in the current analysis."
     );
+    analysis.voice_reviews.remove(speaker_id);
     analysis.names.insert(speaker_id.into(), name.into());
     sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = ?")
         .bind(serde_json::to_string(&analysis)?).bind(meeting_id).execute(&mut *tx).await?;
@@ -769,6 +787,7 @@ async fn assign(
                 && groups.len() == 1 && groups[0].kind == SpeakerKind::Unknown
                 && suggested_speaker(&timeline, bounds, allow_suggestion) == Some(id.as_str()),
                 "This suggested speaker changed. Reopen the meeting and try again.");
+            analysis.voice_reviews.remove(id);
             analysis.names.insert(id.clone(), speaker_name(name)?.into());
             confirm_matching_suggestions(&mut tx, meeting_id, id, &timeline, &mut analysis).await?;
         }

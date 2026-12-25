@@ -41,6 +41,8 @@ struct Turn {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod commands;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod voice_memory_model;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod pcm_clock;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use commands::*;

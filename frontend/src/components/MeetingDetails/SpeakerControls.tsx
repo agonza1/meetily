@@ -5,6 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, UsersRound } from 'lucide-react';
 import { speakerTranscriptText } from '@/lib/speaker-transcript';
+import { RememberedSpeakers } from './RememberedSpeakers';
 import type { SpeakerNames } from './SpeakerPassages';
 import type { PaginatedTranscriptsResponse, Transcript } from '@/types';
 
@@ -25,6 +26,7 @@ type SpeakerState = {
   speakers: Record<string, string>;
   display_names?: Record<string, string>;
   turns: { speaker: string; start: number; end: number }[];
+  confirmed_voice_groups?: string[];
   job?: Progress;
 };
 
@@ -189,6 +191,8 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
         <button type="button" className={button} onClick={() => setRename(undefined)}>Cancel rename</button>
       </form>}
       {state.alignment_notice && <p className="mt-2 text-xs text-gray-600">{state.alignment_notice}</p>}
+      {!isRecording && (state.turns.length > 0 || state.aligned) && <RememberedSpeakers meetingId={meetingId}
+        names={state.speakers} disabled={busy || saving} aligned={state.aligned} confirmed={state.confirmed_voice_groups ?? []} button={button} />}
       {state.turns.length > 0 && <div className="mt-2 text-xs">
         <button type="button" className="underline" aria-expanded={showTurns} onClick={() => setShowTurns(!showTurns)}>{showTurns ? 'Hide audio timeline' : 'Show audio timeline'}</button>
         {showTurns && <div className="mt-1 max-h-28 overflow-auto">
