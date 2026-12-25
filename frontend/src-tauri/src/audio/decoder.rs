@@ -273,7 +273,7 @@ pub(super) fn needs_ffmpeg_conversion(path: &Path) -> bool {
 pub(super) const FFMPEG_BATCH_SELECTION: &str = "-vn";
 pub(super) const FFMPEG_BATCH_CODEC: &str = "pcm_s16le";
 
-fn probe_audio(path: &Path) -> Result<Box<dyn symphonia::core::formats::FormatReader>> {
+pub(super) fn probe_audio(path: &Path) -> Result<Box<dyn symphonia::core::formats::FormatReader>> {
     let file = std::fs::File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();

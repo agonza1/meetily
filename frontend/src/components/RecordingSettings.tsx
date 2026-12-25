@@ -9,6 +9,7 @@ import { useRecordingState } from '@/contexts/RecordingStateContext';
 import { useConfig } from '@/contexts/ConfigContext';
 import { NativeCallPreferences } from '@/components/NativeCallSettings';
 import { GoogleCalendarSettings } from '@/components/GoogleCalendarSettings';
+import { RememberedSpeakerSettings } from '@/components/MeetingDetails/RememberedSpeakers';
 
 export interface RecordingPreferences {
   device_selection_version: [number, number];
@@ -180,6 +181,8 @@ export function RecordingSettings({ onSave }: RecordingSettingsProps) {
 
       <NativeCallPreferences />
       <GoogleCalendarSettings />
+      <RememberedSpeakerSettings disabled={isRecording}
+        button="rounded border border-gray-300 bg-white px-2.5 py-1.5 font-medium hover:bg-gray-100 disabled:opacity-50" />
       {/* Auto Save Toggle */}
       <div className="flex items-center justify-between p-4 border rounded-lg">
         <div className="flex-1">
