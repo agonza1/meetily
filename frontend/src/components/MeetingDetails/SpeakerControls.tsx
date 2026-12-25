@@ -27,6 +27,7 @@ type SpeakerState = {
   display_names?: Record<string, string>;
   turns: { speaker: string; start: number; end: number }[];
   confirmed_voice_groups?: string[];
+  voice_enrollment_tokens?: Record<string, string>;
   job?: Progress;
 };
 
@@ -192,7 +193,8 @@ export function SpeakerControls({ meetingId, isRecording, onLabelsChanged, onSpe
       </form>}
       {state.alignment_notice && <p className="mt-2 text-xs text-gray-600">{state.alignment_notice}</p>}
       {!isRecording && (state.turns.length > 0 || state.aligned) && <RememberedSpeakers meetingId={meetingId}
-        names={state.speakers} disabled={busy || saving} aligned={state.aligned} confirmed={state.confirmed_voice_groups ?? []} button={button} />}
+        names={state.speakers} displayNames={state.display_names} enrollmentTokens={state.voice_enrollment_tokens}
+        disabled={busy || saving} aligned={state.aligned} confirmed={state.confirmed_voice_groups ?? []} button={button} />}
       {state.turns.length > 0 && <div className="mt-2 text-xs">
         <button type="button" className="underline" aria-expanded={showTurns} onClick={() => setShowTurns(!showTurns)}>{showTurns ? 'Hide audio timeline' : 'Show audio timeline'}</button>
         {showTurns && <div className="mt-1 max-h-28 overflow-auto">

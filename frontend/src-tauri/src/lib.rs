@@ -216,6 +216,11 @@ pub fn run_local_voice_worker(args: impl Iterator<Item = std::ffi::OsString>) ->
     audio::diarization::voice_evidence_worker(args)
 }
 
+#[tauri::command]
+fn speaker_memory_supported() -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+}
+
 #[cfg(target_os = "windows")]
 fn catch_onnx_runtime_init<F, E>(init: F) -> Result<(), String>
 where
@@ -779,6 +784,7 @@ pub fn run() {
             audio::diarization::speaker_assign,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             audio::diarization::speaker_set_automatic,
+            speaker_memory_supported,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             audio::diarization::speaker_memory_settings,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

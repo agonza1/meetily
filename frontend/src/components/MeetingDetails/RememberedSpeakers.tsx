@@ -1,7 +1,7 @@
 'use client';
 
 import { invoke } from '@tauri-apps/api/core';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 type Names = Record<string, string>;
 type Proposal = { id: string; group: string; name: string; examples: [number, number][] };
@@ -14,9 +14,23 @@ function clock(samples: number) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
-export function RememberedSpeakers({ meetingId, names = {}, disabled, aligned = false, confirmed = [], button }: {
+export function RememberedSpeakerSettings(props: { disabled: boolean; button: string }) {
+  const [supported, setSupported] = useState(false);
+  useEffect(() => {
+    let mounted = true;
+    void invoke<boolean>('speaker_memory_supported').then(value => {
+      if (mounted) setSupported(value === true);
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, []);
+  return supported ? <RememberedSpeakers {...props} /> : null;
+}
+
+export function RememberedSpeakers({ meetingId, names = {}, displayNames = names, enrollmentTokens = {}, disabled, aligned = false, confirmed = [], button }: {
   meetingId?: string;
   names?: Names;
+  displayNames?: Names;
+  enrollmentTokens?: Record<string, string>;
   disabled: boolean;
   aligned?: boolean;
   confirmed?: string[];
@@ -27,13 +41,19 @@ export function RememberedSpeakers({ meetingId, names = {}, disabled, aligned = 
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [speaker, setSpeaker] = useState('');
-  const [consent, setConsent] = useState(false);
+  const [consentedScope, setConsentedScope] = useState<string>();
   const [settings, setSettings] = useState<Settings>();
   const [suggestions, setSuggestions] = useState<Proposal[]>([]);
   const [review, setReview] = useState<string>();
   const inFlight = useRef(false);
   const blocked = disabled || busy;
-  const eligible = Object.entries(names).filter(([id, name]) => name !== `Speaker ${id.replace(/^speaker-/, '')}` && !confirmed.includes(id));
+  const eligible = Object.entries(names).filter(([id]) => enrollmentTokens[id]);
+  const displayedName = displayNames[speaker] ?? names[speaker];
+  const analysisToken = enrollmentTokens[speaker];
+  const scope = meetingId && aligned && analysisToken && displayedName && eligible.some(([id]) => id === speaker)
+    ? JSON.stringify([meetingId, speaker, displayedName, analysisToken]) : undefined;
+  const consent = scope !== undefined && consentedScope === scope;
+  useEffect(() => { setConsentedScope(undefined); }, [scope]);
   const current = suggestions.find(p => p.id === review);
 
   async function perform(action: () => Promise<void>) {
@@ -70,10 +90,10 @@ export function RememberedSpeakers({ meetingId, names = {}, disabled, aligned = 
       {meetingId && (aligned ? <>
         {eligible.length > 0 && <form className="rounded border border-gray-200 bg-white p-2" onSubmit={event => {
           event.preventDefault();
-          if (!consent || !eligible.some(([id]) => id === speaker)) return;
+          if (!consent || !scope) return;
           void perform(async () => {
-            await invoke('speaker_remember', { meetingId, speakerId: speaker, consent: true });
-            setConsent(false);
+            await invoke('speaker_remember', { meetingId, speakerId: speaker, displayedName, analysisToken, consent: true });
+            setConsentedScope(undefined);
             setSpeaker('');
             setSuggestions([]);
             setReview(undefined);
@@ -83,12 +103,12 @@ export function RememberedSpeakers({ meetingId, names = {}, disabled, aligned = 
         }}>
           <label className="block">Speaker to remember <select className="rounded border p-1" value={speaker} disabled={blocked} onChange={event => {
             setSpeaker(event.target.value);
-            setConsent(false);
+            setConsentedScope(undefined);
           }}>
             <option value="">Select a manually named speaker</option>
-            {eligible.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            {eligible.map(([id, name]) => <option key={id} value={id}>{displayNames[id] ?? name}</option>)}
           </select></label>
-          <label className="mt-1 block"><input type="checkbox" checked={consent} disabled={blocked} onChange={e => setConsent(e.target.checked)} /> I have this speaker&apos;s consent to remember their voice on this Mac.</label>
+          <label className="mt-1 block"><input type="checkbox" checked={consent} disabled={blocked || !scope} onChange={e => setConsentedScope(e.target.checked ? scope : undefined)} /> I have {displayedName ? `${displayedName}'s` : "this speaker's"} consent to remember their voice on this Mac.</label>
           <p className="mt-1 text-gray-600">First use may download the 30 MB voice model. Audio is never sent.</p>
           <button type="submit" className={button} disabled={blocked || !consent || !speaker}>Remember this voice</button>
         </form>}
@@ -118,7 +138,12 @@ export function RememberedSpeakers({ meetingId, names = {}, disabled, aligned = 
       </> : <p>Analyze this saved meeting with verified audio timing before remembering or reviewing voices.</p>)}
       {settings && <div className="flex flex-wrap items-center gap-2">
         <button type="button" className={button} disabled={blocked} onClick={() => void perform(() => configure({ kind: 'pause', paused: !settings.paused }))}>{settings.paused ? 'Resume voice suggestions' : 'Pause voice suggestions'}</button>
-        {settings.profiles.map(([id, name]) => <button key={id} type="button" className={button} disabled={blocked} onClick={() => void perform(() => configure({ kind: 'forget', id }))}>Forget voice: {name}</button>)}
+        {settings.profiles.map(([id, name]) => {
+          const sameName = settings.profiles.filter(([, other]) => other === name);
+          const prefix = id.slice(0, 8);
+          const label = sameName.length === 1 ? name : `${name} (profile ${sameName.filter(([other]) => other.startsWith(prefix)).length === 1 ? prefix : id})`;
+          return <button key={id} type="button" className={button} disabled={blocked} onClick={() => void perform(() => configure({ kind: 'forget', id }))}>Forget voice: {label}</button>;
+        })}
       </div>}
       {!meetingId && error && !settings && <button type="button" className={button} disabled={blocked} onClick={() => {
         if (window.confirm('Delete all remembered voice profiles on this Mac? Existing confirmed transcript labels will stay.')) {

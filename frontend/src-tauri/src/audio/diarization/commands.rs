@@ -128,9 +128,16 @@ struct Analysis {
     source: Option<(AudioIdentity, Vec<SourceSpan>)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     voice_reviews: BTreeMap<String, voice_memory::Review>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice_consent_revision: Option<uuid::Uuid>,
 }
 
 impl Analysis {
+    fn visible_names(&self) -> BTreeMap<String, String> {
+        let ids: BTreeSet<_> = self.turns.iter().map(|turn| &turn.speaker).chain(assigned_speakers(self)).collect();
+        self.names.iter().filter(|(id, _)| ids.contains(id)).map(|(id, name)| (id.clone(), name.clone())).collect()
+    }
+
     fn attachment_timeline(&self, folder: Option<&str>) -> Timeline {
         let spans = self.source.as_ref().filter(|(identity, _)| {
             folder.and_then(|dir| identify_file(&Path::new(dir).join(source_tracks::FILE_NAME)).ok())
@@ -221,6 +228,7 @@ pub(crate) struct SpeakerState {
     display_names: BTreeMap<String, String>,
     turns: Vec<Turn>,
     confirmed_voice_groups: Vec<String>,
+    voice_enrollment_tokens: BTreeMap<String, String>,
     job: Option<Progress>,
 }
 
@@ -328,17 +336,17 @@ pub(crate) async fn speaker_state<R: Runtime>(app: AppHandle<R>, state: State<'_
     let automatic_retry = automatic && installed && audio.is_some()
         && !analysis.as_ref().is_some_and(|a| uses_clock(a, clock.as_deref(), legacy))
         && needs_queue_retry(pool, &meeting_id).await.map_err(public_error)?;
+    let voice_enrollment_tokens = analysis.as_ref().filter(|_| aligned)
+        .and_then(|a| voice_memory::enrollment_tokens(&meeting_id, a).ok()).unwrap_or_default();
     let (speakers, turns, confirmed_voice_groups) = analysis.map_or_else(Default::default, |a| {
-        let ids: BTreeSet<_> = a.turns.iter().map(|turn| &turn.speaker)
-            .chain(assigned_speakers(&a)).cloned().collect();
         let confirmed = voice_memory::confirmed_groups(&a);
-        let names = a.names.into_iter().filter(|(id, _)| ids.contains(id)).collect();
+        let names = a.visible_names();
         (names, a.turns, confirmed)
     });
     let display_names = display_names(&speakers);
     Ok(SpeakerState {
         available: audio.is_some(), installed, automatic, automatic_retry, aligned, alignment_notice,
-        speakers, display_names, turns, confirmed_voice_groups, job: current_progress(&meeting_id),
+        speakers, display_names, turns, confirmed_voice_groups, voice_enrollment_tokens, job: current_progress(&meeting_id),
     })
 }
 
@@ -731,7 +739,7 @@ fn stabilize(audio: AudioIdentity, new_turns: &[Turn], previous: Option<Analysis
         turns.push(Turn { speaker: id.clone(), ..t.clone() });
     }
     voice_memory::retain_review_scope(&mut names, &mut voice_reviews, &turns);
-    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None, clock: None, source: None, voice_reviews }
+    Analysis { version: assets::PACK.into(), audio, turns, names, next_id, assignments, cleared_assignments, passage_assignments, stream: None, clock: None, source: None, voice_reviews, voice_consent_revision: Some(uuid::Uuid::new_v4()) }
 }
 
 fn speaker_name(name: &str) -> Result<&str> {
@@ -759,6 +767,7 @@ async fn rename(pool: &SqlitePool, meeting_id: &str, speaker_id: &str, name: &st
         "This speaker is no longer in the current analysis."
     );
     analysis.voice_reviews.remove(speaker_id);
+    analysis.voice_consent_revision = Some(uuid::Uuid::new_v4());
     analysis.names.insert(speaker_id.into(), name.into());
     sqlx::query("UPDATE meeting_speaker_analysis SET analysis = ? WHERE meeting_id = ?")
         .bind(serde_json::to_string(&analysis)?).bind(meeting_id).execute(&mut *tx).await?;
@@ -814,6 +823,7 @@ async fn assign(
                 && suggested_speaker(&timeline, bounds, allow_suggestion) == Some(id.as_str()),
                 "This suggested speaker changed. Reopen the meeting and try again.");
             analysis.voice_reviews.remove(id);
+            analysis.voice_consent_revision = Some(uuid::Uuid::new_v4());
             analysis.names.insert(id.clone(), speaker_name(name)?.into());
             confirm_matching_suggestions(&mut tx, meeting_id, id, &timeline, &mut analysis).await?;
         }

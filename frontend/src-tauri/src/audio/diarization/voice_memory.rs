@@ -68,6 +68,8 @@ fn new_id() -> String {
 struct Profile {
     name: String,
     voice: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrollment_scope: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Store {
@@ -100,6 +102,20 @@ impl Store {
                 VoiceError("Saved voices need re-enrollment.")
             );
         }
+        Ok(())
+    }
+
+    fn enroll(&mut self, name: String, voice: Vec<f32>, enrollment_scope: String) -> Result<()> {
+        ensure!(!self.profiles.values().any(|p| p.voice == voice || p.enrollment_scope.as_ref() == Some(&enrollment_scope)),
+            VoiceError("This voice sample is already remembered. Forget the existing profile to replace it."));
+        self.profiles.insert(
+            new_id(),
+            Profile {
+                name,
+                voice,
+                enrollment_scope: Some(enrollment_scope),
+            },
+        );
         Ok(())
     }
 }
@@ -288,6 +304,82 @@ pub(super) fn review_timeline(a: &Analysis) -> Result<Vec<u8>> {
         &a.audio, &a.turns, a.stream, a.clock, &a.source,
     ))?)
 }
+
+fn consent_revision(meeting_id: &str, a: &Analysis) -> Result<String> {
+    let payload = (
+        meeting_id,
+        review_timeline(a)?,
+        &a.names,
+        a.voice_consent_revision,
+    );
+    Ok(URL_SAFE_NO_PAD.encode(digest(&SHA256, &serde_json::to_vec(&payload)?).as_ref()))
+}
+
+fn consent_token(revision: &str, group: &str, displayed_name: &str) -> Result<String> {
+    Ok(URL_SAFE_NO_PAD.encode(
+        digest(
+            &SHA256,
+            &serde_json::to_vec(&(revision, group, displayed_name))?,
+        )
+        .as_ref(),
+    ))
+}
+
+fn manually_named(a: &Analysis, group: &str) -> bool {
+    !a.voice_reviews.contains_key(group)
+        && scope(&a.turns, group).next().is_some()
+        && a.names
+            .get(group)
+            .is_some_and(|name| *name != generic(group))
+}
+
+pub(super) fn enrollment_tokens(
+    meeting_id: &str,
+    a: &Analysis,
+) -> Result<BTreeMap<String, String>> {
+    let revision = consent_revision(meeting_id, a)?;
+    display_names(&a.visible_names())
+        .into_iter()
+        .filter(|(group, _)| manually_named(a, group))
+        .map(|(group, name)| Ok((group.clone(), consent_token(&revision, &group, &name)?)))
+        .collect()
+}
+
+fn consented_name(
+    meeting_id: &str,
+    analysis: &Analysis,
+    speaker_id: &str,
+    displayed_name: &str,
+    analysis_token: &str,
+) -> Result<String> {
+    let changed = VoiceError("The speaker changed. Review the speaker and confirm consent again.");
+    ensure!(
+        consent_token(
+            &consent_revision(meeting_id, analysis)?,
+            speaker_id,
+            displayed_name
+        )? == analysis_token,
+        changed
+    );
+    ensure!(
+        display_names(&analysis.visible_names())
+            .get(speaker_id)
+            .is_some_and(|name| name == displayed_name),
+        changed
+    );
+    let name = analysis
+        .names
+        .get(speaker_id)
+        .filter(|name| **name != generic(speaker_id))
+        .ok_or(VoiceError(
+            "Name this speaker manually before remembering their voice.",
+        ))?;
+    ensure!(
+        manually_named(analysis, speaker_id),
+        VoiceError("Choose a manually named speaker with saved speech.")
+    );
+    Ok(name.clone())
+}
 async fn saved(connection: &mut SqliteConnection, id: &str) -> Result<Saved> {
     let (folder, clock, json) = meeting(&mut *connection, id).await?;
     let file = audio_path(folder.as_deref())?;
@@ -397,7 +489,7 @@ async fn evidence(
     )
     .await?;
     ensure!(
-        seconds <= 1800.001,
+        seconds <= 1800.0,
         VoiceError("Voice review supports saved recordings up to 30 minutes.")
     );
     let input = serde_json::to_vec(&EvidenceRequest {
@@ -628,6 +720,8 @@ pub(crate) async fn speaker_remember<R: Runtime>(
     state: State<'_, AppState>,
     meeting_id: String,
     speaker_id: String,
+    displayed_name: String,
+    analysis_token: String,
     consent: bool,
 ) -> Result<(), String> {
     async {
@@ -652,20 +746,13 @@ pub(crate) async fn speaker_remember<R: Runtime>(
         let (cancel, _job) = job(&app, &meeting_id)?;
         let pool = state.db_manager.pool();
         let s = saved(&mut *pool.acquire().await?, &meeting_id).await?;
-        let name = s
-            .analysis
-            .names
-            .get(&speaker_id)
-            .filter(|name| **name != generic(&speaker_id))
-            .ok_or(VoiceError(
-                "Name this speaker manually before remembering their voice.",
-            ))?
-            .clone();
-        ensure!(
-            !s.analysis.voice_reviews.contains_key(&speaker_id)
-                && scope(&s.analysis.turns, &speaker_id).next().is_some(),
-            VoiceError("Choose a manually named speaker with saved speech.")
-        );
+        let name = consented_name(
+            &meeting_id,
+            &s.analysis,
+            &speaker_id,
+            &displayed_name,
+            &analysis_token,
+        )?;
         let path = model_path(&app, true, &cancel).await?;
         let vectors = evidence(&s, path, Some(speaker_id.clone()), &cancel).await?;
         let voice = vectors
@@ -678,11 +765,26 @@ pub(crate) async fn speaker_remember<R: Runtime>(
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let latest = saved(&mut *tx, &meeting_id).await?;
         ensure!(
-            !cancel.is_cancelled()
-                && s.revision == latest.revision
-                && latest.analysis.names.get(&speaker_id) == Some(&name)
-                && !latest.analysis.voice_reviews.contains_key(&speaker_id),
+            !cancel.is_cancelled() && s.revision == latest.revision,
             VoiceError("The speaker changed. Review it again before remembering.")
+        );
+        consented_name(
+            &meeting_id,
+            &latest.analysis,
+            &speaker_id,
+            &displayed_name,
+            &analysis_token,
+        )?;
+        let enrollment_scope = URL_SAFE_NO_PAD.encode(
+            digest(
+                &SHA256,
+                &serde_json::to_vec(&(
+                    &latest.analysis.audio,
+                    latest.analysis.stream,
+                    scope(&latest.analysis.turns, &speaker_id).collect::<Vec<_>>(),
+                ))?,
+            )
+            .as_ref(),
         );
         keychain(move || {
             let mut store = read_store(&service)?;
@@ -690,7 +792,7 @@ pub(crate) async fn speaker_remember<R: Runtime>(
                 store.revision == revision && !cancel.is_cancelled(),
                 VoiceError("Saved voices changed. Try again.")
             );
-            store.profiles.insert(new_id(), Profile { name, voice });
+            store.enroll(name, voice, enrollment_scope)?;
             write_store(&service, &mut store)
         })
         .await
@@ -862,6 +964,73 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_enrollment_does_not_add_a_tied_profile() {
+        let mut store = Store::empty();
+        store
+            .enroll("Alex".into(), voice(0), "sample-1".into())
+            .unwrap();
+        assert!(store
+            .enroll("Other name".into(), voice(0), "sample-2".into())
+            .is_err());
+        assert!(store
+            .enroll("Alex".into(), voice(1), "sample-1".into())
+            .is_err());
+        assert_eq!(store.profiles.len(), 1);
+        store
+            .enroll("Alex".into(), voice(1), "sample-2".into())
+            .unwrap();
+        assert_eq!(store.profiles.len(), 2);
+        let second = rank(&voice(1), &store).unwrap().0.to_owned();
+        store.profiles.remove(&second);
+        assert!(rank(&voice(0), &store).is_some());
+        assert!(rank(&voice(1), &store).is_none());
+    }
+
+    #[test]
+    fn consent_binds_meeting_displayed_name_group_and_analysis() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"test only").unwrap();
+        let turns = vec![
+            Turn {
+                start: 0,
+                end: 64000,
+                speaker: "a".into(),
+            },
+            Turn {
+                start: 64000,
+                end: 128000,
+                speaker: "b".into(),
+            },
+        ];
+        let mut a = stabilize(identify_file(file.path()).unwrap(), &turns, None);
+        a.names.insert("speaker-1".into(), "Alice".into());
+        a.names.insert("speaker-2".into(), "Alice".into());
+        let shown = display_names(&a.visible_names());
+        let name = &shown["speaker-1"];
+        let token = enrollment_tokens("meeting", &a)
+            .unwrap()
+            .remove("speaker-1")
+            .unwrap();
+        assert_eq!(
+            consented_name("meeting", &a, "speaker-1", name, &token).unwrap(),
+            "Alice"
+        );
+        assert!(consented_name("other", &a, "speaker-1", name, &token).is_err());
+        assert!(consented_name("meeting", &a, "speaker-2", &shown["speaker-2"], &token).is_err());
+        a.names.insert("speaker-1".into(), "Bob".into());
+        assert!(consented_name("meeting", &a, "speaker-1", "Bob", &token).is_err());
+        a.names.insert("speaker-1".into(), "Alice".into());
+        a.voice_consent_revision = Some(uuid::Uuid::new_v4());
+        assert!(consented_name("meeting", &a, "speaker-1", name, &token).is_err());
+        let token = enrollment_tokens("meeting", &a)
+            .unwrap()
+            .remove("speaker-1")
+            .unwrap();
+        let a = stabilize(identify_file(file.path()).unwrap(), &turns, Some(a));
+        assert!(consented_name("meeting", &a, "speaker-1", name, &token).is_err());
+    }
+
+    #[test]
     fn suggestions_need_consensus_and_resolve_duplicate_claims() {
         let mut store = Store::empty();
         store.profiles.insert(
@@ -869,6 +1038,7 @@ mod tests {
             Profile {
                 name: "Same".into(),
                 voice: voice(0),
+                enrollment_scope: None,
             },
         );
         store.profiles.insert(
@@ -876,6 +1046,7 @@ mod tests {
             Profile {
                 name: "Same".into(),
                 voice: voice(1),
+                enrollment_scope: None,
             },
         );
         let mut e = Evidence::new();
@@ -924,6 +1095,7 @@ mod tests {
             Profile {
                 name: "Example".into(),
                 voice: vec![f32::NAN; model::DIM],
+                enrollment_scope: None,
             },
         );
         assert!(store.validate().is_err());
